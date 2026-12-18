@@ -1,0 +1,31 @@
+name: CI
+
+# Squelette. Le job garde le nom `ci` : bootstrap-repo.sh le rend obligatoire sur main.
+# Actions épinglées par SHA complet (retrouver un SHA : gh api repos/<owner>/<action>/commits/<tag> -q .sha).
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    name: ci
+    # Dépôt privé : runner ARC du dépôt si disponible (minutes GitHub limitées).
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fichiers d'entrée agent
+        run: test -s AGENTS.md && test -s CLAUDE.md
+      - name: Tests du dépôt
+        # Remplacer par la commande de test réelle (la même que dans AGENTS.md).
+        run: echo "Aucun test défini"

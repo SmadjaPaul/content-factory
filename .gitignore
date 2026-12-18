@@ -1,0 +1,22 @@
+# Système et éditeurs
+.DS_Store
+.idea/
+.vscode/
+
+# Secrets : jamais dans Git (Doppler fait foi)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Claude Code : réglages locaux
+.claude/settings.local.json
+
+# Outils (garder seulement ceux du dépôt)
+node_modules/
+__pycache__/
+.venv/
+.terraform/
+*.tfstate
+*.tfstate.*

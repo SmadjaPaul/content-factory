@@ -1,0 +1,9 @@
+# CODEOWNERS documentaire : propriétaire unique, aussi auteur des PR. Ne PAS activer
+# « Require review from code owners » : l'auteur ne peut pas approuver sa propre PR.
+* @SmadjaPaul
+
+# Chemins sensibles (garde-fous, CI, règles des agents)
+/.github/ @SmadjaPaul
+/AGENTS.md @SmadjaPaul
+/CLAUDE.md @SmadjaPaul
+/.claude/ @SmadjaPaul
