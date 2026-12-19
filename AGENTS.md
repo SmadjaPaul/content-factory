@@ -18,12 +18,14 @@ Tickets : PRD-207 (POC vertical, coordonne les lots), PRD-208 (modèle de produc
 
 ## Commandes
 
-- Tests : aucun pour l'instant (le squelette n'a pas de code produit). Le check requis `ci` vérifie seulement les fichiers d'entrée agent.
-- Lint : aucun.
+- Tests : `python3 -m unittest discover --start-directory tests --top-level-directory .` (bibliothèque standard uniquement, aucune dépendance à installer).
+- Lint : aucun linter n'est installé dans le pod ; le contrôle disponible est `python3 -m compileall -q content_factory tests`.
 
 ## Carte du dépôt
 
-- `docs/` : à créer avec le premier contrat (modèle de production, contrat de montage).
+- `content_factory/` : contrats métier (entités, cycle de vie, contrat de montage, commandes idempotentes) et schémas versionnés dans `content_factory/schemas/v1/`.
+- `docs/` : modèle de production, contrat de montage (décision JSON vs OTIO, mapping MakeMyClip et HyperFrames), API de commandes, fixtures.
+- `tests/` : tests `unittest` et fixtures de référence (vidéo de 5 minutes).
 
 ## Règles propres au dépôt
 
