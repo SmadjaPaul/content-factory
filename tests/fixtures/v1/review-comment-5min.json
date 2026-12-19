@@ -1,0 +1,11 @@
+{
+  "id": "cmt_00000000000000000000000000000001",
+  "production_id": "prod_00000000000000000000000000000001",
+  "edit_version_id": "ver_00000000000000000000000000000001",
+  "author": "claire@exemple.test",
+  "body": "Couper les trois premières secondes : trop de silence au lancement.",
+  "state": "open",
+  "created_at": "2026-12-19T09:10:00.000Z",
+  "anchor": {"kind": "timecode", "value": "00:00:03:00"},
+  "resolved_at": null
+}

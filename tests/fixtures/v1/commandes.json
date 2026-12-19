@@ -1,0 +1,20 @@
+{
+  "production": {
+    "title": "Rencontre clients — épisode 12",
+    "target_ratio": "9:16",
+    "target_duration_ms": 300000
+  },
+  "approval": {
+    "production_id": "prod_00000000000000000000000000000000",
+    "edit_version_id": "ver_00000000000000000000000000000000",
+    "decision": "approved"
+  },
+  "publication": {
+    "production_id": "prod_00000000000000000000000000000000",
+    "edit_version_id": "ver_00000000000000000000000000000000",
+    "target": {
+      "network": "reels",
+      "account": "atelier-exemple"
+    }
+  }
+}

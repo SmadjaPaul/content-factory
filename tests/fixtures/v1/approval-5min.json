@@ -1,0 +1,9 @@
+{
+  "id": "appr_00000000000000000000000000000001",
+  "production_id": "prod_00000000000000000000000000000001",
+  "edit_version_id": "ver_00000000000000000000000000000001",
+  "subject": "claire@exemple.test",
+  "decision": "approved",
+  "decided_at": "2026-12-19T09:30:00.000Z",
+  "reason": "Version conforme au brief, publication autorisée sur Reels."
+}

@@ -1,5 +1,22 @@
 # content-factory
 
-Production de vidéo sociale assistée par agents : ingestion de rushes, transcription, plan de montage, revue humaine, publication après approbation. Dépôt privé, en phase de cadrage (POC PRD-207) : aucun code produit pour l'instant.
+Production de vidéo sociale assistée par agents : ingestion de rushes, transcription, plan de montage, revue humaine, publication après approbation. Dépôt privé, en phase de cadrage (POC PRD-207).
+
+PRD-208 pose les contrats métier et le format intermédiaire de montage (`edit-document/v1`), indépendant des moteurs de rendu :
+
+- [Modèle de production](docs/modele-production.md) — entités, cycle de vie, permissions, provenance, audit.
+- [Contrat de montage](docs/contrat-montage.md) — document d'édition, décision JSON vs OpenTimelineIO, mapping MakeMyClip et HyperFrames, limites explicites.
+- [API de commandes](docs/api-commandes.md) — commandes idempotentes pour Hermes (orchestrateur) et les workers.
+- [Fixtures](docs/fixtures.md) — exemples de référence pour une vidéo de 5 minutes.
+
+PLT-870 pose le contrat d'ingestion média : [Ingestion média](docs/ingestion-media.md).
+
+Les schémas versionnés sont dans `content_factory/schemas/v1/`, l'implémentation dans `content_factory/`.
+
+Tests (bibliothèque standard, aucune dépendance à installer) :
+
+```bash
+python3 -m unittest discover -s tests -t .
+```
 
 Point d'entrée des agents : [AGENTS.md](AGENTS.md).

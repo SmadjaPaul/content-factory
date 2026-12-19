@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+[project]
+name = "content-factory"
+version = "0.1.0"
+description = "Contrats métier et format intermédiaire de montage de la Content Factory (PRD-208)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+[tool.setuptools]
+packages = ["content_factory"]
+[tool.setuptools.package-data]
+content_factory = ["schemas/v1/*.json"]
