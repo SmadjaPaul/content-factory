@@ -27,5 +27,4 @@ jobs:
       - name: Fichiers d'entrée agent
         run: test -s AGENTS.md && test -s CLAUDE.md
       - name: Tests du dépôt
-        # Remplacer par la commande de test réelle (la même que dans AGENTS.md).
-        run: echo "Aucun test défini"
+        run: python3 -m unittest discover -s tests -t .

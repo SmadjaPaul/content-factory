@@ -18,12 +18,15 @@ Tickets : PRD-207 (POC vertical, coordonne les lots), PRD-208 (modèle de produc
 
 ## Commandes
 
-- Tests : aucun pour l'instant (le squelette n'a pas de code produit). Le check requis `ci` vérifie seulement les fichiers d'entrée agent.
-- Lint : aucun.
+- Pile : Python 3.12, bibliothèque standard uniquement (aucune dépendance installée par le dépôt).
+- Tests : `python3 -m unittest discover -s tests -t .` (23 tests, exécutés par le check `ci`).
+- Lint : aucun linter n'est disponible dans le pod ; le contrôlesyntaxique se fait par `python3 -m compileall content_factory tests`.
 
 ## Carte du dépôt
 
-- `docs/` : à créer avec le premier contrat (modèle de production, contrat de montage).
+- `content_factory/` : domaine métier (ports et adaptateurs : stockage objet, métadonnées, média, Immich, rétention).
+- `tests/` : tests `unittest` (ingestion, fondation, import Immich).
+- `docs/ingestion-media.md` : contrat d'ingestion média (PLT-870) ; `docs/` accueille ensuite le modèle de production et le contrat de montage.
 
 ## Règles propres au dépôt
 
