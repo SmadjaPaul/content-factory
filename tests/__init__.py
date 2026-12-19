@@ -1,6 +1,6 @@
-"""Tests de la Content Factory (PRD-208).
+"""Tests de la Content Factory (stdlib unittest, aucune dépendance externe).
 
 Exécution sans dépendance externe :
 
-    python3 -m unittest discover --start-directory tests --top-level-directory .
+    python3 -m unittest discover -s tests -t .
 """

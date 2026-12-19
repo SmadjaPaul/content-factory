@@ -18,14 +18,15 @@ Tickets : PRD-207 (POC vertical, coordonne les lots), PRD-208 (modèle de produc
 
 ## Commandes
 
-- Tests : `python3 -m unittest discover --start-directory tests --top-level-directory .` (bibliothèque standard uniquement, aucune dépendance à installer).
-- Lint : aucun linter n'est installé dans le pod ; le contrôle disponible est `python3 -m compileall -q content_factory tests`.
+- Pile : Python 3.12, bibliothèque standard uniquement (aucune dépendance installée par le dépôt).
+- Tests : `python3 -m unittest discover -s tests -t .` (42 tests, bibliothèque standard uniquement, aucune dépendance à installer ; exécutés par le check `ci`).
+- Lint : aucun linter n'est disponible dans le pod ; le contrôle disponible est `python3 -m compileall -q content_factory tests`.
 
 ## Carte du dépôt
 
-- `content_factory/` : contrats métier (entités, cycle de vie, contrat de montage, commandes idempotentes) et schémas versionnés dans `content_factory/schemas/v1/`.
-- `docs/` : modèle de production, contrat de montage (décision JSON vs OTIO, mapping MakeMyClip et HyperFrames), API de commandes, fixtures.
-- `tests/` : tests `unittest` et fixtures de référence (vidéo de 5 minutes).
+- `content_factory/` : domaine métier (ports et adaptateurs : stockage objet, métadonnées, média, Immich, rétention) et contrats (entités, cycle de vie, contrat de montage, commandes idempotentes) ; schémas versionnés dans `content_factory/schemas/v1/`.
+- `tests/` : tests `unittest` (ingestion, fondation, import Immich) et fixtures de référence (vidéo de 5 minutes).
+- `docs/` : contrat d'ingestion média (PLT-870), modèle de production, contrat de montage (décision JSON vs OTIO, mapping MakeMyClip et HyperFrames), API de commandes, fixtures.
 
 ## Règles propres au dépôt
 

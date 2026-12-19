@@ -27,5 +27,4 @@ jobs:
       - name: Fichiers d'entrée agent
         run: test -s AGENTS.md && test -s CLAUDE.md
       - name: Tests du dépôt
-        # Même commande que dans AGENTS.md (bibliothèque standard, sans installation).
-        run: python3 -m unittest discover --start-directory tests --top-level-directory . --verbose
+        run: python3 -m unittest discover -s tests -t .
