@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://content-factory.local/schemas/v1/entities.schema.json", "title": "Content Factory — entités métier (v1)", "description": "Entités minimales de la Content Factory. Aucun média binaire : uniquement des métadonnées, des empreintes SHA-256 et des références d'objets.",
+  "x-schema-version": "1.0.0",
+  "oneOf": [{"$ref": "#/$defs/Workspace"}, {"$ref": "#/$defs/Membership"}, {"$ref": "#/$defs/Production"}, {"$ref": "#/$defs/MediaAsset"}, {"$ref": "#/$defs/Rendition"}, {"$ref": "#/$defs/Task"}, {"$ref": "#/$defs/Assignment"}, {"$ref": "#/$defs/EditSequence"}, {"$ref": "#/$defs/EditVersion"}, {"$ref": "#/$defs/ReviewComment"}, {"$ref": "#/$defs/Approval"}, {"$ref": "#/$defs/Publication"}, {"$ref": "#/$defs/AuditEvent"}],
+  "$defs": {
+    "Workspace": {
+      "type": "object", "additionalProperties": false, "required": ["id", "name", "slug", "created_at"], "properties": {
+        "id": {"type": "string", "pattern": "^ws_[0-9a-f]{32}$"}, "name": {"type": "string", "minLength": 1}, "slug": {"type": "string", "minLength": 1}, "created_at": {"type": "string", "format": "date-time"}
+      }
+    },
+    "Membership": {
+      "type": "object", "additionalProperties": false, "required": ["id", "workspace_id", "subject", "role", "created_at"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^mbr_[0-9a-f]{32}$"}, "workspace_id": {"type": "string", "pattern": "^ws_[0-9a-f]{32}$"}, "subject": {"type": "string", "minLength": 1}, "role": {"enum": ["owner", "editor", "reviewer", "publisher", "viewer"]}, "created_at": {"type": "string", "format": "date-time"}
+      }
+    },
+    "Production": {
+      "type": "object", "additionalProperties": false, "required": ["id", "workspace_id", "title", "stage", "target_ratio", "target_duration_ms", "created_at", "updated_at"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^prod_[0-9a-f]{32}$"}, "workspace_id": {"type": "string", "pattern": "^ws_[0-9a-f]{32}$"}, "stage": {"enum": ["draft", "ingest", "analysis", "edit", "review", "approved", "published", "failed"]}, "target_ratio": {"type": "string", "minLength": 1}, "target_duration_ms": {"type": "integer", "minimum": 1},
+        "created_at": {"type": "string", "format": "date-time"}, "updated_at": {"type": "string", "format": "date-time"}, "spec": {"type": ["object", "null"]}, "title": {"type": "string", "minLength": 1}
+      }
+    },
+    "MediaAsset": {
+      "type": "object", "additionalProperties": false, "required": ["id", "workspace_id", "provenance", "media", "object_ref", "created_at"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^asset_[0-9a-f]{32}$"}, "workspace_id": {"type": "string", "pattern": "^ws_[0-9a-f]{32}$"}, "provenance": {"$ref": "#/$defs/Provenance"}, "media": {"$ref": "#/$defs/MediaInfo"}, "object_ref": {"$ref": "#/$defs/ObjectRef"}, "created_at": {"type": "string", "format": "date-time"}
+      }
+    },
+    "Rendition": {
+      "type": "object", "additionalProperties": false, "required": ["id", "media_asset_id", "kind", "object_ref", "sha256", "created_at"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^rend_[0-9a-f]{32}$"}, "media_asset_id": {"type": "string", "pattern": "^asset_[0-9a-f]{32}$"}, "kind": {"enum": ["proxy", "thumbnail", "waveform", "transcript", "captions"]}, "object_ref": {"$ref": "#/$defs/ObjectRef"}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "created_at": {"type": "string", "format": "date-time"}
+      }
+    },
+    "Task": {
+      "type": "object", "additionalProperties": false, "required": ["id", "production_id", "kind", "state", "created_at", "updated_at"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^task_[0-9a-f]{32}$"}, "production_id": {"type": "string", "pattern": "^prod_[0-9a-f]{32}$"}, "kind": {"enum": ["ingest", "transcribe", "analyze", "plan_edit", "render", "publish"]}, "state": {"enum": ["pending", "leased", "running", "succeeded", "failed", "cancelled"]},
+        "created_at": {"type": "string", "format": "date-time"}, "updated_at": {"type": "string", "format": "date-time"}, "output_refs": {
+          "type": "array", "items": {"type": "object"}
+        }, "error": {"type": ["string", "null"]}
+      }
+    },
+    "Assignment": {
+      "type": "object", "additionalProperties": false, "required": ["id", "task_id", "assignee", "state", "created_at"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^assign_[0-9a-f]{32}$"}, "task_id": {"type": "string", "pattern": "^task_[0-9a-f]{32}$"}, "assignee": {"type": "string", "minLength": 1}, "state": {"enum": ["active", "released", "expired"]}, "created_at": {"type": "string", "format": "date-time"}
+      }
+    },
+    "EditSequence": {
+      "type": "object", "additionalProperties": false, "required": ["id", "production_id", "name", "created_at"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^seq_[0-9a-f]{32}$"}, "production_id": {"type": "string", "pattern": "^prod_[0-9a-f]{32}$"}, "name": {"type": "string", "minLength": 1}, "created_at": {"type": "string", "format": "date-time"}, "current_version_id": {"type": ["string", "null"], "pattern": "^ver_[0-9a-f]{32}$"}
+      }
+    },
+    "EditVersion": {
+      "type": "object", "additionalProperties": false, "required": ["id", "edit_sequence_id", "production_id", "version", "schema_version", "document", "digest", "created_by", "created_at"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^ver_[0-9a-f]{32}$"}, "edit_sequence_id": {"type": "string", "pattern": "^seq_[0-9a-f]{32}$"}, "production_id": {"type": "string", "pattern": "^prod_[0-9a-f]{32}$"}, "version": {"type": "integer", "minimum": 1}, "schema_version": {"type": "string", "minLength": 1}, "document": {"type": "object"},
+        "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}, "created_by": {"type": "string", "minLength": 1}, "created_at": {"type": "string", "format": "date-time"}, "parent_version_id": {"type": ["string", "null"], "pattern": "^ver_[0-9a-f]{32}$"}
+      }
+    },
+    "ReviewComment": {
+      "type": "object", "additionalProperties": false, "required": ["id", "production_id", "edit_version_id", "author", "body", "state", "created_at"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^cmt_[0-9a-f]{32}$"}, "production_id": {"type": "string", "pattern": "^prod_[0-9a-f]{32}$"}, "edit_version_id": {"type": "string", "pattern": "^ver_[0-9a-f]{32}$"}, "author": {"type": "string", "minLength": 1}, "body": {"type": "string", "minLength": 1}, "state": {"enum": ["open", "resolved"]},
+        "created_at": {"type": "string", "format": "date-time"}, "anchor": {"type": ["object", "null"]}, "resolved_at": {"type": ["string", "null"], "format": "date-time"}
+      }
+    },
+    "Approval": {
+      "type": "object", "additionalProperties": false, "required": ["id", "production_id", "edit_version_id", "subject", "decision", "decided_at"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^appr_[0-9a-f]{32}$"}, "production_id": {"type": "string", "pattern": "^prod_[0-9a-f]{32}$"}, "edit_version_id": {"type": "string", "pattern": "^ver_[0-9a-f]{32}$"}, "subject": {"type": "string", "minLength": 1}, "decision": {"enum": ["approved", "rejected", "changes_requested"]},
+        "decided_at": {"type": "string", "format": "date-time"}, "reason": {"type": ["string", "null"]}
+      }
+    },
+    "Publication": {
+      "type": "object", "additionalProperties": false, "required": ["id", "production_id", "edit_version_id", "target", "state"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^pub_[0-9a-f]{32}$"}, "production_id": {"type": "string", "pattern": "^prod_[0-9a-f]{32}$"}, "edit_version_id": {"type": "string", "pattern": "^ver_[0-9a-f]{32}$"}, "target": {"type": "object"}, "state": {"enum": ["draft", "scheduled", "published", "failed"]}, "caption": {"type": ["string", "null"]},
+        "external_post_id": {"type": ["string", "null"]}, "published_at": {"type": ["string", "null"], "format": "date-time"}, "error": {"type": ["string", "null"]}
+      }
+    },
+    "AuditEvent": {
+      "type": "object", "additionalProperties": false, "required": ["id", "workspace_id", "actor", "action", "at", "subject"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^audit_[0-9a-f]{32}$"}, "workspace_id": {"type": "string", "pattern": "^ws_[0-9a-f]{32}$"}, "actor": {"type": "string", "minLength": 1}, "action": {"type": "string", "minLength": 1}, "at": {"type": "string", "format": "date-time"}, "subject": {"type": "object"},
+        "production_id": {"type": ["string", "null"]}, "payload": {"type": ["object", "null"]}, "correlation_id": {"type": ["string", "null"], "pattern": "^cmd_[0-9a-f]{32}$"}, "idempotency_key": {"type": ["string", "null"]}
+      }
+    },
+    "ObjectRef": {
+      "type": "object", "additionalProperties": false, "required": ["bucket", "key"], "properties": {
+        "bucket": {"type": "string", "minLength": 1}, "key": {"type": "string", "minLength": 1}, "size_bytes": {"type": ["integer", "null"], "minimum": 0}, "etag": {"type": ["string", "null"]}
+      }
+    },
+    "Provenance": {
+      "type": "object", "additionalProperties": false, "required": ["source", "sha256"],
+      "properties": {
+        "source": {"enum": ["capture", "upload", "immich", "generated", "third_party"]}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "external_ref": {"type": ["string", "null"]}, "captured_at": {"type": ["string", "null"], "format": "date-time"}, "immutable": {"type": "boolean"}, "actor": {"type": ["string", "null"]}
+      }
+    },
+    "MediaInfo": {
+      "type": "object", "additionalProperties": false, "required": ["duration_ms", "fps", "width", "height"],
+      "properties": {
+        "duration_ms": {"type": "integer", "minimum": 1}, "fps": {"type": "number", "minimum": 1}, "width": {"type": "integer", "minimum": 1}, "height": {"type": "integer", "minimum": 1}, "container": {"type": ["string", "null"]}, "audio": {"type": ["object", "null"]}
+      }
+    }
+  }
+}
