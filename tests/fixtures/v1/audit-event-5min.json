@@ -1,0 +1,12 @@
+{
+  "id": "audit_00000000000000000000000000000001",
+  "workspace_id": "ws_00000000000000000000000000000001",
+  "production_id": "prod_00000000000000000000000000000001",
+  "actor": "editorial-agent",
+  "action": "edit.version.commit",
+  "at": "2026-12-19T09:00:00.000Z",
+  "subject": {"kind": "edit_version", "id": "ver_00000000000000000000000000000001"},
+  "payload": {"status": "ok", "version": 1},
+  "correlation_id": "cmd_00000000000000000000000000000001",
+  "idempotency_key": "commit-ep12-v1"
+}

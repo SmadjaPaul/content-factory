@@ -1,0 +1,11 @@
+{
+  "id": "pub_00000000000000000000000000000001",
+  "production_id": "prod_00000000000000000000000000000001",
+  "edit_version_id": "ver_00000000000000000000000000000001",
+  "target": {"provider": "postiz", "channel_id": "ch-reels-01", "profile": "reels"},
+  "state": "published",
+  "caption": "Épisode 12 — montage assisté, revue humaine et publication approuvée.",
+  "external_post_id": "postiz-9876",
+  "published_at": "2026-12-19T10:00:00.000Z",
+  "error": null
+}

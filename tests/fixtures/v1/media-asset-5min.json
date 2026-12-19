@@ -1,0 +1,27 @@
+{
+  "id": "asset_00000000000000000000000000000001",
+  "workspace_id": "ws_00000000000000000000000000000001",
+  "provenance": {
+    "source": "capture",
+    "sha256": "a943e6de8f0f5b3a0ac06c1c6567c377b874fa0a4121e9ae455fc19ece9dec05",
+    "external_ref": "cam-a/slot-3",
+    "captured_at": "2026-12-19T07:45:00.000Z",
+    "immutable": true,
+    "actor": "ingest-worker"
+  },
+  "media": {
+    "duration_ms": 312000,
+    "fps": 30,
+    "width": 1920,
+    "height": 1080,
+    "container": "mov",
+    "audio": {"channels": 2, "sample_rate_hz": 48000}
+  },
+  "object_ref": {
+    "bucket": "cf-originals",
+    "key": "prod/prod_00000000000000000000000000000001/rushes/cam-a-slot-3.mov",
+    "etag": "\"a943e6de8f0f5b3a0ac06c1c6567c37\"",
+    "size_bytes": 2147483648
+  },
+  "created_at": "2026-12-19T08:00:00.000Z"
+}

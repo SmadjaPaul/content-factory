@@ -1,0 +1,16 @@
+{
+  "id": "prod_00000000000000000000000000000001",
+  "workspace_id": "ws_00000000000000000000000000000001",
+  "title": "Rencontre clients — épisode 12",
+  "stage": "review",
+  "target_ratio": "9:16",
+  "target_duration_ms": 300000,
+  "created_at": "2026-12-19T08:00:00.000Z",
+  "updated_at": "2026-12-19T09:30:00.000Z",
+  "spec": {
+    "language": "fr-FR",
+    "workflow": "interview",
+    "publish_targets": ["reels"],
+    "music_bed": "src-bed-musique"
+  }
+}
