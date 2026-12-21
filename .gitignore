@@ -20,3 +20,6 @@ __pycache__/
 .terraform/
 *.tfstate
 *.tfstate.*
+
+# Jetons d'outils locaux (jamais versionnés)
+.optio-run-token
