@@ -13,6 +13,10 @@
 # Claude Code : réglages locaux
 .claude/settings.local.json
 
+# Jetons de run d'orchestration (jamais commités)
+.optio-run-token
+.optio/
+
 # Outils (garder seulement ceux du dépôt)
 node_modules/
 __pycache__/
