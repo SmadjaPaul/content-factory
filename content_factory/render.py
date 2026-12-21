@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -49,11 +50,33 @@ class RenderLimits:
     max_cpu_seconds: float = 3600.0
     max_ram_mb: int = 4096
     max_attempts: int = 3
+    #: Durée de validité d'une location : au-delà, le job est repris.
+    lease_seconds: float = 1800.0
 
     def to_dict(self) -> dict[str, Any]:
         return {"max_render_seconds": self.max_render_seconds,
                 "max_cpu_seconds": self.max_cpu_seconds,
-                "max_ram_mb": self.max_ram_mb, "max_attempts": self.max_attempts}
+                "max_ram_mb": self.max_ram_mb, "max_attempts": self.max_attempts,
+                "lease_seconds": self.lease_seconds}
+
+
+def _children_usage() -> tuple[float, int]:
+    """CPU (s) et pic mémoire (Mo) des processus enfants terminés.
+
+    ``RUSAGE_CHILDREN`` couvre Chromium, FFmpeg et le CLI HyperFrames lancés
+    par le renderer. Le pic mémoire est le plus grand ``ru_maxrss`` parmi les
+    enfants attendus depuis le démarrage du worker : c'est une borne
+    supérieure du pic du job (un worker = un job à la fois).
+    """
+    try:
+        import resource
+    except ImportError:  # plate-forme sans resource : pas de mesure enfant
+        return 0.0, 0
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    cpu = usage.ru_utime + usage.ru_stime
+    # ru_maxrss : kilo-octets sous Linux, octets sous macOS.
+    diviseur = 1024 * 1024 if sys.platform == "darwin" else 1024
+    return cpu, int(usage.ru_maxrss / diviseur)
 
 
 @dataclass(frozen=True)
@@ -125,6 +148,7 @@ class RenderJob:
     metrics: Optional[Mapping[str, Any]] = None
     worker: Optional[str] = None
     document: Optional[Mapping[str, Any]] = None
+    leased_at: Optional[float] = None
 
     def __post_init__(self) -> None:
         if not _WS_RE.match(self.workspace_id or ""):
@@ -152,7 +176,7 @@ class RenderJob:
                 "attempts": self.attempts, "max_attempts": self.max_attempts, "error": self.error,
                 "renditions": [dict(r) for r in self.renditions],
                 "metrics": dict(self.metrics) if self.metrics else None,
-                "worker": self.worker}
+                "worker": self.worker, "leased_at": self.leased_at}
 
 
 class RenderService:
@@ -161,12 +185,14 @@ class RenderService:
     def __init__(self, *, objects: ObjectStore, styles: HouseStyleRegistry,
                  clock: Callable[[], float] = time.time,
                  unit_price_per_hour_eur: float = 0.0,
-                 gate: Optional[RendererGate] = None) -> None:
+                 gate: Optional[RendererGate] = None,
+                 lease_seconds: float = RenderLimits.lease_seconds) -> None:
         self.objects = objects
         self.styles = styles
         self.clock = clock
         self.unit_price_per_hour_eur = unit_price_per_hour_eur
         self.gate = gate
+        self.lease_seconds = lease_seconds
         self._jobs: dict[str, RenderJob] = {}
         self._order: list[str] = []
         self._by_digest: dict[tuple[str, str], str] = {}
@@ -185,7 +211,8 @@ class RenderService:
         Un rendu **déjà terminé** ne bloque pas un nouveau job : le rejeu d'un
         rendu réussi est un cas normal (reproduction d'une rendition).
         """
-        cle = (job.workspace_id, job.document_digest + "|" + "|".join(job.ratios))
+        cle = (job.workspace_id,
+               "|".join((job.document_digest, job.style_ref, *sorted(job.ratios))))
         if cle in self._by_digest:
             existant = self._jobs[self._by_digest[cle]]
             if existant.state not in ("succeeded", "failed", "cancelled"):
@@ -212,13 +239,35 @@ class RenderService:
         job = self.get(job_id)
         if job.state != "pending":
             raise ConflictError(f"job {job.id} non louable depuis l'état {job.state!r}")
-        loue = self._replace(job, state="leased", worker=worker, attempts=job.attempts + 1)
+        if job.attempts >= job.max_attempts:
+            raise ConflictError(f"job {job.id} : nombre maximal de tentatives atteint "
+                                f"({job.attempts}/{job.max_attempts})")
+        loue = self._replace(job, state="leased", worker=worker, attempts=job.attempts + 1,
+                             leased_at=self.clock())
         return loue
 
     def fail(self, job_id: str, *, error: str) -> RenderJob:
         """Marque un job en échec ; il reste reprenable."""
         job = self.get(job_id)
-        return self._replace(job, state="failed", error=error)
+        if job.state not in ("leased", "running"):
+            raise ConflictError(f"job {job.id} : échec impossible depuis l'état {job.state!r}")
+        return self._replace(job, state="failed", error=error, leased_at=None)
+
+    def expire_leases(self) -> list[RenderJob]:
+        """Passe en échec (donc reprenables) les jobs dont la location a expiré.
+
+        Un worker qui meurt en cours de rendu laisserait sinon le job bloqué
+        en ``leased`` ou ``running`` pour toujours.
+        """
+        maintenant = self.clock()
+        expires: list[RenderJob] = []
+        for identifiant in self._order:
+            job = self._jobs[identifiant]
+            if (job.state in ("leased", "running") and job.leased_at is not None
+                    and maintenant - job.leased_at > self.lease_seconds):
+                expires.append(self._replace(job, state="failed", leased_at=None,
+                                             error="location expirée (worker perdu)"))
+        return expires
 
     def retry(self, job_id: str) -> RenderJob:
         """Remet un job échoué dans la file (si des tentatives restent).
@@ -233,12 +282,14 @@ class RenderService:
         if job.attempts >= job.max_attempts:
             raise ConflictError(f"job {job.id} : nombre maximal de tentatives atteint "
                                 f"({job.attempts}/{job.max_attempts})")
-        return self._replace(job, state="pending", error=None, worker=None)
+        return self._replace(job, state="pending", error=None, worker=None, leased_at=None)
 
     def cancel(self, job_id: str) -> RenderJob:
-        """Annule un job."""
+        """Annule un job qui n'est ni en cours de rendu ni terminé."""
         job = self.get(job_id)
-        return self._replace(job, state="cancelled")
+        if job.state not in ("pending", "leased", "failed"):
+            raise ConflictError(f"job {job.id} non annulable depuis l'état {job.state!r}")
+        return self._replace(job, state="cancelled", leased_at=None)
 
     # -- Rendu --------------------------------------------------------------
 
@@ -253,61 +304,91 @@ class RenderService:
         ratios: Optional[Iterable[str]] = None,
         limits: Optional[RenderLimits] = None,
     ) -> dict[str, Any]:
-        """Rend un job et publie une rendition immuable par ratio.
+        """Rend un job loué et publie une rendition immuable par ratio.
 
-        Le rendu est mesuré (temps, CPU, mémoire) et les mesures sont jointes
-        au résultat : le coût par minute s'en déduit.
+        Exige que ``worker`` détienne la location du job (sinon
+        ``max_attempts`` serait contournable) et que le document fourni ait
+        l'empreinte ``job.document_digest``. Seuls les ratios sans rendition
+        publiée sont rendus : la reprise d'un job échoué ne re-publie pas ce
+        qui l'est déjà. Les mesures (temps, CPU et pic mémoire, processus
+        enfants compris) sont comparées aux limites.
         """
         limites = limits or RenderLimits()
         job = self.get(job_id)
         self._garde_fou(job.workspace_id).require_oss_only(["cli-render", "self-hosted-render"])
-        if job.state not in ("pending", "leased"):
-            raise ConflictError(f"job {job.id} non exécutable depuis l'état {job.state!r}")
-        if document is None:
-            document = job.document
-        if document is None:
-            raise InvalidRequest(f"job {job.id} : document de montage absent "
-                                 "(le digest seul ne suffit pas à rendre)")
-        ratios_demandes = tuple(ratios) if ratios is not None else job.ratios
-        for ratio in ratios_demandes:
-            if ratio not in job.ratios:
-                raise InvalidRequest(f"ratio {ratio!r} hors du job {job.id} (demandés : {list(job.ratios)})")
+        if job.state != "leased":
+            raise ConflictError(f"job {job.id} non exécutable depuis l'état {job.state!r} "
+                                "(location préalable exigée)")
+        if job.worker != worker:
+            raise ConflictError(f"job {job.id} : location détenue par {job.worker!r}, pas {worker!r}")
+        try:
+            if document is None:
+                document = job.document
+            if document is None:
+                raise InvalidRequest(f"job {job.id} : document de montage absent "
+                                     "(le digest seul ne suffit pas à rendre)")
+            if digest(document) != job.document_digest:
+                raise InvalidRequest(f"job {job.id} : le document fourni n'a pas l'empreinte du job")
+            ratios_demandes = tuple(ratios) if ratios is not None else job.ratios
+            for ratio in ratios_demandes:
+                if ratio not in job.ratios:
+                    raise InvalidRequest(f"ratio {ratio!r} hors du job {job.id} "
+                                         f"(demandés : {list(job.ratios)})")
+        except InvalidRequest as exc:
+            # Jamais bloqué en « leased » : le job passe en échec, reprenable.
+            self.fail(job.id, error=str(exc))
+            raise
 
+        deja = {r.get("ratio") for r in job.renditions}
+        a_rendre = tuple(ratio for ratio in ratios_demandes if ratio not in deja)
         self._replace(job, state="running", worker=worker)
         depart = self.clock()
         debut_cpu = time.process_time()
-        renditions: list[Mapping[str, Any]] = []
+        debut_enfants, _ = _children_usage()
         try:
             style = self.styles.resolve(job.workspace_id, job.style_ref)
-            for ratio in ratios_demandes:
+            for ratio in a_rendre:
                 composition = build_composition(document, style, media_urls=media_urls or {}, ratio=ratio)
-                charge = self.clock() - depart
-                if charge > limites.max_render_seconds:
-                    raise InvalidRequest(f"job {job.id} : temps de rendu dépassé "
-                                        f"({charge:.1f}s > {limites.max_render_seconds:.1f}s)")
+                self._check_time(job.id, depart, limites)
                 octets = renderer(composition, ratio)
+                self._check_time(job.id, depart, limites)
                 if not isinstance(octets, (bytes, bytearray)):
                     raise InvalidRequest(f"job {job.id} : le moteur a renvoyé {type(octets).__name__}, "
                                          "des octets attendus")
-                renditions.append(self.publish(job.id, ratio=ratio, payload=bytes(octets),
-                                               sha256=hashlib.sha256(bytes(octets)).hexdigest(),
-                                               duration_ms=document.get("duration_ms", 0),
-                                               composition_digest=composition.digest))
-        except InvalidRequest:
-            self.fail(job.id, error="rendu refusé")
+                self.publish(job.id, ratio=ratio, payload=bytes(octets),
+                             sha256=hashlib.sha256(bytes(octets)).hexdigest(),
+                             duration_ms=int(document.get("duration_ms", 0)),
+                             composition_digest=composition.digest)
+            fin_enfants, ram_peak_mb = _children_usage()
+            cpu_s = (time.process_time() - debut_cpu) + (fin_enfants - debut_enfants)
+            if cpu_s > limites.max_cpu_seconds:
+                raise InvalidRequest(f"job {job.id} : CPU dépassé "
+                                     f"({cpu_s:.1f}s > {limites.max_cpu_seconds:.1f}s)")
+            if ram_peak_mb > limites.max_ram_mb:
+                raise InvalidRequest(f"job {job.id} : mémoire dépassée "
+                                     f"({ram_peak_mb} Mo > {limites.max_ram_mb} Mo)")
+        except InvalidRequest as exc:
+            self.fail(job.id, error=f"rendu refusé : {exc}")
             raise
         except Exception as exc:  # noqa: BLE001 - l'échec doit rester reprenable
             message = f"échec du moteur de rendu : {exc}"
             self.fail(job.id, error=message)
             raise InvalidRequest(message) from exc
-        cpu_ms = int((time.process_time() - debut_cpu) * 1000)
         render_ms = int((self.clock() - depart) * 1000)
-        metrics = RenderMetrics(render_ms=render_ms, cpu_ms=cpu_ms, ram_peak_mb=0,
+        metrics = RenderMetrics(render_ms=render_ms, cpu_ms=int(cpu_s * 1000), ram_peak_mb=ram_peak_mb,
                                 source_duration_ms=int(document.get("duration_ms", 0)),
                                 unit_price_per_hour_eur=self.unit_price_per_hour_eur)
-        final = self._replace(self.get(job.id), state="succeeded", error=None,
-                              renditions=tuple(renditions), metrics=metrics.to_dict())
+        # Toutes les renditions publiées du job restent attachées (reprise
+        # partielle ou sous-ensemble de ratios).
+        final = self._replace(self.get(job.id), state="succeeded", error=None, leased_at=None,
+                              metrics=metrics.to_dict())
         return final.to_dict()
+
+    def _check_time(self, job_id: str, depart: float, limites: RenderLimits) -> None:
+        charge = self.clock() - depart
+        if charge > limites.max_render_seconds:
+            raise InvalidRequest(f"job {job_id} : temps de rendu dépassé "
+                                 f"({charge:.1f}s > {limites.max_render_seconds:.1f}s)")
 
     # -- Publication --------------------------------------------------------
 
@@ -321,6 +402,10 @@ class RenderService:
         d'écrasement).
         """
         job = self.get(job_id)
+        if job.state not in ("leased", "running"):
+            raise ConflictError(f"job {job.id} : publication impossible depuis l'état {job.state!r}")
+        if ratio not in job.ratios:
+            raise InvalidRequest(f"ratio {ratio!r} hors du job {job.id}")
         empreinte = hashlib.sha256(payload).hexdigest()
         if sha256 and sha256 != empreinte:
             raise InvalidRequest(f"job {job.id} : SHA-256 déclaré {sha256!r} différent de l'empreinte "
@@ -387,8 +472,14 @@ class RenderWorker:
         self.limits = limits or RenderLimits()
 
     def run_once(self, *, document: Mapping[str, Any], media_urls: Mapping[str, str]) -> Optional[dict[str, Any]]:
-        """Prend le premier job en attente et le rend ; ``None`` si la file est vide."""
-        en_attente = self.service.pending()
+        """Rend le premier job en attente **pour ce document** ; ``None`` sinon.
+
+        Seuls les jobs dont ``document_digest`` est l'empreinte du document
+        fourni sont pris : un document n'est jamais rendu sous l'empreinte
+        d'un autre.
+        """
+        empreinte = digest(document)
+        en_attente = [job for job in self.service.pending() if job.document_digest == empreinte]
         if not en_attente:
             return None
         job = en_attente[0]
@@ -397,7 +488,7 @@ class RenderWorker:
                                 document=document, media_urls=media_urls, limits=self.limits)
 
     def drain(self, *, document: Mapping[str, Any], media_urls: Mapping[str, str]) -> list[dict[str, Any]]:
-        """Vide la file : rend chaque job en attente jusqu'à la fin (ou l'échec)."""
+        """Rend chaque job en attente pour ce document, jusqu'à la fin (ou l'échec)."""
         resultats: list[dict[str, Any]] = []
         while True:
             try:
@@ -419,10 +510,24 @@ class HyperFramesRenderer:
     """
 
     def __init__(self, *, binary: str = "hyperframes", ffmpeg: str = "ffmpeg",
-                 timeout_seconds: float = 900.0) -> None:
+                 timeout_seconds: float = 900.0, limits: Optional[RenderLimits] = None) -> None:
         self.binary = binary
         self.ffmpeg = ffmpeg
-        self.timeout_seconds = timeout_seconds
+        self.limits = limits or RenderLimits()
+        self.timeout_seconds = min(timeout_seconds, self.limits.max_render_seconds)
+
+    def _preexec(self) -> None:
+        """Limite noyau du temps CPU du sous-processus (POSIX).
+
+        La mémoire n'est pas bornée par ``RLIMIT_AS`` : Chromium réserve un
+        espace d'adressage virtuel bien supérieur à sa mémoire réelle et ne
+        démarrerait pas. Elle est bornée par la limite mémoire du conteneur
+        (cgroup, kube-ops) et vérifiée après le rendu (``ram_peak_mb``).
+        """
+        import resource
+
+        cpu = max(1, int(self.limits.max_cpu_seconds))
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
 
     def __call__(self, composition: Composition, ratio: str) -> bytes:
         """Rend la composition et renvoie les octets du fichier produit."""
@@ -445,7 +550,8 @@ class HyperFramesRenderer:
                         "--fps", str(composition.config["fps"]),
                         "--duration", str(composition.config["duration_ms"])]
             try:
-                subprocess.run(commande, check=True, capture_output=True, timeout=self.timeout_seconds)
+                subprocess.run(commande, check=True, capture_output=True, timeout=self.timeout_seconds,
+                               preexec_fn=self._preexec if sys.platform.startswith("linux") else None)
             except FileNotFoundError as exc:
                 raise DependencyMissing(f"binaire absent : {self.binary}") from exc
             except subprocess.TimeoutExpired as exc:

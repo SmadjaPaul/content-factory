@@ -109,15 +109,34 @@ pending → leased → running → succeeded
 ```
 
 * une **location** à la fois par job (`leased` n'est pas re-louable) ;
-* `retry` remet un job échoué dans la file ; le compteur de tentatives
-  est borné par `max_attempts` (3 par défaut) ;
-* un échec de moteur laisse le job **reprenable**, jamais perdu.
+  `run` exige que le worker détienne la location : chaque exécution du
+  moteur consomme une tentative, `max_attempts` (3 par défaut) n'est pas
+  contournable ;
+* `run` vérifie que le document fourni a l'empreinte `document_digest` du
+  job ; le worker ne prend que les jobs du document qu'il reçoit ;
+* `retry` remet un job échoué dans la file ; la reprise ne rend que les
+  ratios **sans** rendition publiée ;
+* un échec (moteur, document, limite) passe le job en `failed`,
+  **reprenable**, jamais bloqué en `leased` ; une location plus vieille que
+  `lease_seconds` (1800 s) est expirée par `expire_leases()` ;
+* un job terminé (`succeeded`) n'est ni annulable ni passable en échec.
 
 ### Limites de ressources
 
 `RenderLimits` borne le rendu : temps maximal (900 s), CPU (3600 s), RAM
-(4096 Mo), tentatives (3). Un dépassement de temps **interrompt** le rendu
-et échoue le job (le job reste reprenable).
+(4096 Mo), tentatives (3), location (1800 s).
+
+* **temps** : `HyperFramesRenderer` coupe le CLI au plus tard à
+  `max_render_seconds` ; le service vérifie aussi le temps écoulé avant et
+  après chaque ratio ;
+* **CPU** : `RLIMIT_CPU` sur le sous-processus (Linux), puis contrôle du CPU
+  mesuré (worker + enfants) contre `max_cpu_seconds` ;
+* **RAM** : bornée par la limite mémoire du conteneur (cgroup, kube-ops) ;
+  `RLIMIT_AS` n'est pas utilisé (Chromium réserve un espace virtuel bien
+  supérieur à sa mémoire réelle) ; le pic mesuré est contrôlé contre
+  `max_ram_mb` après le rendu.
+
+Un dépassement échoue le job, qui reste reprenable.
 
 ### Renditions immuables
 
@@ -140,8 +159,8 @@ renders/<workspace>/<production>/<ratio>-<sha256>.mp4
 | Mesure | Sens |
 |---|---|
 | `render_ms` | temps de rendu du job |
-| `cpu_ms` | temps CPU consommé |
-| `ram_peak_mb` | pic mémoire du worker |
+| `cpu_ms` | temps CPU consommé par le worker **et** ses processus enfants (Chromium, FFmpeg, CLI), via `getrusage(RUSAGE_CHILDREN)` |
+| `ram_peak_mb` | pic mémoire (`ru_maxrss`) des processus enfants : borne supérieure du pic du job (un worker rend un job à la fois) |
 | `cost_eur` | coût machine = heures de rendu × prix unitaire horaire |
 | `cost_per_minute_eur` | coût machine par **minute de source** rendue |
 
@@ -154,8 +173,8 @@ de vente.
 1. le job échoue (moteur, temps dépassé, média introuvable) → état `failed` ;
 2. `service.retry(job_id)` → retour en `pending` si des tentatives restent ;
 3. `service.lease(job_id, worker=…)` puis `service.run(…)` → nouveau rendu ;
-4. la rendition publiée est **immuable** : la même clé d'objet est réécrite,
-   le contenu est vérifié.
+4. seuls les ratios manquants sont rendus ; les renditions déjà publiées
+   sont **immuables** et restent attachées au job.
 
 ## Limites connues
 
