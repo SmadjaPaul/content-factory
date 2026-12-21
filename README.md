@@ -15,6 +15,10 @@ PLT-872 pose le backend de composition et de rendu (moteur open source
 HyperFrames, worker conteneurisé, house styles versionnés) :
 [Moteur de rendu](docs/moteur-rendu.md).
 
+PLT-996 pose le socle de l'analyse (contrat `analysis/v1`, rapport technique
+FFprobe, index de segments, jobs idempotents) :
+[Pipeline d'analyse](docs/pipeline-analyse.md).
+
 Les schémas versionnés sont dans `content_factory/schemas/v1/`, l'implémentation dans `content_factory/`.
 
 Tests (bibliothèque standard, aucune dépendance à installer) :

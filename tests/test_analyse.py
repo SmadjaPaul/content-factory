@@ -1,0 +1,324 @@
+"""Pipeline d'analyse (PLT-996) : contrat versionné, rapport ffprobe, index de segments.
+
+La tranche 1 pose le socle : un rush déjà ingéré produit un rapport technique
+(``FfmpegToolchain.probe``) et un index de segments persistés, avec des jobs
+idempotents, rejouables après échec (reprises bornées), rattachés à l'asset
+original et cloisonnés par workspace. Aucun WhisperX ni PySceneDetect ici.
+"""
+
+import json
+import unittest
+
+from content_factory.analysis import (
+    ANALYSIS_VERSION,
+    AnalysisJob,
+    AnalysisService,
+    Segment,
+    SegmentDraft,
+    TechnicalReport,
+)
+from content_factory.errors import ConflictError, InvalidRequest, NotFound, PermissionDenied
+from content_factory.media import MediaInfo
+from content_factory.models import Asset, row_to_asset
+from content_factory.schema import load_schema, validate_instance
+
+from .helpers import (
+    EPOCH, FakeMediaToolchain, PRODUCTION_A, StorageCase, WORKSPACE_A, WORKSPACE_B, chunks,
+    make_ingestion, seed_workspace,
+)
+
+PAYLOAD = b"rush-video-bytes" * 32
+
+
+def conforme(definition: str, payload: dict) -> list[str]:
+    """Valide un document contre une définition du schéma d'analyse versionné."""
+    schema = load_schema("analysis.schema.json")
+    return validate_instance(payload, {"$ref": f"#/$defs/{definition}"}, root=schema)
+
+
+class FakeSceneAnalyzer:
+    """Analyseur factice (tranche 3) : segments de scènes déterministes."""
+
+    def __init__(self, segments=(), *, version: str = "scenes/v1", fail_times: int = 0,
+                 error: str = "détection impossible") -> None:
+        self.version = version
+        self.segments = tuple(segments)
+        self.fail_times = fail_times
+        self.error = error
+        self.calls = 0
+
+    def analyze(self, path, report):
+        """Produit les segments candidats ; échoue les ``fail_times`` premiers appels."""
+        self.calls += 1
+        if self.fail_times > 0:
+            self.fail_times -= 1
+            raise InvalidRequest(self.error)
+        return self.segments
+
+
+class TestContratAnalyse(unittest.TestCase):
+    """Le contrat d'analyse est versionné et refuse toute entité hors cadre."""
+
+    def test_le_rapport_technique_respecte_le_schema_versionne(self):
+        info = MediaInfo(duration_ms=300_000, codec="h264", width=1920, height=1080,
+                         fps=25.0, container="mov,mp4,m4a")
+        rapport = TechnicalReport.from_media(
+            info, workspace_id=WORKSPACE_A, asset_id="asset-a", original_asset_id="asset-a",
+            analyzer_version="ffprobe/v1", produced_at=EPOCH)
+        self.assertEqual(ANALYSIS_VERSION, rapport.schema_version)
+        self.assertEqual([], conforme("TechnicalReport", rapport.to_row()))
+
+    def test_un_segment_valide_respecte_le_schema(self):
+        segment = Segment(id="segment_" + "0" * 32, workspace_id=WORKSPACE_A,
+                          original_asset_id="asset-original", asset_id="asset-original",
+                          analysis_id="analysis_" + "0" * 32, analyzer_version="scenes/v1",
+                          start_ms=0, end_ms=1_500, source="scene")
+        self.assertEqual([], conforme("Segment", segment.to_row()))
+
+    def test_un_segment_hors_contrat_est_refuse(self):
+        defauts = {"id": "segment_" + "0" * 32, "workspace_id": WORKSPACE_A,
+                   "original_asset_id": "asset-original", "asset_id": "asset-original",
+                   "analysis_id": "analysis_" + "0" * 32, "analyzer_version": "scenes/v1",
+                   "start_ms": 0, "end_ms": 1_000, "source": "scene"}
+        for champ, valeur in (("end_ms", 0), ("start_ms", -1), ("source", "Scene!"),
+                              ("source", ""), ("original_asset_id", "")):
+            with self.subTest(champ=champ, valeur=valeur):
+                with self.assertRaises(InvalidRequest):
+                    Segment(**{**defauts, champ: valeur})
+
+    def test_un_job_hors_contrat_est_refuse(self):
+        defauts = {"workspace_id": WORKSPACE_A, "asset_id": "asset-original",
+                   "original_asset_id": "asset-original", "analyzer_version": "scenes/v1"}
+        job = AnalysisJob(**defauts)
+        self.assertEqual("pending", job.state)
+        self.assertEqual([], conforme("AnalysisJob", job.to_row()))
+        for champ, valeur in (("analyzer_version", "pas-une-version"), ("state", "inconnu"),
+                              ("asset_id", "")):
+            with self.subTest(champ=champ, valeur=valeur):
+                with self.assertRaises(InvalidRequest):
+                    AnalysisJob(**{**defauts, champ: valeur})
+
+
+class AnalysisCase(StorageCase):
+    """Base des tests d'analyse : ingestion réelle sur magasin mémoire."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.media = FakeMediaToolchain()
+        self.ingestion = make_ingestion(self.store, self.objects, self.media, self.settings,
+                                        self.clock)
+        self.alice = seed_workspace(self.store, workspace_id=WORKSPACE_A,
+                                    subject="alice@example.org", role="editor",
+                                    production_id=PRODUCTION_A)
+        seed_workspace(self.store, workspace_id=WORKSPACE_B, subject="bob@example.org",
+                       role="admin")
+        self.analysis = AnalysisService(store=self.store, objects=self.objects, media=self.media,
+                                        settings=self.settings, clock=self.clock)
+
+    def ingest(self) -> Asset:
+        """Déroule un upload complet du rush de référence."""
+        ticket = self.ingestion.begin_upload(
+            self.alice, workspace_id=WORKSPACE_A, filename="rush-01.mov",
+            declared_size=len(PAYLOAD), production_id=PRODUCTION_A,
+            mime_type="video/quicktime")
+        for number, part in enumerate(chunks(PAYLOAD, self.settings.upload_part_size), start=1):
+            self.ingestion.upload_part(self.alice, ticket["session_id"], number, part)
+        return self.ingestion.complete_upload(self.alice, ticket["session_id"])
+
+    def proxy(self, original: Asset) -> Asset:
+        """Asset dérivé (proxy) rattaché à l'original ingéré."""
+        enfants = [row_to_asset(row) for row in self.store.list("assets",
+                                                                parent_asset_id=original.id)]
+        return next(enfant for enfant in enfants if enfant.kind == "proxy")
+
+
+class TestRapportTechnique(AnalysisCase):
+    """Un rush ingéré produit un rapport technique et un index de segments."""
+
+    def test_un_rush_ingere_produit_un_rapport_et_un_index(self):
+        asset = self.ingest()
+        analyseur = FakeSceneAnalyzer([SegmentDraft(0, 1_200, "scene"),
+                                       SegmentDraft(1_200, 3_000, "scene")])
+        job = self.analysis.analyze(asset.id, workspace_id=WORKSPACE_A, analyzer=analyseur)
+        self.assertEqual(("succeeded", 1, None), (job.state, job.attempts, job.error))
+
+        rapport = self.analysis.report_for(asset.id, workspace_id=WORKSPACE_A)
+        self.assertEqual((300_000, "h264", 1920, 1080, 25.0, "mov,mp4,m4a"),
+                         (rapport.duration_ms, rapport.codec, rapport.width, rapport.height,
+                          rapport.fps, rapport.container))
+        self.assertEqual((asset.id, asset.id),
+                         (rapport.asset_id, rapport.original_asset_id))
+        self.assertEqual([], conforme("TechnicalReport", rapport.to_row()))
+
+        segments = self.analysis.segments_for(asset.id, workspace_id=WORKSPACE_A)
+        self.assertEqual([(0, 1_200, "scene"), (1_200, 3_000, "scene")],
+                         [(s.start_ms, s.end_ms, s.source) for s in segments])
+        self.assertEqual(2, job.segment_count)
+
+    def test_le_rapport_vient_de_ffprobe_etreste_en_metadonnees(self):
+        asset = self.ingest()
+        avant = self.media.calls.count("probe")
+        self.analysis.analyze(asset.id, workspace_id=WORKSPACE_A)
+        self.assertEqual(avant + 1, self.media.calls.count("probe"))
+        lignes = self.store.list("analysis_reports", asset_id=asset.id)
+        self.assertEqual(1, len(lignes))
+        self.assertEqual([], conforme("TechnicalReport", lignes[0]))
+        json.dumps(lignes[0])  # aucune valeur binaire en base
+
+    def test_sans_analyseur_le_rapport_technique_suffit(self):
+        asset = self.ingest()
+        job = self.analysis.analyze(asset.id, workspace_id=WORKSPACE_A)
+        self.assertEqual("succeeded", job.state)
+        self.assertEqual(0, job.segment_count)
+        self.assertIsNotNone(self.analysis.report_for(asset.id, workspace_id=WORKSPACE_A))
+        self.assertEqual([], self.analysis.segments_for(asset.id, workspace_id=WORKSPACE_A))
+
+
+class TestIdempotence(AnalysisCase):
+    """Rejouer le même asset avec la même version d'analyseur ne duplique rien."""
+
+    def test_rejouer_le_meme_asset_ne_cree_pas_de_doublon(self):
+        asset = self.ingest()
+        analyseur = FakeSceneAnalyzer([SegmentDraft(0, 1_000, "scene"),
+                                       SegmentDraft(1_000, 2_000, "scene")])
+        avant = self.media.calls.count("probe")
+        premier = self.analysis.analyze(asset.id, workspace_id=WORKSPACE_A, analyzer=analyseur)
+        second = self.analysis.analyze(asset.id, workspace_id=WORKSPACE_A, analyzer=analyseur)
+        self.assertEqual(premier.id, second.id)
+        self.assertEqual("succeeded", second.state)
+        self.assertEqual(1, analyseur.calls)
+        # Le rejeu n'a ni relancé ffprobe ni créé de nouvelle ligne.
+        self.assertEqual(avant + 1, self.media.calls.count("probe"))
+        self.assertEqual(1, len(self.store.list("analysis_jobs", asset_id=asset.id)))
+        self.assertEqual(1, len(self.store.list("analysis_reports", asset_id=asset.id)))
+        self.assertEqual(2, len(self.store.list("analysis_segments", asset_id=asset.id)))
+
+    def test_une_version_d_analyseur_differente_produit_une_nouvelle_analyse(self):
+        asset = self.ingest()
+        scenes = FakeSceneAnalyzer([SegmentDraft(0, 1_000, "scene")], version="scenes/v1")
+        parole = FakeSceneAnalyzer([SegmentDraft(0, 500, "speech")], version="whisperx/v1")
+        self.analysis.analyze(asset.id, workspace_id=WORKSPACE_A, analyzer=scenes)
+        self.clock.advance(1.0)
+        self.analysis.analyze(asset.id, workspace_id=WORKSPACE_A, analyzer=parole)
+        self.assertEqual(2, len(self.store.list("analysis_jobs", asset_id=asset.id)))
+        self.assertEqual(2, len(self.store.list("analysis_reports", asset_id=asset.id)))
+        # L'index par défaut suit l'analyse la plus récente, filtrable par version.
+        self.assertEqual(["speech"], [s.source for s in
+                                      self.analysis.segments_for(asset.id,
+                                                                 workspace_id=WORKSPACE_A)])
+        self.assertEqual(["scene"], [s.source for s in self.analysis.segments_for(
+            asset.id, workspace_id=WORKSPACE_A, analyzer_version="scenes/v1")])
+
+
+class TestRepriseApresEchec(AnalysisCase):
+    """Un échec est visible, ne laisse rien de publié et reste rejouable (borné)."""
+
+    def test_un_echec_est_visible_et_rejouable(self):
+        asset = self.ingest()
+        analyseur = FakeSceneAnalyzer([SegmentDraft(0, 1_000, "scene")], fail_times=1)
+        with self.assertRaises(InvalidRequest):
+            self.analysis.analyze(asset.id, workspace_id=WORKSPACE_A, analyzer=analyseur)
+
+        jobs = self.analysis.jobs(workspace_id=WORKSPACE_A, asset_id=asset.id)
+        self.assertEqual(1, len(jobs))
+        echec = jobs[0]
+        self.assertEqual(("failed", 1), (echec.state, echec.attempts))
+        self.assertIn("détection impossible", echec.error)
+        self.assertEqual("failed", self.analysis.job(echec.id, workspace_id=WORKSPACE_A).state)
+        self.assertIsNone(self.analysis.report_for(asset.id, workspace_id=WORKSPACE_A))
+        self.assertEqual([], self.analysis.segments_for(asset.id, workspace_id=WORKSPACE_A))
+
+        repris = self.analysis.analyze(asset.id, workspace_id=WORKSPACE_A, analyzer=analyseur)
+        self.assertEqual((echec.id, "succeeded", 2, None),
+                         (repris.id, repris.state, repris.attempts, repris.error))
+        self.assertIsNotNone(self.analysis.report_for(asset.id, workspace_id=WORKSPACE_A))
+        self.assertEqual(1, len(self.analysis.segments_for(asset.id, workspace_id=WORKSPACE_A)))
+
+    def test_le_nombre_de_reprises_est_borne(self):
+        asset = self.ingest()
+        service = AnalysisService(store=self.store, objects=self.objects, media=self.media,
+                                  settings=self.settings, clock=self.clock, max_attempts=2)
+        analyseur = FakeSceneAnalyzer([SegmentDraft(0, 1_000, "scene")], fail_times=99)
+        for _ in range(2):
+            with self.assertRaises(InvalidRequest):
+                service.analyze(asset.id, workspace_id=WORKSPACE_A, analyzer=analyseur)
+        job = service.jobs(workspace_id=WORKSPACE_A, asset_id=asset.id)[0]
+        self.assertEqual(("failed", 2, 2), (job.state, job.attempts, job.max_attempts))
+        with self.assertRaises(ConflictError):
+            service.analyze(asset.id, workspace_id=WORKSPACE_A, analyzer=analyseur)
+        self.assertEqual(2, analyseur.calls)
+        self.assertEqual(2, service.job(job.id, workspace_id=WORKSPACE_A).attempts)
+
+
+class TestReferenceAssetOriginal(AnalysisCase):
+    """Les segments référencent toujours l'asset original, même analysé via un proxy."""
+
+    def test_les_segments_referencent_l_asset_original(self):
+        original = self.ingest()
+        proxy = self.proxy(original)
+        analyseur = FakeSceneAnalyzer([SegmentDraft(0, 500, "scene"),
+                                       SegmentDraft(500, 900, "scene")])
+        job = self.analysis.analyze(proxy.id, workspace_id=WORKSPACE_A, analyzer=analyseur)
+        self.assertEqual(original.id, job.original_asset_id)
+
+        rapport = self.analysis.report_for(proxy.id, workspace_id=WORKSPACE_A)
+        self.assertEqual((proxy.id, original.id), (rapport.asset_id, rapport.original_asset_id))
+        segments = self.analysis.segments_for(proxy.id, workspace_id=WORKSPACE_A)
+        self.assertEqual(2, len(segments))
+        for segment in segments:
+            self.assertEqual(original.id, segment.original_asset_id)
+            self.assertEqual(proxy.id, segment.asset_id)
+            self.assertTrue(segment.id.startswith("segment_"))
+            self.assertEqual([], conforme("Segment", segment.to_row()))
+
+    def test_un_asset_inconnu_est_signale(self):
+        with self.assertRaises(NotFound):
+            self.analysis.analyze("asset-inconnu", workspace_id=WORKSPACE_A)
+        with self.assertRaises(NotFound):
+            self.analysis.report_for("asset-inconnu", workspace_id=WORKSPACE_A)
+        with self.assertRaises(NotFound):
+            self.analysis.segments_for("asset-inconnu", workspace_id=WORKSPACE_A)
+
+
+class TestIsolationWorkspaces(AnalysisCase):
+    """Rapports, jobs et segments ne franchissent jamais la frontière du workspace."""
+
+    def test_un_autre_workspace_ne_peut_pas_analyser_l_asset(self):
+        asset = self.ingest()
+        with self.assertRaises(PermissionDenied):
+            self.analysis.analyze(asset.id, workspace_id=WORKSPACE_B)
+        self.assertEqual([], self.store.list("analysis_jobs"))
+
+    def test_les_rapports_et_segments_sont_cloisonnes(self):
+        asset = self.ingest()
+        analyseur = FakeSceneAnalyzer([SegmentDraft(0, 1_000, "scene")])
+        job = self.analysis.analyze(asset.id, workspace_id=WORKSPACE_A, analyzer=analyseur)
+        actions = (
+            lambda: self.analysis.report_for(asset.id, workspace_id=WORKSPACE_B),
+            lambda: self.analysis.segments_for(asset.id, workspace_id=WORKSPACE_B),
+            lambda: self.analysis.segments_between(asset.id, workspace_id=WORKSPACE_B,
+                                                   start_ms=0, end_ms=1_000),
+            lambda: self.analysis.job(job.id, workspace_id=WORKSPACE_B),
+            lambda: self.analysis.analyze(asset.id, workspace_id=WORKSPACE_B),
+        )
+        for action in actions:
+            with self.assertRaises(PermissionDenied):
+                action()
+        self.assertEqual([], self.analysis.jobs(workspace_id=WORKSPACE_B))
+        self.assertEqual(1, len(self.analysis.segments_for(asset.id, workspace_id=WORKSPACE_A)))
+
+    def test_l_index_est_interrogeable_par_intervalle(self):
+        asset = self.ingest()
+        analyseur = FakeSceneAnalyzer([SegmentDraft(0, 1_000, "scene"),
+                                       SegmentDraft(1_000, 2_500, "scene"),
+                                       SegmentDraft(4_000, 5_000, "scene")])
+        self.analysis.analyze(asset.id, workspace_id=WORKSPACE_A, analyzer=analyseur)
+        debut_fin = lambda debut, fin: [(s.start_ms, s.end_ms) for s in self.analysis.segments_between(
+            asset.id, workspace_id=WORKSPACE_A, start_ms=debut, end_ms=fin)]
+        self.assertEqual([(0, 1_000), (1_000, 2_500)], debut_fin(900, 1_500))
+        self.assertEqual([(4_000, 5_000)], debut_fin(3_000, 4_500))
+        self.assertEqual([], debut_fin(2_500, 4_000))
+        with self.assertRaises(InvalidRequest):
+            debut_fin(1_000, 1_000)
+        with self.assertRaises(InvalidRequest):
+            debut_fin(-1, 1_000)
