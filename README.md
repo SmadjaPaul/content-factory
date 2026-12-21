@@ -11,6 +11,10 @@ PRD-208 pose les contrats métier et le format intermédiaire de montage (`edit-
 
 PLT-870 pose le contrat d'ingestion média : [Ingestion média](docs/ingestion-media.md).
 
+PLT-872 pose le backend de composition et de rendu (moteur open source
+HyperFrames, worker conteneurisé, house styles versionnés) :
+[Moteur de rendu](docs/moteur-rendu.md).
+
 Les schémas versionnés sont dans `content_factory/schemas/v1/`, l'implémentation dans `content_factory/`.
 
 Tests (bibliothèque standard, aucune dépendance à installer) :
