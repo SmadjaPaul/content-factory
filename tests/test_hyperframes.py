@@ -3,8 +3,8 @@
 Le moteur (heygen-com/hyperframes) rend une composition HTML/CSS/JS en MP4.
 L'adaptateur Content Factory traduit le document de montage en cette
 composition : mêmes entrées ⇒ même sortie (empreinte stable), ratios 16:9 et
-9:16, titres, lower thirds, sous-titres graphiques, transitions, overlays et
-graphiques.
+9:16, titres, lower thirds, sous-titres graphiques, transitions et overlays du
+contrat ; refus des valeurs hors contrat (injection CSS, HTML ou JS).
 """
 
 import json
@@ -141,20 +141,76 @@ class TestElementsDeComposition(unittest.TestCase):
         composition = build_composition(document, style_par_defaut(), media_urls=URLS)
         self.assertIn("Rencontre clients", composition.html)
 
-    def test_un_graphique_est_dessine_en_svg(self):
+    def test_un_overlay_hors_contrat_est_refuse(self):
+        # Le contrat edit-document/v1 n'a pas de type « chart » ni de champ « data ».
         document = fixture("edit-document")
         document["tracks"].append({
             "id": "o-chart", "kind": "overlay",
             "elements": [{
-                "id": "chart-ca", "kind": "chart", "style": "bar",
-                "start_ms": 0, "end_ms": 100000,
-                "position": {"x": 0.5, "y": 0.3},
-                "data": {"series": [{"label": "A", "value": 3}, {"label": "B", "value": 7}]},
+                "id": "chart-ca", "kind": "chart", "start_ms": 0, "end_ms": 100000,
+                "data": {"series": [{"label": "A", "value": 3}]},
             }],
         })
+        with self.assertRaises(InvalidRequest):
+            build_composition(document, style_par_defaut(), media_urls=URLS)
+
+    def test_un_overlay_texte_du_contrat_est_rendu_et_positionne(self):
+        document = fixture("edit-document")
+        document["tracks"].append({
+            "id": "o-texte", "kind": "overlay",
+            "elements": [{"id": "txt-1", "kind": "text", "text": "Chiffre clé",
+                          "position": {"x": 0.25, "y": 0.2}, "start_ms": 1000, "end_ms": None}],
+        })
         composition = build_composition(document, style_par_defaut(), media_urls=URLS)
-        self.assertIn("<svg", composition.html)
-        self.assertIn('data-chart-id="chart-ca"', composition.html)
+        self.assertIn('class="overlay-text" data-overlay-id="txt-1"', composition.html)
+        # end_ms nul : l'overlay court jusqu'à la fin du document.
+        self.assertIn('data-start-ms="1000" data-out-ms="300000"', composition.html)
+        self.assertRegex(composition.css, r"\.overlay-text, \.overlay-lower-third[^{]*\{ position: absolute;")
+
+    def test_les_valeurs_numeriques_non_typees_sont_refusees(self):
+        for chemin, valeur in ((("timebase", "fps"), "30; alert(1)"),
+                               (("duration_ms",), "1;alert(1)"),
+                               (("tracks", 0, "clips", 0, "start_ms"), '0" onerror="x'),
+                               (("audio", "mix", 0, "gain_db"), "0\" onplay=\"x")):
+            document = fixture("edit-document")
+            cible = document
+            for cle in chemin[:-1]:
+                cible = cible[cle]
+            cible[chemin[-1]] = valeur
+            with self.subTest(chemin=chemin), self.assertRaises(InvalidRequest):
+                build_composition(document, style_par_defaut(), media_urls=URLS)
+
+    def test_un_nombre_non_fini_est_refuse(self):
+        document = fixture("edit-document")
+        document["audio"]["mix"][0]["gain_db"] = float("nan")
+        with self.assertRaises(InvalidRequest):
+            build_composition(document, style_par_defaut(), media_urls=URLS)
+
+    def test_la_transition_est_centree_sur_le_clip_d_arrivee(self):
+        document = fixture("edit-document")
+        composition = build_composition(document, style_par_defaut(), media_urls=URLS)
+        # clip-2 commence à 128000 ms, dissolve de 400 ms : 127800 → 128200.
+        self.assertIn('data-start-ms="127800" data-out-ms="128200" data-duration-ms="400"',
+                      composition.html)
+
+    def test_le_volume_audio_est_borne_a_un(self):
+        document = fixture("edit-document")
+        document["audio"]["mix"][0]["gain_db"] = 6.0
+        composition = build_composition(document, style_par_defaut(), media_urls=URLS)
+        self.assertIn("audio.volume = Math.min(1, Math.max(0,", composition.js)
+
+    def test_le_fond_musical_couvre_tout_le_document(self):
+        document = fixture("edit-document")
+        composition = build_composition(document, style_par_defaut(), media_urls=URLS)
+        self.assertIn('class="music-bed" data-source-id="src-bed-musique" data-start-ms="0"'
+                      ' data-in-ms="0" data-out-ms="300000"', composition.html)
+
+    def test_une_url_de_media_non_http_est_refusee(self):
+        document = fixture("edit-document")
+        for url in ("javascript:alert(1)", "file:///etc/passwd", "data:video/mp4;base64,AA"):
+            with self.subTest(url=url), self.assertRaises(InvalidRequest):
+                build_composition(document, style_par_defaut(),
+                                  media_urls={**URLS, "src-cam-a": url})
 
     def test_les_positions_normalisees_sont_converties_en_pourcentages(self):
         self.assertEqual("left: 25%; top: 50%",
@@ -215,6 +271,29 @@ class TestHouseStyle(unittest.TestCase):
     def test_un_style_inconnu_tombe_sur_le_defaut(self):
         registry = HouseStyleRegistry()
         self.assertEqual("defaut", registry.resolve("ws_" + "0" * 32, "inconnu").name)
+
+    def test_un_jeton_qui_sort_du_css_est_refuse(self):
+        registry = HouseStyleRegistry()
+        for jetons in ({"accent": "red;}</style><script>alert(1)</script>"},
+                       {"font_family": "Inter;}</style><script>alert(1)</script>"},
+                       {"title_size": "56px; background: url(x)"},
+                       {"safe_margin": "0.06"},
+                       {"safe_margin": float("nan")},
+                       {"inconnu": "#000"}):
+            style = HouseStyle(id="hs_x", workspace_id="ws_" + "0" * 32, version=1, name="pirate",
+                               tokens=jetons, created_at="2026-12-19T08:00:00.000Z")
+            with self.subTest(jetons=jetons):
+                with self.assertRaises(InvalidRequest):
+                    registry.publish(style)
+                # Défense en profondeur : un style non publié ne passe pas non plus.
+                with self.assertRaises(InvalidRequest):
+                    build_composition(fixture("edit-document"), style, media_urls=URLS)
+
+    def test_les_jetons_publies_sont_figes(self):
+        style = HouseStyle(id="hs_1", workspace_id="ws_" + "0" * 32, version=1, name="clair",
+                           tokens={"accent": "#00ff00"}, created_at="2026-12-19T08:00:00.000Z")
+        with self.assertRaises(TypeError):
+            style.tokens["accent"] = "#ff0000"  # type: ignore[index]
 
     def test_le_registre_refuse_un_style_d_un_autre_workspace(self):
         registry = HouseStyleRegistry()

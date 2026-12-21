@@ -7,8 +7,10 @@ en MP4, de façon déterministe, avec son CLI (`preview`, `check`, `snapshot`,
 * chaque piste du document devient des éléments DOM pilotés par une timeline
   déterministe (le temps d'une image est ``floor(temps × fps)``) ;
 * les positions normalisées (0..1) deviennent des pourcentages CSS ;
-* les sous-titres, lower thirds, titres, overlays et graphiques deviennent des
-  éléments HTML (les graphiques en SVG inline, sans dépendance externe) ;
+* les sous-titres, lower thirds, titres et overlays du contrat (texte, logo,
+  forme, image) deviennent des éléments HTML ; le document est validé contre
+  le schéma avant toute insertion (les graphiques attendent une évolution du
+  contrat, PRD-208) ;
 * les transitions déclarées deviennent des classes CSS et des clefs de
   timeline.
 
@@ -26,24 +28,33 @@ from __future__ import annotations
 
 import html
 import json
+import math
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
+from urllib.parse import urlsplit
 
 from .canonical import digest
+from .edit import validate_edit_document
 from .errors import InvalidRequest
-from .house_style import HouseStyle
+from .house_style import DEFAULT_TOKENS, HouseStyle, validate_tokens
+from .schema import load_schema, validate_instance
 
 #: Ratios sociaux gérés par le POC (large et vertical).
 RATIOS: dict[str, tuple[int, int]] = {"16:9": (1920, 1080), "9:16": (1080, 1920)}
 
-#: Types d'overlays traduits en classes CSS dédiées.
+#: Types d'overlays du contrat `edit-document/v1` traduits en classes CSS.
+#: Le contrat n'autorise que ces cinq types ; les graphiques demanderont une
+#: évolution du contrat (PRD-208).
 OVERLAY_CLASSES: dict[str, str] = {
-    "title": "overlay-title",
+    "text": "overlay-text",
     "lower_third": "overlay-lower-third",
-    "subtitle": "overlay-subtitle",
-    "chart": "overlay-chart",
     "logo": "overlay-logo",
+    "shape": "overlay-shape",
+    "image": "overlay-image",
 }
+
+#: Schémas d'URL de média acceptés (jamais `javascript:`, `file:`, `data:`).
+MEDIA_URL_SCHEMES = ("https", "http")
 
 #: Transitions du contrat traduites en classes CSS.
 TRANSITION_CLASSES: dict[str, str] = {
@@ -103,11 +114,31 @@ class Scene:
 # --- Helpers ----------------------------------------------------------------
 
 
+def _int(value: Any, champ: str, default: int = 0) -> int:
+    """Entier typé pour le JS et les attributs ; refuse tout le reste."""
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise InvalidRequest(f"{champ} : entier attendu")
+    return value
+
+
+def _number(value: Any, champ: str, default: float = 0.0) -> float:
+    """Nombre fini typé (refuse booléens, chaînes, NaN et infinis)."""
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise InvalidRequest(f"{champ} : nombre fini attendu")
+    return float(value)
+
+
 def _percent(value: Any, fallback: float = 0.0) -> str:
     """Convertit une position normalisée (0..1) en pourcentage CSS."""
     try:
         nombre = float(value)
     except (TypeError, ValueError):
+        nombre = fallback
+    if not math.isfinite(nombre):
         nombre = fallback
     nombre = min(max(nombre, 0.0), 1.0)
     return f"{round(nombre * 100, 3):g}%"
@@ -131,19 +162,34 @@ def _escape(text: Any) -> str:
 
 def _clip_length(clip: Mapping[str, Any]) -> int:
     """Durée du clip sur la timeline (prise en compte de la vitesse)."""
-    try:
-        ratio = float(clip.get("speed") or 1.0)
-    except (TypeError, ValueError):
-        ratio = 1.0
-    return int(round((clip.get("out_ms", 0) - clip.get("in_ms", 0)) / max(ratio, 1e-6)))
+    ratio = _number(clip.get("speed"), "clip.speed", 1.0) or 1.0
+    duree = _int(clip.get("out_ms"), "clip.out_ms") - _int(clip.get("in_ms"), "clip.in_ms")
+    return int(round(duree / max(ratio, 1e-6)))
 
 
-def _transition_between(transition: Mapping[str, Any]) -> Mapping[str, Any]:
-    """Normalise une transition déclarée (durée par défaut : une image)."""
+def _clip_starts(document: Mapping[str, Any]) -> dict[str, int]:
+    """Position de chaque clip sur la timeline (``start_ms``, 0 par défaut)."""
+    departs: dict[str, int] = {}
+    for track in document.get("tracks") or []:
+        for clip in track.get("clips") or []:
+            departs[str(clip.get("id"))] = _int(clip.get("start_ms"), "clip.start_ms")
+    return departs
+
+
+def _transition_between(transition: Mapping[str, Any], starts: Mapping[str, int]) -> Mapping[str, Any]:
+    """Normalise une transition déclarée.
+
+    Le contrat ne porte pas de ``start_ms`` pour une transition : elle est
+    centrée sur le début du clip d'arrivée (``to_clip``).
+    """
+    duree = _int(transition.get("duration_ms"), "transition.duration_ms")
+    arrivee = starts.get(str(transition.get("to_clip")))
+    if arrivee is None:
+        raise InvalidRequest(f"transition {transition.get('id')!r} : clip d'arrivée inconnu")
+    depart = max(arrivee - duree // 2, 0)
     return {"id": transition.get("id"), "type": transition.get("type"),
             "from_clip": transition.get("from_clip"), "to_clip": transition.get("to_clip"),
-            "start_ms": transition.get("start_ms", 0),
-            "duration_ms": transition.get("duration_ms", 0)}
+            "start_ms": depart, "end_ms": depart + duree, "duration_ms": duree}
 
 
 # --- Construction ------------------------------------------------------------
@@ -185,6 +231,9 @@ def _media_urls(document: Mapping[str, Any], media_urls: Mapping[str, str]) -> d
     for identifiant in _used_source_ids(document):
         url = media_urls.get(identifiant)
         if url:
+            schema = urlsplit(str(url)).scheme.lower()
+            if schema not in MEDIA_URL_SCHEMES:
+                raise InvalidRequest(f"source {identifiant} : schéma d'URL {schema!r} refusé")
             resolues[identifiant] = str(url)
         else:
             manquantes.append(identifiant)
@@ -212,9 +261,10 @@ def _build_video_elements(document: Mapping[str, Any], urls: Mapping[str, str]) 
                 " data-duration-ms=\"{duration}\" data-speed=\"{speed}\""
                 " src=\"{url}\" muted playsinline preload=\"auto\"></video>".format(
                     clip=_escape(clip.get("id")), source=_escape(source_id),
-                    start=clip.get("start_ms", 0), in_ms=clip.get("in_ms", 0),
-                    out_ms=clip.get("out_ms", 0), duration=_clip_length(clip),
-                    speed=clip.get("speed") or 1.0, url=_escape(url)))
+                    start=_int(clip.get("start_ms"), "clip.start_ms"),
+                    in_ms=_int(clip.get("in_ms"), "clip.in_ms"),
+                    out_ms=_int(clip.get("out_ms"), "clip.out_ms"), duration=_clip_length(clip),
+                    speed=_number(clip.get("speed"), "clip.speed", 1.0) or 1.0, url=_escape(url)))
     return elements
 
 
@@ -234,16 +284,18 @@ def _build_audio_elements(document: Mapping[str, Any], urls: Mapping[str, str]) 
             if not url:
                 raise InvalidRequest(f"source {source_id!r} : URL de média absente pour le rendu")
             entree = gains.get(clip.get("id")) or {}
-            gain_db = entree.get("gain_db", 0.0)
+            gain_db = _number(entree.get("gain_db"), "mix.gain_db")
             elements.append(
                 "      <audio class=\"mix\" data-clip-id=\"{clip}\" data-source-id=\"{source}\""
                 " data-start-ms=\"{start}\" data-in-ms=\"{in_ms}\" data-out-ms=\"{out_ms}\""
                 " data-gain-db=\"{gain}\" data-fade-in-ms=\"{fade_in}\" data-fade-out-ms=\"{fade_out}\""
                 " src=\"{url}\" preload=\"auto\"></audio>".format(
                     clip=_escape(clip.get("id")), source=_escape(source_id),
-                    start=clip.get("start_ms", 0), in_ms=clip.get("in_ms", 0),
-                    out_ms=clip.get("out_ms", 0), gain=gain_db,
-                    fade_in=entree.get("fade_in_ms", 0), fade_out=entree.get("fade_out_ms", 0),
+                    start=_int(clip.get("start_ms"), "clip.start_ms"),
+                    in_ms=_int(clip.get("in_ms"), "clip.in_ms"),
+                    out_ms=_int(clip.get("out_ms"), "clip.out_ms"), gain=gain_db,
+                    fade_in=_int(entree.get("fade_in_ms"), "mix.fade_in_ms"),
+                    fade_out=_int(entree.get("fade_out_ms"), "mix.fade_out_ms"),
                     url=_escape(url)))
     bed = mixage.get("music_bed") or {}
     if bed.get("source_id"):
@@ -251,9 +303,12 @@ def _build_audio_elements(document: Mapping[str, Any], urls: Mapping[str, str]) 
         if bed_url:
             elements.append(
                 "      <audio class=\"music-bed\" data-source-id=\"{source}\""
-                " data-start-ms=\"0\" data-gain-db=\"{gain}\" data-ducking=\"{ducking}\""
+                " data-start-ms=\"0\" data-in-ms=\"0\" data-out-ms=\"{fin}\""
+                " data-gain-db=\"{gain}\" data-ducking=\"{ducking}\""
                 " src=\"{url}\" preload=\"auto\"></audio>".format(
-                    source=_escape(bed["source_id"]), gain=bed.get("gain_db", 0.0),
+                    source=_escape(bed["source_id"]),
+                    fin=_int(document.get("duration_ms"), "duration_ms"),
+                    gain=_number(bed.get("gain_db"), "music_bed.gain_db"),
                     ducking="true" if bed.get("ducking") else "false", url=_escape(bed_url)))
     return elements
 
@@ -268,54 +323,15 @@ def _build_subtitle_elements(document: Mapping[str, Any]) -> list[str]:
             elements.append(
                 "      <div class=\"subtitle\" data-cue-index=\"{index}\""
                 " data-start-ms=\"{start}\" data-out-ms=\"{end}\" lang=\"{lang}\">{texte}</div>".format(
-                    index=_escape(cue.get("index")), start=cue.get("in_ms", 0),
-                    end=cue.get("out_ms", 0), lang=_escape(track.get("language") or "fr-FR"),
+                    index=_int(cue.get("index"), "cue.index"), start=_int(cue.get("in_ms"), "cue.in_ms"),
+                    end=_int(cue.get("out_ms"), "cue.out_ms"), lang=_escape(track.get("language") or "fr-FR"),
                     texte=_escape(cue.get("text"))))
     return elements
 
 
-def _chart_svg(element: Mapping[str, Any]) -> str:
-    """Graphique en SVG inline : barres ou courbe, sans dépendance externe."""
-    donnees = (element.get("data") or {}).get("series") or []
-    largeur, hauteur = 480, 270
-    identifiant = _escape(element.get("id"))
-    if not donnees:
-        return ("      <svg class=\"chart-svg\" data-chart-id=\"{id}\" viewBox=\"0 0 {w} {h}\""
-                " role=\"img\" aria-label=\"graphique vide\"></svg>").format(
-            id=identifiant, w=largeur, h=hauteur)
-    valeurs = []
-    for point in donnees:
-        try:
-            valeurs.append(abs(float(point.get("value") or 0.0)))
-        except (TypeError, ValueError):
-            valeurs.append(0.0)
-    maximum = max(valeurs) or 1.0
-    style = str(element.get("style") or "bar")
-    if style == "line":
-        points = []
-        pas = largeur / max(len(valeurs) - 1, 1)
-        for index, valeur in enumerate(valeurs):
-            points.append(f"{round(index * pas, 2)},{round(hauteur - (valeur / maximum) * hauteur, 2)}")
-        return ("      <svg class=\"chart-svg\" data-chart-id=\"{id}\" viewBox=\"0 0 {w} {h}\""
-                " role=\"img\" aria-label=\"graphique en courbe\">"
-                "<polyline class=\"chart-line\" fill=\"none\" points=\"{pts}\" />"
-                "</svg>").format(id=identifiant, w=largeur, h=hauteur, pts=" ".join(points))
-    largeur_barre = largeur / max(len(valeurs), 1)
-    barres = []
-    for index, valeur in enumerate(valeurs):
-        hauteur_barre = round((valeur / maximum) * hauteur, 2)
-        x = round(index * largeur_barre + largeur_barre * 0.15, 2)
-        y = round(hauteur - hauteur_barre, 2)
-        largeur_reelle = round(largeur_barre * 0.7, 2)
-        barres.append(f"<rect class=\"chart-bar\" x=\"{x}\" y=\"{y}\" width=\"{largeur_reelle}\""
-                      f" height=\"{hauteur_barre}\" />")
-    return ("      <svg class=\"chart-svg\" data-chart-id=\"{id}\" viewBox=\"0 0 {w} {h}\""
-            " role=\"img\" aria-label=\"graphique en barres\">{barres}</svg>").format(
-        id=identifiant, w=largeur, h=hauteur, barres="".join(barres))
-
-
 def _build_overlay_elements(document: Mapping[str, Any]) -> list[str]:
-    """Éléments d'overlay : titre, lower third, logo, graphique."""
+    """Éléments d'overlay du contrat : texte, lower third, logo, forme, image."""
+    duree = _int(document.get("duration_ms"), "duration_ms")
     elements: list[str] = []
     for track in document.get("tracks") or []:
         if track.get("kind") != "overlay":
@@ -327,17 +343,10 @@ def _build_overlay_elements(document: Mapping[str, Any]) -> list[str]:
             attributs = (
                 f"data-overlay-id=\"{_escape(element.get('id'))}\""
                 f" data-overlay-kind=\"{_escape(kind)}\""
-                f" data-start-ms=\"{element.get('start_ms', 0)}\""
-                f" data-out-ms=\"{element.get('end_ms', 0)}\""
+                f" data-start-ms=\"{_int(element.get('start_ms'), 'overlay.start_ms')}\""
+                f" data-out-ms=\"{_int(element.get('end_ms'), 'overlay.end_ms', duree)}\""
                 f" style=\"{_escape(position)}\"")
-            if kind == "chart":
-                elements.append(f"      <div class=\"{classe}\" {attributs}>")
-                elements.append(_chart_svg(element))
-                elements.append("      </div>")
-                continue
             contenu = element.get("text") or ""
-            if kind == "title":
-                contenu = contenu or element.get("label") or ""
             elements.append(
                 f"      <div class=\"{classe}\" {attributs}>{_escape(contenu)}</div>")
     return elements
@@ -353,23 +362,29 @@ def _build_title_element(document: Mapping[str, Any]) -> list[str]:
 
 def _build_transition_elements(document: Mapping[str, Any]) -> list[str]:
     """Marqueurs de transition : la classe CSS porte le type de transition."""
+    departs = _clip_starts(document)
     elements: list[str] = []
     for transition in document.get("transitions") or []:
-        normalise = _transition_between(transition)
+        normalise = _transition_between(transition, departs)
         classe = TRANSITION_CLASSES.get(str(normalise.get("type")), "transition-cut")
         elements.append(
             "      <div class=\"transition-marker {classe}\" data-transition-id=\"{id}\""
             " data-transition=\"{type}\" data-from-clip=\"{avant}\" data-to-clip=\"{apres}\""
-            " data-start-ms=\"{depart}\" data-duration-ms=\"{duree}\"></div>".format(
+            " data-start-ms=\"{depart}\" data-out-ms=\"{fin}\" data-duration-ms=\"{duree}\"></div>".format(
                 classe=classe, id=_escape(normalise.get("id")), type=_escape(normalise.get("type")),
                 avant=_escape(normalise.get("from_clip")), apres=_escape(normalise.get("to_clip")),
-                depart=normalise.get("start_ms", 0), duree=normalise.get("duration_ms", 0)))
+                depart=normalise["start_ms"], fin=normalise["end_ms"], duree=normalise["duration_ms"]))
     return elements
 
 
 def _build_css(tokens: Mapping[str, Any], largeur: int, hauteur: int) -> str:
-    """Feuille de style de la composition (déterministe, sans ressource externe)."""
-    marge = round(float(tokens.get("safe_margin", 0.06)) * 100, 3)
+    """Feuille de style de la composition (déterministe, sans ressource externe).
+
+    Les jetons sont revalidés ici (liste blanche) : aucune valeur ne peut
+    sortir de sa déclaration CSS ni fermer la balise ``<style>``.
+    """
+    tokens = {**DEFAULT_TOKENS, **validate_tokens(tokens)}
+    marge = round(float(tokens["safe_margin"]) * 100, 3)
     return f"""/* Composition Content Factory — house style */
 :root {{
   --accent: {tokens.get("accent", "#1f6feb")};
@@ -413,15 +428,16 @@ body {{
   background: rgba(11, 15, 25, 0.82); border-left: 6px solid var(--accent);
   font-size: var(--lower-third-size); font-weight: 600;
 }}
-/* Éléments posés en pourcentage : centrés sur leur point d'ancrage. */
-.overlay-lower-third, .overlay-chart, .overlay-logo {{ transform: translate(-50%, -50%); }}
+.overlay-text {{ font-size: var(--lower-third-size); font-weight: 600; }}
+/* Éléments posés en pourcentage : positionnés et centrés sur leur ancrage. */
+.overlay-text, .overlay-lower-third, .overlay-logo, .overlay-shape, .overlay-image,
+.overlay-generic {{ position: absolute; transform: translate(-50%, -50%); }}
 /* Éléments visibles seulement pendant leur plage de temps. */
-.subtitle, .overlay-lower-third, .overlay-chart, .overlay-logo {{ display: none; }}
-.subtitle.is-active, .overlay-lower-third.is-active,
-.overlay-chart.is-active, .overlay-logo.is-active {{ display: block; }}
-.chart-svg {{ width: 480px; height: 270px; }}
-.chart-bar {{ fill: var(--accent); }}
-.chart-line {{ stroke: var(--accent); stroke-width: 4; }}
+.subtitle, .overlay-text, .overlay-lower-third, .overlay-logo, .overlay-shape,
+.overlay-image, .overlay-generic {{ display: none; }}
+.subtitle.is-active, .overlay-text.is-active, .overlay-lower-third.is-active,
+.overlay-logo.is-active, .overlay-shape.is-active, .overlay-image.is-active,
+.overlay-generic.is-active {{ display: block; }}
 .transition-marker {{ display: none; }}
 .transition-dissolve {{ transition: opacity 400ms ease; }}
 .transition-fade {{ transition: opacity 400ms ease; }}
@@ -438,9 +454,12 @@ def _build_js(document: Mapping[str, Any], fps: float) -> str:
     contente donc d'un état synchronisé sur l'image courante
     (``floor(temps × fps)``), sans animation non déterministe.
     """
-    duree = document.get("duration_ms", 0)
+    duree = _int(document.get("duration_ms"), "duration_ms")
+    fps = _number(fps, "timebase.fps", 30.0)
     types = sorted({str((transition or {}).get("type") or "cut")
                     for transition in document.get("transitions") or []})
+    # Aucune séquence « </ » ne doit pouvoir fermer la balise <script>.
+    types_js = json.dumps(types, ensure_ascii=False).replace("</", "<\\/")
     return f"""/* Pilotage de la composition — Content Factory */
 (function () {{
   "use strict";
@@ -452,7 +471,7 @@ def _build_js(document: Mapping[str, Any], fps: float) -> str:
   var audios = all("audio");
   var windows = all("[data-start-ms]");
   // Types de transition du contrat, appliqués par le moteur.
-  var TRANSITIONS = {json.dumps(types, ensure_ascii=False)};
+  var TRANSITIONS = {types_js};
 
   function frameAt(timeMs) {{
     return Math.floor((timeMs / 1000) * FPS);
@@ -487,7 +506,9 @@ def _build_js(document: Mapping[str, Any], fps: float) -> str:
                             (Number(audio.dataset.outMs) - Number(audio.dataset.inMs));
       if (visible) {{
         syncMedia(audio, timeMs, 1);
-        audio.volume = Math.pow(10, Number(audio.dataset.gainDb || 0) / 20);
+        // HTMLMediaElement.volume est borné à [0, 1] : un gain positif est
+        // plafonné à 0 dB (l'amplification relève du mixage FFmpeg).
+        audio.volume = Math.min(1, Math.max(0, Math.pow(10, Number(audio.dataset.gainDb || 0) / 20)));
         audio.classList.add("is-active");
       }} else {{
         audio.classList.remove("is-active");
@@ -528,8 +549,8 @@ def _config(document: Mapping[str, Any], ratio: str, largeur: int, hauteur: int)
         "ratio": ratio,
         "width": largeur,
         "height": hauteur,
-        "fps": (document.get("timebase") or {}).get("fps", 30),
-        "duration_ms": document.get("duration_ms", 0),
+        "fps": _number((document.get("timebase") or {}).get("fps"), "timebase.fps", 30.0),
+        "duration_ms": _int(document.get("duration_ms"), "duration_ms"),
         "container": output.get("container", "mp4"),
         "video_codec": output.get("video_codec", "h264"),
         "audio_codec": output.get("audio_codec", "aac"),
@@ -552,9 +573,18 @@ def build_composition(
     objet dans le stockage : le document ne contient que des références, jamais
     les octets.
     """
-    if document.get("schema_version") != "edit-document/v1":
-        raise InvalidRequest(f"schema_version {document.get('schema_version')!r} : "
+    if not isinstance(document, Mapping) or document.get("schema_version") != "edit-document/v1":
+        version = document.get("schema_version") if isinstance(document, Mapping) else None
+        raise InvalidRequest(f"schema_version {version!r} : "
                              "version de document de montage non prise en charge")
+    # Contrat complet (types, énumérations, champs inconnus) avant toute
+    # insertion d'une valeur dans le HTML, le CSS ou le JS.
+    # Le schéma d'abord : les invariants métier supposent des types conformes.
+    anomalies = validate_instance(document, load_schema("edit-document.schema.json"))
+    if not anomalies:
+        anomalies = validate_edit_document(document)
+    if anomalies:
+        raise InvalidRequest("document de montage non conforme : " + "; ".join(anomalies[:5]))
     nom, largeur, hauteur = _resolve_ratio(document, ratio)
     urls = _media_urls(document, media_urls)
     tokens = style.resolved_tokens()
@@ -567,7 +597,7 @@ def build_composition(
     corps += _build_title_element(document)
     corps += _build_transition_elements(document)
 
-    fps = (document.get("timebase") or {}).get("fps", 30)
+    fps = _number((document.get("timebase") or {}).get("fps"), "timebase.fps", 30.0)
     css = _build_css(tokens, largeur, hauteur)
     js = _build_js(document, fps)
     config = _config(document, nom, largeur, hauteur)
