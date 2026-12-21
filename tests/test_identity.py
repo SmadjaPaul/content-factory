@@ -25,6 +25,7 @@ def _b64(raw: bytes) -> str:
 
 
 def _jwt(payload: dict, secret: bytes, *, header: dict | None = None) -> str:
+    payload = {"iat": int(time.time()), **payload}
     head = {"alg": "HS256", "typ": "JWT"}
     head.update(header or {})
     corps = f"{_b64(json.dumps(head).encode())}.{_b64(json.dumps(payload).encode())}"
@@ -81,6 +82,44 @@ class TestJwtVerifier(unittest.TestCase):
     def test_jeton_mal_forme_refuse_le_jeton(self):
         with self.assertRaises(PermissionDenied):
             self.verifier.verify("pas-un-jwt")
+
+    def _claims(self, **surcharges):
+        base = {"sub": "paul@example.org",
+                "iss": "https://auth.example.org/application/o/content-factory/",
+                "aud": "content-factory", "exp": int(time.time()) + 300}
+        base.update(surcharges)
+        return {k: v for k, v in base.items() if v is not None}
+
+    def test_exp_et_iat_sont_obligatoires_et_numeriques(self):
+        for claims in (self._claims(exp=None), self._claims(exp="demain"),
+                       self._claims(exp=True), self._claims(iat="hier"),
+                       self._claims(iat=int(time.time()) + 3600),
+                       self._claims(nbf="bientot")):
+            jeton = _jwt(claims, self.secret)
+            with self.subTest(claims=claims), self.assertRaises(TokenError):
+                self.verifier.verify(jeton)
+        sans_iat = self._claims()
+        corps = (f"{_b64(json.dumps({'alg': 'HS256'}).encode())}."
+                 f"{_b64(json.dumps(sans_iat).encode())}")
+        signature = _b64(hmac.new(self.secret, corps.encode(), hashlib.sha256).digest())
+        with self.assertRaises(TokenError):
+            self.verifier.verify(f"{corps}.{signature}")
+
+    def test_un_jeton_malforme_donne_token_error_jamais_une_erreur_brute(self):
+        entete = _b64(json.dumps({"alg": "HS256"}).encode())
+        def signe(charge_b64):
+            corps = f"{entete}.{charge_b64}"
+            return f"{corps}.{_b64(hmac.new(self.secret, corps.encode(), hashlib.sha256).digest())}"
+        cas = [
+            f"{entete}.e30.signé-non-ascii-é",          # signature non ASCII
+            signe(_b64(b"pas du json")),                # charge illisible
+            signe(_b64(b"[1, 2]")),                     # charge non objet
+            signe(_b64(json.dumps(self._claims(sub=None) | {"iat": int(time.time())}).encode())),
+            "a.b.c", "é.é.é", None, 42,
+        ]
+        for jeton in cas:
+            with self.subTest(jeton=jeton), self.assertRaises(TokenError):
+                self.verifier.verify(jeton)
 
 
 class TestPrincipals(unittest.TestCase):

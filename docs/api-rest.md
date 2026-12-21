@@ -17,7 +17,11 @@ diverger du routage.
 | Humain | OIDC (Authentik), HS256 | tout, selon son rôle |
 | Agent (Hermes, workers) | jeton technique | produire, transitionner, traiter |
 
-Le jeton se porte dans l'en-tête `Authorization: Bearer <jeton>`. Un jeton
+Le jeton se porte dans l'en-tête `Authorization: Bearer <jeton>`. Le jeton
+OIDC doit porter `exp` et `iat` numériques (`nbf` vérifié s'il est présent) ;
+tout jeton mal formé est refusé (`TokenError`), jamais une erreur 500. HS256
+est une étape de POC : la cible est RS256 avec les clés JWKS d'Authentik
+(`kid`) et un secret distinct de celui des agents. Un jeton
 d'agent **ne peut jamais** approuver une publication : `HumanPrincipal` et
 `AgentPrincipal` sont distincts et la conversion d'un agent en humain est
 refusée. C'est la garantie centrale du POC (« aucune publication sociale sans
@@ -169,11 +173,20 @@ l'événement de workflow est la trace de coordination.
 
 ## Webhooks sortants
 
-Un webhook est une URL `https://` abonnée à des types d'événements. Le corps
-envoyé est la forme canonique JSON de l'événement, signé en HMAC-SHA256 dans
-l'en-tête `X-Content-Factory-Signature: sha256=<hex>`. Le destinataire
-vérifie la signature avant de traiter l'événement. La livraison est reprise
-jusqu'à trois fois sur échec réseau ou HTTP 5xx.
+Un webhook est une URL `https://` abonnée à des types d'événements, avec un
+secret d'au moins 32 octets (jamais affiché). À l'abonnement **et** à chaque
+livraison (rebinding DNS), l'hôte, littéral ou résolu, doit ne donner que des
+adresses publiques : loopback, réseaux privés et du cluster, link-local (dont
+`169.254.169.254`), multicast, réservées et `localhost` sont refusés, de même
+que les identifiants dans l'URL. Les redirections ne sont pas suivies.
+
+Le corps envoyé est la forme canonique JSON de l'événement. La signature est
+horodatée : `X-Content-Factory-Signature: t=<unix>,v1=<hex>`, où `<hex>` est
+le HMAC-SHA256 de `<t>.<corps>`. Le destinataire refuse une signature hors
+d'une fenêtre de 300 secondes, puis dédoublonne sur
+`X-Content-Factory-Event-Id` (ou sur la signature, `events.verify(..., seen=...)`)
+contre le rejeu dans la fenêtre. La livraison est reprise jusqu'à trois fois
+sur échec réseau ou HTTP 5xx ; un 3xx ou un 4xx est un échec définitif.
 
 ## Exemple
 

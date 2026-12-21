@@ -14,12 +14,15 @@ métadonnées et des références d'objets.
 
 import hashlib
 import hmac
-import json
+import ipaddress
+import socket
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Protocol, Sequence
+from typing import Any, Callable, Iterable, Mapping, MutableSet, Protocol, Sequence
+from urllib.parse import urlsplit
 
 from .canonical import canonical_json
+from .errors import InvalidRequest
 
 #: Types d'événements émis par la Content Factory.
 EVENT_TYPES = (
@@ -37,8 +40,67 @@ EVENT_TYPES = (
     "publication.published",
 )
 
-#: En-tête de signature des webhooks.
+#: En-tête de signature des webhooks : ``t=<horodatage>,v1=<hex>``.
 SIGNATURE_HEADER = "X-Content-Factory-Signature"
+
+#: Fenêtre d'acceptation d'une signature (secondes) : au-delà, rejeu refusé.
+SIGNATURE_TOLERANCE = 300
+
+#: Résolveur DNS : ``host -> adresses IP`` (injectable pour les tests).
+Resolver = Callable[[str], Iterable[str]]
+
+
+def system_resolver(host: str) -> list[str]:
+    """Résout un nom d'hôte en adresses IP (IPv4 et IPv6)."""
+    try:
+        infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
+    except OSError as exc:
+        raise InvalidRequest(f"hôte de webhook non résolu : {host}") from exc
+    return sorted({str(info[4][0]) for info in infos})
+
+
+def validate_webhook_url(url: str, *, resolver: Resolver = system_resolver) -> str:
+    """Refuse toute URL de webhook qui permettrait une SSRF.
+
+    ``https`` seul, sans identifiants dans l'URL ; l'hôte (littéral ou résolu)
+    ne doit donner que des adresses publiques : loopback, privées,
+    link-local (dont 169.254.169.254), multicast, réservées et non spécifiées
+    sont refusées. La validation est rejouée à chaque livraison (rebinding DNS).
+    """
+    if not isinstance(url, str):
+        raise InvalidRequest("URL de webhook invalide")
+    try:
+        morceaux = urlsplit(url)
+        port = morceaux.port
+    except ValueError as exc:
+        raise InvalidRequest("URL de webhook invalide") from exc
+    if morceaux.scheme != "https":
+        raise InvalidRequest("URL de webhook : https:// obligatoire")
+    if morceaux.username or morceaux.password:
+        raise InvalidRequest("URL de webhook : identifiants dans l'URL refusés")
+    hote = morceaux.hostname
+    if not hote:
+        raise InvalidRequest("URL de webhook : hôte manquant")
+    if port is not None and not 1 <= port <= 65535:
+        raise InvalidRequest("URL de webhook : port invalide")
+    try:
+        adresses = [str(ipaddress.ip_address(hote))]
+    except ValueError:
+        if hote.rstrip(".").lower() in ("localhost",) or hote.rstrip(".").lower().endswith(".localhost"):
+            raise InvalidRequest("URL de webhook : hôte local refusé") from None
+        adresses = list(resolver(hote))
+    if not adresses:
+        raise InvalidRequest(f"hôte de webhook non résolu : {hote}")
+    for adresse in adresses:
+        try:
+            ip = ipaddress.ip_address(adresse)
+        except ValueError as exc:
+            raise InvalidRequest("URL de webhook : adresse résolue invalide") from exc
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if not ip.is_global or ip.is_multicast:
+            raise InvalidRequest(f"URL de webhook : adresse non publique refusée ({ip})")
+    return url
 
 
 @dataclass(frozen=True)
@@ -69,7 +131,8 @@ class Webhook:
     url: str
     workspace_id: str
     events: Sequence[str] = ()
-    secret: bytes = b""
+    #: Secret HMAC : jamais affiché (repr) ni sérialisé.
+    secret: bytes = field(default=b"", repr=False)
     active: bool = True
 
     def matches(self, type_evenement: str) -> bool:
@@ -82,16 +145,25 @@ class Webhook:
 class EventBus:
     """Bus d'événements : conserve l'historique et notifie les webhooks."""
 
-    def __init__(self, *, deliverer: "Deliverer | None" = None, clock=time.time) -> None:
+    def __init__(self, *, deliverer: "Deliverer | None" = None, clock=time.time,
+                 resolver: Resolver = system_resolver) -> None:
         self._events: list[Event] = []
         self._webhooks: dict[str, Webhook] = {}
         self._deliverer = deliverer
         self._clock = clock
+        self._resolver = resolver
 
     # -- Abonnements -------------------------------------------------------
 
     def subscribe(self, webhook: Webhook) -> None:
-        """Enregistre (ou remplace) un point de terminaison de webhook."""
+        """Enregistre (ou remplace) un point de terminaison de webhook.
+
+        Refuse une URL non https ou visant une adresse non publique (SSRF) et
+        un secret de moins de 32 octets.
+        """
+        validate_webhook_url(webhook.url, resolver=self._resolver)
+        if not isinstance(webhook.secret, bytes) or len(webhook.secret) < 32:
+            raise InvalidRequest("secret de webhook : 32 octets au moins")
         self._webhooks[webhook.id] = webhook
 
     def unsubscribe(self, webhook_id: str) -> bool:
@@ -139,16 +211,51 @@ class Deliverer(Protocol):
     def deliver(self, webhook: Webhook, evenement: Event) -> bool: ...
 
 
-def sign(secret: bytes, body: str) -> str:
-    """Signe un corps de webhook : ``sha256=<hex>``."""
-    return "sha256=" + hmac.new(secret, body.encode("utf-8"), hashlib.sha256).hexdigest()
+def _mac(secret: bytes, timestamp: int, body: str) -> str:
+    return hmac.new(secret, f"{timestamp}.{body}".encode("utf-8"), hashlib.sha256).hexdigest()
 
 
-def verify(secret: bytes, body: str, signature: str) -> bool:
-    """Vérifie la signature d'un corps de webhook."""
-    if not secret:
+def sign(secret: bytes, body: str, *, timestamp: int | None = None) -> str:
+    """Signe un corps de webhook horodaté : ``t=<unix>,v1=<hex>``.
+
+    La signature couvre ``<t>.<corps>`` : un corps capturé ne peut pas être
+    rejoué hors de la fenêtre :data:`SIGNATURE_TOLERANCE`.
+    """
+    if not isinstance(secret, bytes) or not secret:
+        raise InvalidRequest("secret de webhook vide : signature refusée")
+    t = int(time.time()) if timestamp is None else int(timestamp)
+    return f"t={t},v1={_mac(secret, t, body)}"
+
+
+def verify(secret: bytes, body: str, signature: str, *, now: float | None = None,
+           tolerance: int = SIGNATURE_TOLERANCE,
+           seen: MutableSet[str] | None = None) -> bool:
+    """Vérifie une signature de webhook (côté récepteur).
+
+    Refuse : secret vide, en-tête mal formé, horodatage hors fenêtre,
+    signature fausse, et (si ``seen`` est fourni) signature déjà reçue.
+    """
+    if not isinstance(secret, bytes) or not secret or not isinstance(signature, str):
         return False
-    return hmac.compare_digest(sign(secret, body), signature or "")
+    champs: dict[str, str] = {}
+    for morceau in signature.split(","):
+        cle, _, valeur = morceau.strip().partition("=")
+        champs[cle] = valeur
+    try:
+        t = int(champs.get("t", ""))
+    except ValueError:
+        return False
+    recue = champs.get("v1", "")
+    maintenant = time.time() if now is None else now
+    if abs(maintenant - t) > tolerance:
+        return False
+    if not hmac.compare_digest(_mac(secret, t, body).encode("ascii"), recue.encode("utf-8")):
+        return False
+    if seen is not None:
+        if signature in seen:
+            return False
+        seen.add(signature)
+    return True
 
 
 @dataclass
@@ -171,7 +278,7 @@ class RecordingDeliverer:
 
     def deliver(self, webhook: Webhook, evenement: Event) -> bool:
         body = evenement.canonical().encode("utf-8")
-        self.deliveries.append((webhook, evenement, body, sign(webhook.secret, body.decode())))
+        self.deliveries.append((webhook, evenement, body, sign(webhook.secret, body.decode("utf-8"))))
         return True
 
 
@@ -183,15 +290,25 @@ class HttpDeliverer:
     """
 
     def __init__(self, *, post: Callable[[str, bytes, Mapping[str, str]], tuple[int, str]],
-                 max_attempts: int = 3, backoff: float = 0.5) -> None:
+                 max_attempts: int = 3, backoff: float = 0.5,
+                 resolver: Resolver = system_resolver, clock=time.time) -> None:
+        # ``post`` ne doit suivre aucune redirection : un 3xx est un échec.
         self._post = post
+        self._resolver = resolver
+        self._clock = clock
         self._max_attempts = max(1, int(max_attempts))
         self._backoff = backoff
         self.deliveries: list[Delivery] = []
 
     def deliver(self, webhook: Webhook, evenement: Event) -> bool:
         body = evenement.canonical().encode("utf-8")
-        signature = sign(webhook.secret, body.decode("utf-8"))
+        try:
+            # Revalidée à chaque livraison : le DNS a pu changer (rebinding).
+            validate_webhook_url(webhook.url, resolver=self._resolver)
+            signature = sign(webhook.secret, body.decode("utf-8"), timestamp=int(self._clock()))
+        except InvalidRequest as exc:
+            self.deliveries.append(Delivery(webhook.id, evenement.id, False, None, str(exc), 0))
+            return False
         headers = {"Content-Type": "application/json", SIGNATURE_HEADER: signature,
                    "X-Content-Factory-Event": evenement.type,
                    "X-Content-Factory-Event-Id": evenement.id}
@@ -208,6 +325,11 @@ class HttpDeliverer:
                                                     None, tentative))
                     return True
                 erreur = f"HTTP {status} : {texte[:200]}"
+                if status < 500:
+                    # 3xx (redirection non suivie) et 4xx : échec définitif.
+                    self.deliveries.append(Delivery(webhook.id, evenement.id, False, status,
+                                                    erreur, tentative))
+                    return False
             if tentative < self._max_attempts:
                 time.sleep(self._backoff * tentative)
         self.deliveries.append(Delivery(webhook.id, evenement.id, False, status, erreur,
@@ -215,6 +337,10 @@ class HttpDeliverer:
         return False
 
 
-def verify_body(secret: bytes, body: bytes, signature: str) -> bool:
+def verify_body(secret: bytes, body: bytes, signature: str, **options: Any) -> bool:
     """Vérifie la signature d'un corps reçu (octets)."""
-    return verify(secret, body.decode("utf-8"), signature)
+    try:
+        texte = body.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return verify(secret, texte, signature, **options)

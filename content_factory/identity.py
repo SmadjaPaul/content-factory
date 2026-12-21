@@ -16,6 +16,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Protocol, Sequence
@@ -171,20 +172,36 @@ class JwtVerifier:
         self._clock = clock
 
     def verify(self, token: str) -> OidcToken:
-        """Vérifie la signature et les réservations, puis renvoie le jeton."""
+        """Vérifie la signature et les réservations, puis renvoie le jeton.
+
+        Tout jeton mal formé lève :class:`TokenError` (refus 401/403), jamais
+        une exception Python brute (qui deviendrait une erreur 500).
+        """
+        if not isinstance(token, str):
+            raise TokenError("jeton mal formé")
         entete, charge = self._decode(token)
         if entete.get("alg") != "HS256":
             raise TokenError(f"algorithme de signature non supporté : {entete.get('alg')!r}")
-        expected = hmac.new(self._secret, f"{entete['_corps']}.{charge}".encode(),
+        expected = hmac.new(self._secret, f"{entete['_corps']}.{charge}".encode("utf-8"),
                             hashlib.sha256).digest()
-        if not hmac.compare_digest(_b64(expected), token.split(".")[2]):
+        # Comparaison en octets : un caractère non ASCII ne lève pas TypeError.
+        recue = token.split(".")[2].encode("utf-8")
+        if not hmac.compare_digest(_b64(expected).encode("ascii"), recue):
             raise TokenError("signature du jeton invalide")
-        body = json.loads(_b64decode(charge))
+        try:
+            body = json.loads(_b64decode(charge))
+        except (ValueError, TypeError) as exc:
+            raise TokenError("charge du jeton illisible") from exc
+        if not isinstance(body, dict):
+            raise TokenError("charge du jeton illisible")
         self._check_reservations(body)
-        return OidcToken.from_claims(body)
+        try:
+            return OidcToken.from_claims(body)
+        except InvalidRequest as exc:
+            raise TokenError(str(exc)) from exc
 
     def _decode(self, token: str) -> tuple[dict[str, Any], str]:
-        morceaux = (token or "").split(".")
+        morceaux = token.split(".")
         if len(morceaux) != 3 or not all(morceaux):
             raise TokenError("jeton mal formé")
         try:
@@ -206,12 +223,29 @@ class JwtVerifier:
         if self._audience not in {str(a) for a in audiences}:
             raise TokenError("audience du jeton inattendue")
         maintenant = self._clock()
-        expiration = body.get("exp")
-        if expiration is not None and float(expiration) + self._leeway <= maintenant:
+        # exp et iat sont obligatoires : un jeton sans expiration vaudrait
+        # pour toujours.
+        expiration = _numeric_claim(body, "exp", required=True)
+        if expiration + self._leeway <= maintenant:
             raise TokenError("jeton expiré")
-        depart = body.get("nbf")
-        if depart is not None and float(depart) - self._leeway > maintenant:
+        emission = _numeric_claim(body, "iat", required=True)
+        if emission - self._leeway > maintenant:
+            raise TokenError("jeton émis dans le futur")
+        depart = _numeric_claim(body, "nbf", required=False)
+        if depart is not None and depart - self._leeway > maintenant:
             raise TokenError("jeton pas encore valide")
+
+
+def _numeric_claim(body: Mapping[str, Any], nom: str, *, required: bool) -> float | None:
+    """Réclamation horaire NumericDate : nombre fini, booléens et chaînes refusés."""
+    valeur = body.get(nom)
+    if valeur is None:
+        if required:
+            raise TokenError(f"réclamation {nom} obligatoire absente")
+        return None
+    if isinstance(valeur, bool) or not isinstance(valeur, (int, float)) or not math.isfinite(valeur):
+        raise TokenError(f"réclamation {nom} non numérique")
+    return float(valeur)
 
 
 def groups_to_roles(groups: Sequence[str], mapping: Mapping[str, str]) -> str | None:
@@ -221,7 +255,8 @@ def groups_to_roles(groups: Sequence[str], mapping: Mapping[str, str]) -> str | 
     fort rencontré est retenu. Aucun groupe connu ne donne aucun rôle.
     """
     rangs = {"viewer": 0, "editor": 1, "reviewer": 2, "publisher": 3, "owner": 4}
-    roles = [rangs[mapping[str(g)]] for g in groups if str(g) in mapping]
+    roles = [rangs[mapping[str(g)]] for g in groups
+             if str(g) in mapping and mapping[str(g)] in rangs]
     if not roles:
         return None
     return next(r for r, rang in rangs.items() if rang == max(roles))
