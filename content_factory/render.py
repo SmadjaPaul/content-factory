@@ -62,13 +62,8 @@ class RenderLimits:
 
 
 def _children_usage() -> tuple[float, int]:
-    """CPU (s) et pic mémoire (Mo) des processus enfants terminés.
-
-    ``RUSAGE_CHILDREN`` couvre Chromium, FFmpeg et le CLI HyperFrames lancés
-    par le renderer. Le pic mémoire est le plus grand ``ru_maxrss`` parmi les
-    enfants attendus depuis le démarrage du worker : c'est une borne
-    supérieure du pic du job (un worker = un job à la fois).
-    """
+    """CPU (s) et pic mémoire (Mo, maximum sur la vie du worker) des enfants
+    terminés : Chromium, FFmpeg et CLI HyperFrames."""
     try:
         import resource
     except ImportError:  # plate-forme sans resource : pas de mesure enfant
@@ -124,11 +119,6 @@ class RenderMetrics:
                 "unit_price_per_hour_eur": self.unit_price_per_hour_eur,
                 "render_hours": round(self.render_hours, 6),
                 "cost_eur": self.cost_eur, "cost_per_minute_eur": self.cost_per_minute_eur}
-
-
-def cost_per_minute(metrics: RenderMetrics) -> float:
-    """Coût par minute de source rendue (0 si la source est vide)."""
-    return metrics.cost_per_minute_eur
 
 
 @dataclass(frozen=True)
@@ -305,15 +295,9 @@ class RenderService:
         ratios: Optional[Iterable[str]] = None,
         limits: Optional[RenderLimits] = None,
     ) -> dict[str, Any]:
-        """Rend un job loué et publie une rendition immuable par ratio.
-
-        Exige que ``worker`` détienne la location du job (sinon
-        ``max_attempts`` serait contournable) et que le document fourni ait
-        l'empreinte ``job.document_digest``. Seuls les ratios sans rendition
-        publiée sont rendus : la reprise d'un job échoué ne re-publie pas ce
-        qui l'est déjà. Les mesures (temps, CPU et pic mémoire, processus
-        enfants compris) sont comparées aux limites.
-        """
+        """Rend un job loué par ``worker`` et publie une rendition immuable par
+        ratio manquant. Le document doit avoir l'empreinte du job ; temps, CPU
+        et RAM (enfants compris) sont comparés aux limites avant publication."""
         limites = limits or RenderLimits()
         job = self.get(job_id)
         if job.state != "leased":
@@ -398,13 +382,9 @@ class RenderService:
     def _check_resources(self, job_id: str, renderer: Renderer, debut_cpu: float,
                          debut_enfants: float, ram_avant: int, ram_job: int,
                          limites: RenderLimits) -> tuple[float, int]:
-        """Contrôle CPU (worker + enfants) et RAM propre au job.
-
-        La RAM n'est contrôlée que sur une mesure propre au job : celle du
-        renderer (``last_usage``, pic exact du sous-processus) ou une hausse
-        de ``ru_maxrss`` des enfants pendant ce job (le nouveau maximum vient
-        alors forcément de lui). Un pic ancien ne fait jamais échouer un job.
-        """
+        """Contrôle CPU (worker + enfants) et RAM propre au job : pic exact du
+        renderer (``last_usage``) ou hausse de ``ru_maxrss`` pendant le job ;
+        un pic d'un job précédent ne fait jamais échouer un job."""
         fin_enfants, ram_enfants = _children_usage()
         cpu_s = (time.process_time() - debut_cpu) + (fin_enfants - debut_enfants)
         usage = getattr(renderer, "last_usage", None)

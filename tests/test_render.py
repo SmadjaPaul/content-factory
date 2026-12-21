@@ -27,7 +27,6 @@ from content_factory.render import (
     RenderMetrics,
     RenderService,
     RenderWorker,
-    cost_per_minute,
 )
 from content_factory.storage import LocalObjectStore
 
@@ -214,7 +213,7 @@ class TestMesures(unittest.TestCase):
     def test_le_cout_par_minute_est_none_si_la_source_est_vide(self):
         metrics = RenderMetrics(render_ms=1000, cpu_ms=1000, ram_peak_mb=10,
                                  source_duration_ms=0, unit_price_per_hour_eur=4.0)
-        self.assertEqual(0.0, cost_per_minute(metrics))
+        self.assertEqual(0.0, metrics.cost_per_minute_eur)
 
     def test_les_metriques_sont_serialisables(self):
         metrics = RenderMetrics(render_ms=1000, cpu_ms=1000, ram_peak_mb=10,
@@ -236,11 +235,14 @@ class TestWorkerDeRendu(unittest.TestCase):
         self.service = RenderService(objects=self.objects, styles=self.styles)
         self.document = fixture("edit-document")
 
-    def _rendre(self, **kwargs) -> dict:
-        job = self.service.enqueue(RenderJob(
+    def _job(self, ratios=("9:16",), service=None, **kwargs) -> RenderJob:
+        return (service or self.service).enqueue(RenderJob(
             workspace_id="ws_" + "0" * 32, production_id=self.document["production_id"],
-            document_digest=digest(self.document), ratios=("9:16",),
-            style_ref="defaut", **kwargs))
+            document_digest=kwargs.pop("document_digest", digest(self.document)),
+            ratios=ratios, style_ref="defaut", **kwargs))
+
+    def _rendre(self, **kwargs) -> dict:
+        job = self._job(**kwargs)
         self.service.lease(job.id, worker="worker-1")
         return self.service.run(job.id, worker="worker-1", renderer=self._fake_renderer(),
                                 document=self.document, media_urls=URLS)
@@ -268,27 +270,21 @@ class TestWorkerDeRendu(unittest.TestCase):
         self.assertGreaterEqual(resultat["metrics"]["render_ms"], 0)
 
     def test_un_rendu_en_echec_laisse_le_job_reprenable(self):
-        job = self.service.enqueue(RenderJob(
-            workspace_id="ws_" + "0" * 32, production_id=self.document["production_id"],
-            document_digest=digest(self.document), ratios=("9:16",), style_ref="defaut"))
+        job = self._job()
         self.service.lease(job.id, worker="worker-1")
         with self.assertRaises(InvalidRequest):
             self.service.run(job.id, worker="worker-1", document=self.document, media_urls=URLS,
                              renderer=lambda composition, ratio: (_ for _ in ()).throw(RuntimeError("crash")))
 
     def test_le_worker_refuse_un_ratio_non_demande(self):
-        job = self.service.enqueue(RenderJob(
-            workspace_id="ws_" + "0" * 32, production_id=self.document["production_id"],
-            document_digest=digest(self.document), ratios=("9:16",), style_ref="defaut"))
+        job = self._job()
         self.service.lease(job.id, worker="worker-1")
         with self.assertRaises(InvalidRequest):
             self.service.run(job.id, worker="worker-1", renderer=self._fake_renderer(),
                              document=self.document, media_urls=URLS, ratios=("16:9",))
 
     def test_le_worker_refuse_un_depassement_de_ressources(self):
-        job = self.service.enqueue(RenderJob(
-            workspace_id="ws_" + "0" * 32, production_id=self.document["production_id"],
-            document_digest=digest(self.document), ratios=("9:16",), style_ref="defaut"))
+        job = self._job()
         limites = RenderLimits(max_render_seconds=0.0)
         self.service.lease(job.id, worker="worker-1")
         with self.assertRaises(InvalidRequest):
@@ -296,9 +292,7 @@ class TestWorkerDeRendu(unittest.TestCase):
                              document=self.document, media_urls=URLS, limits=limites)
 
     def test_le_worker_prend_le_premier_job_en_attente(self):
-        self.service.enqueue(RenderJob(
-            workspace_id="ws_" + "0" * 32, production_id=self.document["production_id"],
-            document_digest=digest(self.document), ratios=("9:16",), style_ref="defaut"))
+        self._job()
         worker = RenderWorker(self.service, renderer=self._fake_renderer(), name="worker-1")
         resultat = worker.run_once(document=self.document, media_urls=URLS)
         self.assertIsNotNone(resultat)
@@ -310,22 +304,14 @@ class TestWorkerDeRendu(unittest.TestCase):
 
     def test_le_worker_vide_la_file(self):
         # Seuls les jobs du document fourni sont rendus ; l'autre reste en attente.
-        self.service.enqueue(RenderJob(
-            workspace_id="ws_" + "0" * 32, production_id=self.document["production_id"],
-            document_digest=digest(self.document), ratios=("9:16",), style_ref="defaut"))
-        autre = self.service.enqueue(RenderJob(
-            workspace_id="ws_" + "0" * 32, production_id=self.document["production_id"],
-            document_digest="sha256:" + "f" * 64, ratios=("9:16",), style_ref="defaut"))
+        self._job()
+        autre = self._job(document_digest="sha256:" + "f" * 64)
         worker = RenderWorker(self.service, renderer=self._fake_renderer(), name="worker-1")
         resultats = worker.drain(document=self.document, media_urls=URLS)
         self.assertEqual(1, len(resultats))
         self.assertEqual("succeeded", resultats[0]["state"])
         self.assertEqual("pending", self.service.get(autre.id).state)
 
-    def _job(self, ratios=("9:16",), **kwargs) -> RenderJob:
-        return self.service.enqueue(RenderJob(
-            workspace_id="ws_" + "0" * 32, production_id=self.document["production_id"],
-            document_digest=digest(self.document), ratios=ratios, style_ref="defaut", **kwargs))
 
     def test_un_document_d_une_autre_empreinte_est_refuse_et_le_job_echoue(self):
         job = self._job()
@@ -389,9 +375,7 @@ class TestWorkerDeRendu(unittest.TestCase):
         horloge = {"t": 1_000.0}
         service = RenderService(objects=self.objects, styles=self.styles,
                                 clock=lambda: horloge["t"], lease_seconds=60)
-        job = service.enqueue(RenderJob(
-            workspace_id="ws_" + "0" * 32, production_id=self.document["production_id"],
-            document_digest=digest(self.document), ratios=("9:16",), style_ref="defaut"))
+        job = self._job(service=service)
         service.lease(job.id, worker="worker-perdu")
         self.assertEqual([], service.expire_leases())
         horloge["t"] += 61
@@ -420,9 +404,7 @@ class TestWorkerDeRendu(unittest.TestCase):
         service = RenderService(objects=self.objects, styles=self.styles,
                                 gate=RendererGate(workspace_id="ws_" + "0" * 32,
                                                   allowed=frozenset()))
-        job = service.enqueue(RenderJob(
-            workspace_id="ws_" + "0" * 32, production_id=self.document["production_id"],
-            document_digest=digest(self.document), ratios=("9:16",), style_ref="defaut"))
+        job = self._job(service=service)
         service.lease(job.id, worker="worker-1")
         with self.assertRaises((InvalidRequest, PermissionDenied)):
             service.run(job.id, worker="worker-1", renderer=self._fake_renderer(),
@@ -451,9 +433,7 @@ class TestWorkerDeRendu(unittest.TestCase):
         horloge = {"t": 1_000.0}
         service = RenderService(objects=self.objects, styles=self.styles,
                                 clock=lambda: horloge["t"], lease_seconds=60)
-        job = service.enqueue(RenderJob(
-            workspace_id="ws_" + "0" * 32, production_id=self.document["production_id"],
-            document_digest=digest(self.document), ratios=("9:16",), style_ref="defaut"))
+        job = self._job(service=service)
         service.lease(job.id, worker="worker-perdu")
         horloge["t"] += 61
         worker = RenderWorker(service, renderer=self._fake_renderer(), name="worker-1")

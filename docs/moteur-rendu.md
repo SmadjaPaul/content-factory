@@ -61,7 +61,6 @@ composition déterministe.
 | piste `audio` | `<audio data-clip-id=… data-gain-db=…>` + fond musical |
 | piste `subtitle` | `<div class="subtitle" data-cue-index=…>` |
 | piste `overlay` | `<div class="overlay-…" data-overlay-id=…>` |
-| graphique | `<svg class="chart-svg" data-chart-id=…>` (barres ou courbe) |
 | `transitions` | `<div class="transition-marker transition-…">` + table JS |
 | titre de production | `<div class="overlay-title overlay-document-title">` |
 
@@ -83,15 +82,10 @@ pour produire les deux exports d'une même production.
 
 ## House styles versionnés par workspace
 
-Un *house style* porte les jetons d'identité visuelle (couleur d'accent,
-fond, typographie, tailles, marge de sécurité). Les styles sont **versionnés**
-et **isolés par workspace** : publier un style en crée une nouvelle version,
-l'ancienne reste consultable, et un style publié dans un workspace n'est
-jamais visible dans un autre.
-
-La version du style est inscrite dans la composition et dans l'empreinte :
-un rendu publié avec la version 2 du style ne peut pas être confondu avec un
-rendu de la version 1.
+Un *house style* porte les jetons d'identité visuelle (liste blanche :
+couleurs, police, tailles, marge). Les styles sont **versionnés** et **isolés
+par workspace** ; la version du style entre dans l'empreinte de la
+composition, donc dans celle de la rendition.
 
 ## Worker de rendu
 
@@ -175,14 +169,6 @@ renders/<workspace>/<production>/<ratio>-<sha256>.mp4
 Le coût est **machine seule** : ni stockage, ni licence du moteur, ni travail
 humain. Il sert à comparer deux configurations de rendu, pas à fixer un prix
 de vente.
-
-## Reprendre un rendu
-
-1. le job échoue (moteur, temps dépassé, média introuvable) → état `failed` ;
-2. `service.retry(job_id)` → retour en `pending` si des tentatives restent ;
-3. `service.lease(job_id, worker=…)` puis `service.run(…)` → nouveau rendu ;
-4. seuls les ratios manquants sont rendus ; les renditions déjà publiées
-   sont **immuables** et restent attachées au job.
 
 ## Limites connues
 
