@@ -199,6 +199,12 @@ class TestElementsDeComposition(unittest.TestCase):
         composition = build_composition(document, style_par_defaut(), media_urls=URLS)
         self.assertIn("audio.volume = Math.min(1, Math.max(0,", composition.js)
 
+    def test_le_fond_musical_couvre_tout_le_document(self):
+        document = fixture("edit-document")
+        composition = build_composition(document, style_par_defaut(), media_urls=URLS)
+        self.assertIn('class="music-bed" data-source-id="src-bed-musique" data-start-ms="0"'
+                      ' data-in-ms="0" data-out-ms="300000"', composition.html)
+
     def test_une_url_de_media_non_http_est_refusee(self):
         document = fixture("edit-document")
         for url in ("javascript:alert(1)", "file:///etc/passwd", "data:video/mp4;base64,AA"):

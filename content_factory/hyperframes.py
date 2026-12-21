@@ -303,9 +303,11 @@ def _build_audio_elements(document: Mapping[str, Any], urls: Mapping[str, str]) 
         if bed_url:
             elements.append(
                 "      <audio class=\"music-bed\" data-source-id=\"{source}\""
-                " data-start-ms=\"0\" data-gain-db=\"{gain}\" data-ducking=\"{ducking}\""
+                " data-start-ms=\"0\" data-in-ms=\"0\" data-out-ms=\"{fin}\""
+                " data-gain-db=\"{gain}\" data-ducking=\"{ducking}\""
                 " src=\"{url}\" preload=\"auto\"></audio>".format(
                     source=_escape(bed["source_id"]),
+                    fin=_int(document.get("duration_ms"), "duration_ms"),
                     gain=_number(bed.get("gain_db"), "music_bed.gain_db"),
                     ducking="true" if bed.get("ducking") else "false", url=_escape(bed_url)))
     return elements
@@ -456,6 +458,8 @@ def _build_js(document: Mapping[str, Any], fps: float) -> str:
     fps = _number(fps, "timebase.fps", 30.0)
     types = sorted({str((transition or {}).get("type") or "cut")
                     for transition in document.get("transitions") or []})
+    # Aucune séquence « </ » ne doit pouvoir fermer la balise <script>.
+    types_js = json.dumps(types, ensure_ascii=False).replace("</", "<\\/")
     return f"""/* Pilotage de la composition — Content Factory */
 (function () {{
   "use strict";
@@ -467,7 +471,7 @@ def _build_js(document: Mapping[str, Any], fps: float) -> str:
   var audios = all("audio");
   var windows = all("[data-start-ms]");
   // Types de transition du contrat, appliqués par le moteur.
-  var TRANSITIONS = {json.dumps(types, ensure_ascii=False)};
+  var TRANSITIONS = {types_js};
 
   function frameAt(timeMs) {{
     return Math.floor((timeMs / 1000) * FPS);
