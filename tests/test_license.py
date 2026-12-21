@@ -94,9 +94,12 @@ class TestGardeFouDuService(unittest.TestCase):
         job = self.service.enqueue(RenderJob(
             workspace_id="ws_" + "0" * 32, production_id="prod_" + "0" * 32,
             document_digest="sha256:" + "0" * 64, ratios=("9:16",), style_ref="defaut"))
+        self.service.lease(job.id, worker="worker-1")
         with self.assertRaises(PermissionDenied):
             self.service.run(job.id, worker="worker-1",
                              renderer=lambda composition, ratio: b"octets")
+        # Le refus échoue le job : il ne reste pas bloqué en « leased ».
+        self.assertEqual("failed", self.service.get(job.id).state)
 
 
 if __name__ == "__main__":

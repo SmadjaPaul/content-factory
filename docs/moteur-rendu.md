@@ -118,7 +118,9 @@ pending → leased → running → succeeded
   ratios **sans** rendition publiée ;
 * un échec (moteur, document, limite) passe le job en `failed`,
   **reprenable**, jamais bloqué en `leased` ; une location plus vieille que
-  `lease_seconds` (1800 s) est expirée par `expire_leases()` ;
+  `lease_seconds` (1800 s) est expirée par `expire_leases()`, que le worker
+  appelle avant chaque prise de job ; un refus du garde-fou de licence échoue
+  aussi le job loué ;
 * un job terminé (`succeeded`) n'est ni annulable ni passable en échec.
 
 ### Limites de ressources
@@ -133,8 +135,14 @@ pending → leased → running → succeeded
   mesuré (worker + enfants) contre `max_cpu_seconds` ;
 * **RAM** : bornée par la limite mémoire du conteneur (cgroup, kube-ops) ;
   `RLIMIT_AS` n'est pas utilisé (Chromium réserve un espace virtuel bien
-  supérieur à sa mémoire réelle) ; le pic mesuré est contrôlé contre
-  `max_ram_mb` après le rendu.
+  supérieur à sa mémoire réelle). Le pic **propre au job** est contrôlé
+  contre `max_ram_mb` : mesure exacte du CLI par `wait4`
+  (`HyperFramesRenderer.last_usage`), ou hausse de `ru_maxrss` des enfants
+  pendant le job. Un pic d'un job précédent ne fait jamais échouer un job.
+
+CPU et RAM sont contrôlés après chaque ratio et **avant** sa publication :
+une rendition publiée n'appartient jamais à un job en échec de limite.
+`RLIMIT_CPU` s'applique par sous-processus (un par ratio).
 
 Un dépassement échoue le job, qui reste reprenable.
 
@@ -160,7 +168,7 @@ renders/<workspace>/<production>/<ratio>-<sha256>.mp4
 |---|---|
 | `render_ms` | temps de rendu du job |
 | `cpu_ms` | temps CPU consommé par le worker **et** ses processus enfants (Chromium, FFmpeg, CLI), via `getrusage(RUSAGE_CHILDREN)` |
-| `ram_peak_mb` | pic mémoire (`ru_maxrss`) des processus enfants : borne supérieure du pic du job (un worker rend un job à la fois) |
+| `ram_peak_mb` | pic mémoire du job : mesure `wait4` du CLI, sinon `ru_maxrss` des enfants (borne supérieure) |
 | `cost_eur` | coût machine = heures de rendu × prix unitaire horaire |
 | `cost_per_minute_eur` | coût machine par **minute de source** rendue |
 

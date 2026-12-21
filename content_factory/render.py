@@ -16,6 +16,7 @@ en production.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import sys
 import time
@@ -24,7 +25,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Mapping, Optional
 
 from .canonical import digest
-from .errors import ConflictError, InvalidRequest, NotFound
+from .errors import ConflictError, InvalidRequest, NotFound, PermissionDenied
 from .house_style import HouseStyleRegistry
 from .license import RendererGate, default_gate
 from .hyperframes import Composition, build_composition
@@ -273,7 +274,7 @@ class RenderService:
         """Remet un job échoué dans la file (si des tentatives restent).
 
         La reprise ne consomme pas de tentative : c'est la **location** suivante
-        qui compte une tentative. Le compteur borne donc le nombre d'exutions
+        qui compte une tentative. Le compteur borne donc le nombre d'exécutions
         réelles du moteur.
         """
         job = self.get(job_id)
@@ -315,13 +316,14 @@ class RenderService:
         """
         limites = limits or RenderLimits()
         job = self.get(job_id)
-        self._garde_fou(job.workspace_id).require_oss_only(["cli-render", "self-hosted-render"])
         if job.state != "leased":
             raise ConflictError(f"job {job.id} non exécutable depuis l'état {job.state!r} "
                                 "(location préalable exigée)")
         if job.worker != worker:
             raise ConflictError(f"job {job.id} : location détenue par {job.worker!r}, pas {worker!r}")
         try:
+            # Garde-fou de licence dans le bloc : un refus échoue le job.
+            self._garde_fou(job.workspace_id).require_oss_only(["cli-render", "self-hosted-render"])
             if document is None:
                 document = job.document
             if document is None:
@@ -334,7 +336,7 @@ class RenderService:
                 if ratio not in job.ratios:
                     raise InvalidRequest(f"ratio {ratio!r} hors du job {job.id} "
                                          f"(demandés : {list(job.ratios)})")
-        except InvalidRequest as exc:
+        except (InvalidRequest, PermissionDenied) as exc:
             # Jamais bloqué en « leased » : le job passe en échec, reprenable.
             self.fail(job.id, error=str(exc))
             raise
@@ -344,14 +346,22 @@ class RenderService:
         self._replace(job, state="running", worker=worker)
         depart = self.clock()
         debut_cpu = time.process_time()
-        debut_enfants, _ = _children_usage()
+        debut_enfants, ram_avant = _children_usage()
+        ram_job = 0
+        cpu_s = 0.0
         try:
             style = self.styles.resolve(job.workspace_id, job.style_ref)
             for ratio in a_rendre:
                 composition = build_composition(document, style, media_urls=media_urls or {}, ratio=ratio)
                 self._check_time(job.id, depart, limites)
+                if hasattr(renderer, "last_usage"):
+                    renderer.last_usage = None  # type: ignore[attr-defined]
                 octets = renderer(composition, ratio)
                 self._check_time(job.id, depart, limites)
+                # Contrôles CPU et RAM **avant** publication : une rendition
+                # publiée n'appartient jamais à un job en échec de limite.
+                cpu_s, ram_job = self._check_resources(job.id, renderer, debut_cpu, debut_enfants,
+                                                       ram_avant, ram_job, limites)
                 if not isinstance(octets, (bytes, bytearray)):
                     raise InvalidRequest(f"job {job.id} : le moteur a renvoyé {type(octets).__name__}, "
                                          "des octets attendus")
@@ -359,14 +369,11 @@ class RenderService:
                              sha256=hashlib.sha256(bytes(octets)).hexdigest(),
                              duration_ms=int(document.get("duration_ms", 0)),
                              composition_digest=composition.digest)
-            fin_enfants, ram_peak_mb = _children_usage()
+            fin_enfants, ram_apres = _children_usage()
             cpu_s = (time.process_time() - debut_cpu) + (fin_enfants - debut_enfants)
-            if cpu_s > limites.max_cpu_seconds:
-                raise InvalidRequest(f"job {job.id} : CPU dépassé "
-                                     f"({cpu_s:.1f}s > {limites.max_cpu_seconds:.1f}s)")
-            if ram_peak_mb > limites.max_ram_mb:
-                raise InvalidRequest(f"job {job.id} : mémoire dépassée "
-                                     f"({ram_peak_mb} Mo > {limites.max_ram_mb} Mo)")
+            # Pic du job : mesure exacte du renderer si disponible ; sinon le
+            # maximum des enfants, borne supérieure (ru_maxrss ne redescend pas).
+            ram_peak_mb = ram_job or ram_apres
         except InvalidRequest as exc:
             self.fail(job.id, error=f"rendu refusé : {exc}")
             raise
@@ -380,9 +387,38 @@ class RenderService:
                                 unit_price_per_hour_eur=self.unit_price_per_hour_eur)
         # Toutes les renditions publiées du job restent attachées (reprise
         # partielle ou sous-ensemble de ratios).
-        final = self._replace(self.get(job.id), state="succeeded", error=None, leased_at=None,
+        courant = self.get(job.id)
+        if courant.state != "running":
+            raise ConflictError(f"job {job.id} : état {courant.state!r} pendant le rendu "
+                                "(location expirée ?)")
+        final = self._replace(courant, state="succeeded", error=None, leased_at=None,
                               metrics=metrics.to_dict())
         return final.to_dict()
+
+    def _check_resources(self, job_id: str, renderer: Renderer, debut_cpu: float,
+                         debut_enfants: float, ram_avant: int, ram_job: int,
+                         limites: RenderLimits) -> tuple[float, int]:
+        """Contrôle CPU (worker + enfants) et RAM propre au job.
+
+        La RAM n'est contrôlée que sur une mesure propre au job : celle du
+        renderer (``last_usage``, pic exact du sous-processus) ou une hausse
+        de ``ru_maxrss`` des enfants pendant ce job (le nouveau maximum vient
+        alors forcément de lui). Un pic ancien ne fait jamais échouer un job.
+        """
+        fin_enfants, ram_enfants = _children_usage()
+        cpu_s = (time.process_time() - debut_cpu) + (fin_enfants - debut_enfants)
+        usage = getattr(renderer, "last_usage", None)
+        if usage:
+            ram_job = max(ram_job, int(usage[1]))
+        elif ram_enfants > ram_avant:
+            ram_job = max(ram_job, ram_enfants)
+        if cpu_s > limites.max_cpu_seconds:
+            raise InvalidRequest(f"job {job_id} : CPU dépassé "
+                                 f"({cpu_s:.1f}s > {limites.max_cpu_seconds:.1f}s)")
+        if ram_job > limites.max_ram_mb:
+            raise InvalidRequest(f"job {job_id} : mémoire dépassée "
+                                 f"({ram_job} Mo > {limites.max_ram_mb} Mo)")
+        return cpu_s, ram_job
 
     def _check_time(self, job_id: str, depart: float, limites: RenderLimits) -> None:
         charge = self.clock() - depart
@@ -478,6 +514,7 @@ class RenderWorker:
         fourni sont pris : un document n'est jamais rendu sous l'empreinte
         d'un autre.
         """
+        self.service.expire_leases()
         empreinte = digest(document)
         en_attente = [job for job in self.service.pending() if job.document_digest == empreinte]
         if not en_attente:
@@ -491,10 +528,7 @@ class RenderWorker:
         """Rend chaque job en attente pour ce document, jusqu'à la fin (ou l'échec)."""
         resultats: list[dict[str, Any]] = []
         while True:
-            try:
-                resultat = self.run_once(document=document, media_urls=media_urls)
-            except InvalidRequest:
-                raise
+            resultat = self.run_once(document=document, media_urls=media_urls)
             if resultat is None:
                 return resultats
             resultats.append(resultat)
@@ -515,6 +549,8 @@ class HyperFramesRenderer:
         self.ffmpeg = ffmpeg
         self.limits = limits or RenderLimits()
         self.timeout_seconds = min(timeout_seconds, self.limits.max_render_seconds)
+        #: (CPU s, pic RAM Mo) du dernier rendu, mesurés par wait4 sur le CLI.
+        self.last_usage: Optional[tuple[float, int]] = None
 
     def _preexec(self) -> None:
         """Limite noyau du temps CPU du sous-processus (POSIX).
@@ -549,14 +585,33 @@ class HyperFramesRenderer:
                         "--height", str(composition.config["height"]),
                         "--fps", str(composition.config["fps"]),
                         "--duration", str(composition.config["duration_ms"])]
+            journal = racine / "stderr.log"
             try:
-                subprocess.run(commande, check=True, capture_output=True, timeout=self.timeout_seconds,
-                               preexec_fn=self._preexec if sys.platform.startswith("linux") else None)
+                with journal.open("wb") as erreurs:
+                    processus = subprocess.Popen(
+                        commande, stdout=subprocess.DEVNULL, stderr=erreurs,
+                        preexec_fn=self._preexec if sys.platform.startswith("linux") else None)
             except FileNotFoundError as exc:
                 raise DependencyMissing(f"binaire absent : {self.binary}") from exc
-            except subprocess.TimeoutExpired as exc:
-                raise InvalidRequest(f"rendu HyperFrames dépassé ({self.timeout_seconds}s)") from exc
-            except subprocess.CalledProcessError as exc:
-                message = (exc.stderr or b"").decode("utf-8", "replace").strip()[:200]
-                raise InvalidRequest(f"échec du rendu HyperFrames : {message}") from exc
+            statut, usage = self._wait(processus)
+            diviseur = 1024 * 1024 if sys.platform == "darwin" else 1024
+            self.last_usage = (usage.ru_utime + usage.ru_stime, int(usage.ru_maxrss / diviseur))
+            if os.waitstatus_to_exitcode(statut) != 0:
+                message = journal.read_bytes().decode("utf-8", "replace").strip()[:200]
+                raise InvalidRequest(f"échec du rendu HyperFrames : {message}")
             return sortie.read_bytes()
+
+    def _wait(self, processus: Any) -> tuple[int, Any]:
+        """Attend le CLI avec wait4 : statut et consommation propres à ce processus."""
+        limite = time.monotonic() + self.timeout_seconds
+        while True:
+            pid, statut, usage = os.wait4(processus.pid, os.WNOHANG)
+            if pid:
+                processus.returncode = os.waitstatus_to_exitcode(statut)
+                return statut, usage
+            if time.monotonic() > limite:
+                processus.kill()
+                os.wait4(processus.pid, 0)
+                processus.returncode = -9
+                raise InvalidRequest(f"rendu HyperFrames dépassé ({self.timeout_seconds}s)")
+            time.sleep(0.2)

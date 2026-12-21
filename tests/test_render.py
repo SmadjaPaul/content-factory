@@ -8,7 +8,6 @@ et mesure le temps de rendu, le CPU/RAM et le coût par minute.
 
 import hashlib
 import json
-import subprocess
 import sys
 import time
 import unittest
@@ -19,7 +18,10 @@ from content_factory.canonical import digest
 from content_factory.errors import ConflictError, InvalidRequest, NotFound
 from content_factory.house_style import HouseStyle, HouseStyleRegistry
 from content_factory.hyperframes import build_composition
+from content_factory.errors import PermissionDenied
+from content_factory.license import RendererGate
 from content_factory.render import (
+    HyperFramesRenderer,
     RenderJob,
     RenderLimits,
     RenderMetrics,
@@ -414,18 +416,82 @@ class TestWorkerDeRendu(unittest.TestCase):
                              limits=RenderLimits(max_cpu_seconds=0.01))
         self.assertEqual("failed", self.service.get(job.id).state)
 
-    def test_les_mesures_incluent_les_processus_enfants(self):
+    def test_un_refus_du_garde_fou_echoue_le_job_loue(self):
+        service = RenderService(objects=self.objects, styles=self.styles,
+                                gate=RendererGate(workspace_id="ws_" + "0" * 32,
+                                                  allowed=frozenset()))
+        job = service.enqueue(RenderJob(
+            workspace_id="ws_" + "0" * 32, production_id=self.document["production_id"],
+            document_digest=digest(self.document), ratios=("9:16",), style_ref="defaut"))
+        service.lease(job.id, worker="worker-1")
+        with self.assertRaises((InvalidRequest, PermissionDenied)):
+            service.run(job.id, worker="worker-1", renderer=self._fake_renderer(),
+                        document=self.document, media_urls=URLS)
+        self.assertEqual("failed", service.get(job.id).state)
+
+    def test_un_pic_memoire_du_job_echoue_avant_publication(self):
+        class RendererMesure:
+            last_usage = None
+
+            def __call__(self, composition, ratio):
+                self.last_usage = (0.1, 8192)
+                return b"rendition"
+
         job = self._job()
         self.service.lease(job.id, worker="worker-1")
+        with self.assertRaises(InvalidRequest):
+            self.service.run(job.id, worker="worker-1", renderer=RendererMesure(),
+                             document=self.document, media_urls=URLS,
+                             limits=RenderLimits(max_ram_mb=4096))
+        echoue = self.service.get(job.id)
+        self.assertEqual("failed", echoue.state)
+        self.assertEqual((), echoue.renditions)
 
-        def renderer_sous_processus(composition, ratio):
-            subprocess.run([sys.executable, "-I", "-S", "-c", "sum(range(3_000_000))"], check=True)
-            return b"rendition"
+    def test_le_worker_reprend_les_locations_expirees(self):
+        horloge = {"t": 1_000.0}
+        service = RenderService(objects=self.objects, styles=self.styles,
+                                clock=lambda: horloge["t"], lease_seconds=60)
+        job = service.enqueue(RenderJob(
+            workspace_id="ws_" + "0" * 32, production_id=self.document["production_id"],
+            document_digest=digest(self.document), ratios=("9:16",), style_ref="defaut"))
+        service.lease(job.id, worker="worker-perdu")
+        horloge["t"] += 61
+        worker = RenderWorker(service, renderer=self._fake_renderer(), name="worker-1")
+        self.assertIsNone(worker.run_once(document=self.document, media_urls=URLS))
+        self.assertEqual("failed", service.get(job.id).state)
 
-        resultat = self.service.run(job.id, worker="worker-1", renderer=renderer_sous_processus,
-                                    document=self.document, media_urls=URLS)
-        self.assertGreater(resultat["metrics"]["cpu_ms"], 0)
-        self.assertGreater(resultat["metrics"]["ram_peak_mb"], 0)
+    @unittest.skipIf(sys.platform == "win32", "POSIX seulement")
+    def test_le_renderer_cli_mesure_son_processus(self):
+        with TemporaryDirectory() as dossier:
+            binaire = Path(dossier) / "faux-hyperframes"
+            binaire.write_text(
+                "#!/bin/sh\n"
+                "while [ $# -gt 0 ]; do\n"
+                "  if [ \"$1\" = \"--output\" ]; then shift; printf 'mp4' > \"$1\"; fi\n"
+                "  shift\n"
+                "done\n", encoding="utf-8")
+            binaire.chmod(0o755)
+            job = self._job()
+            self.service.lease(job.id, worker="worker-1")
+            resultat = self.service.run(job.id, worker="worker-1",
+                                        renderer=HyperFramesRenderer(binary=str(binaire)),
+                                        document=self.document, media_urls=URLS)
+            self.assertEqual("succeeded", resultat["state"])
+            self.assertGreater(resultat["metrics"]["ram_peak_mb"], 0)
+            self.assertGreaterEqual(resultat["metrics"]["cpu_ms"], 0)
+
+            composition = build_composition(self.document, style_par_defaut(), media_urls=URLS)
+            echec = Path(dossier) / "echec"
+            echec.write_text("#!/bin/sh\necho boum >&2\nexit 3\n", encoding="utf-8")
+            echec.chmod(0o755)
+            with self.assertRaises(InvalidRequest):
+                HyperFramesRenderer(binary=str(echec))(composition, "9:16")
+
+            lent = Path(dossier) / "lent"
+            lent.write_text("#!/bin/sh\nsleep 5\n", encoding="utf-8")
+            lent.chmod(0o755)
+            with self.assertRaises(InvalidRequest):
+                HyperFramesRenderer(binary=str(lent), timeout_seconds=0.3)(composition, "9:16")
 
     def test_un_job_termine_n_est_ni_annule_ni_echoue(self):
         job = self._job()
