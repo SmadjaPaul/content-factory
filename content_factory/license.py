@@ -24,7 +24,7 @@ le CSS de la composition.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterable, Mapping, Optional
+from typing import Iterable, Mapping
 
 from .errors import InvalidRequest, PermissionDenied
 
