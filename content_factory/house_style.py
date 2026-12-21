@@ -14,7 +14,10 @@ n'est jamais visible dans un autre.
 
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Mapping, Optional
 
 from .errors import InvalidRequest
@@ -35,6 +38,48 @@ DEFAULT_TOKENS: dict[str, Any] = {
     "safe_margin": 0.06,
 }
 
+#: Couleur CSS acceptée : hexadécimale (#rgb, #rgba, #rrggbb, #rrggbbaa).
+_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+#: Pile de polices : noms simples, guillemets simples, virgules, espaces et tirets.
+_FONT_RE = re.compile(r"^[A-Za-z0-9 ,'\-]{1,200}$")
+_COLOR_TOKENS = ("accent", "background", "foreground", "muted")
+_SIZE_TOKENS = ("title_size", "subtitle_size", "lower_third_size")
+
+
+def validate_tokens(tokens: Mapping[str, Any]) -> dict[str, Any]:
+    """Valide les jetons d'un style (liste blanche) et renvoie une copie typée.
+
+    Les jetons sont insérés dans la feuille de style de la composition : seule
+    une liste blanche stricte empêche d'y injecter du CSS, du HTML ou du JS
+    (``</style><script>``). Toute valeur hors contrat lève
+    :class:`InvalidRequest`, jamais une erreur Python brute.
+    """
+    if not isinstance(tokens, Mapping):
+        raise InvalidRequest("jetons de style : objet attendu")
+    inconnus = sorted(str(cle) for cle in tokens if cle not in DEFAULT_TOKENS)
+    if inconnus:
+        raise InvalidRequest(f"jetons de style inconnus : {', '.join(inconnus)}")
+    propres: dict[str, Any] = {}
+    for cle, valeur in tokens.items():
+        if cle in _COLOR_TOKENS:
+            if not isinstance(valeur, str) or not _COLOR_RE.match(valeur):
+                raise InvalidRequest(f"jeton {cle} : couleur hexadécimale attendue (#rrggbb)")
+            propres[cle] = valeur
+        elif cle == "font_family":
+            if not isinstance(valeur, str) or not _FONT_RE.match(valeur):
+                raise InvalidRequest("jeton font_family : pile de polices simple attendue")
+            propres[cle] = valeur
+        elif cle in _SIZE_TOKENS:
+            if isinstance(valeur, bool) or not isinstance(valeur, int) or not 8 <= valeur <= 400:
+                raise InvalidRequest(f"jeton {cle} : entier entre 8 et 400 attendu")
+            propres[cle] = valeur
+        elif cle == "safe_margin":
+            if (isinstance(valeur, bool) or not isinstance(valeur, (int, float))
+                    or not math.isfinite(valeur) or not 0 <= valeur <= 0.4):
+                raise InvalidRequest("jeton safe_margin : nombre entre 0 et 0.4 attendu")
+            propres[cle] = float(valeur)
+    return propres
+
 
 @dataclass(frozen=True)
 class HouseStyle:
@@ -47,9 +92,13 @@ class HouseStyle:
     tokens: Mapping[str, Any] = field(default_factory=dict)
     created_at: str = ""
 
+    def __post_init__(self) -> None:
+        # Copie figée : un style publié ne change plus (rendu rejouable).
+        object.__setattr__(self, "tokens", MappingProxyType(dict(self.tokens)))
+
     def resolved_tokens(self) -> dict[str, Any]:
-        """Jetons effectifs : défauts du moteur puis surcharge du style."""
-        return {**DEFAULT_TOKENS, **dict(self.tokens)}
+        """Jetons effectifs, validés : défauts du moteur puis surcharge du style."""
+        return {**DEFAULT_TOKENS, **validate_tokens(self.tokens)}
 
     def to_dict(self) -> dict[str, Any]:
         """Forme sérialisable (métadonnées seules, jamais de média)."""
@@ -69,6 +118,7 @@ class HouseStyleRegistry:
         if style.workspace_id != attendu:
             raise InvalidRequest(
                 f"style {style.id} : workspace {style.workspace_id!r} différent du workspace {attendu!r}")
+        validate_tokens(style.tokens)
         if style.version < 1:
             raise InvalidRequest(f"style {style.id} : version {style.version} invalide (1 attendu)")
         versions = self._styles.setdefault((style.workspace_id, style.name), [])
