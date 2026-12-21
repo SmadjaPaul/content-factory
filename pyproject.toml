@@ -6,7 +6,7 @@ name = "content-factory"
 version = "0.1.0"
 description = "Contrats métier et format intermédiaire de montage de la Content Factory (PRD-208)"
 readme = "README.md"
-requires-python = "==3.15.3"
+requires-python = ">=3.11"
 dependencies = []
 [tool.setuptools]
 packages = ["content_factory"]
