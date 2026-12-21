@@ -21,7 +21,7 @@ ENTITY_PREFIXES = {
     "Workspace": "ws", "Membership": "mbr", "Production": "prod", "MediaAsset": "asset",
     "Rendition": "rend", "Task": "task", "Assignment": "assign", "EditSequence": "seq",
     "EditVersion": "ver", "ReviewComment": "cmt", "Approval": "appr", "Publication": "pub",
-    "AuditEvent": "audit", "Command": "cmd",
+    "AuditEvent": "audit", "Command": "cmd", "Webhook": "wh", "Event": "evt",
 }
 
 #: Clés proscrites : un média binaire ne doit jamais arriver en base.
@@ -97,6 +97,10 @@ class Store:
 
     def get(self, kind: str, entity_id: str) -> Optional[dict[str, Any]]:
         return self._tables.get(kind, {}).get(entity_id)
+
+    def remove(self, kind: str, entity_id: str) -> bool:
+        """Supprime une entité ; renvoie ``True`` si elle existait."""
+        return self._tables.get(kind, {}).pop(entity_id, None) is not None
 
     def all(self, kind: str) -> list[dict[str, Any]]:
         return list(self._tables.get(kind, {}).values())
