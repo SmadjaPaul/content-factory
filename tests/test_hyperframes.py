@@ -1,0 +1,251 @@
+"""Composition HyperFrames : génération déterministe depuis `edit-document/v1`.
+
+Le moteur (heygen-com/hyperframes) rend une composition HTML/CSS/JS en MP4.
+L'adaptateur Content Factory traduit le document de montage en cette
+composition : mêmes entrées ⇒ même sortie (empreinte stable), ratios 16:9 et
+9:16, titres, lower thirds, sous-titres graphiques, transitions, overlays et
+graphiques.
+"""
+
+import json
+import unittest
+from pathlib import Path
+
+from content_factory.canonical import digest
+from content_factory.edit import assert_valid_edit_document
+from content_factory.errors import InvalidRequest
+from content_factory.house_style import HouseStyle, HouseStyleRegistry
+from content_factory.hyperframes import (
+    RATIOS,
+    build_composition,
+    compose_scene,
+    overlay_kind_class,
+    overlay_position_css,
+)
+
+FIXTURES = Path(__file__).parent / "fixtures" / "v1"
+
+#: URL signées des sources de la fixture (le document ne contient que des refs).
+URLS = {"src-cam-a": "https://media.example.org/objects/src-cam-a.mov",
+        "src-bed-musique": "https://media.example.org/objects/src-bed-musique.m4a"}
+
+
+def fixture(nom: str) -> dict:
+    """Charge une fixture de la version v1."""
+    return json.loads((FIXTURES / f"{nom}-5min.json").read_text(encoding="utf-8"))
+
+
+def style_par_defaut() -> HouseStyle:
+    """House style neutre, versionné, utilisé par les tests."""
+    return HouseStyle(id="hs_test", workspace_id="ws_" + "0" * 32, version=1,
+                      name="house-style-de-test", tokens={}, created_at="2026-12-19T08:00:00.000Z")
+
+
+class TestRatios(unittest.TestCase):
+    """Les deux ratios sociaux du POC sont décrits par le contrat."""
+
+    def test_les_ratios_attendus_sont_declares(self):
+        self.assertEqual(("16:9", "9:16"), tuple(sorted(RATIOS)))
+
+    def test_un_ratio_inconnu_est_refuse(self):
+        document = fixture("edit-document")
+        document["ratio"] = {"name": "1:1", "width": 1080, "height": 1080}
+        document["output"]["resolution"] = {"width": 1080, "height": 1080}
+        with self.assertRaises(InvalidRequest):
+            build_composition(document, style_par_defaut(), media_urls=URLS)
+
+
+class TestCompositionDeterministe(unittest.TestCase):
+    """La composition est reproductible : c'est la base du rendu reproductible."""
+
+    def test_la_composition_est_valide_pour_la_fixture(self):
+        document = fixture("edit-document")
+        assert_valid_edit_document(document)
+        composition = build_composition(document, style_par_defaut(), media_urls=URLS)
+        self.assertTrue(composition.html.lstrip().startswith("<!doctype html>"))
+        self.assertIn("<html", composition.html)
+        self.assertIn("</html>", composition.html)
+        self.assertIn("<style>", composition.html)
+        self.assertIn("<script>", composition.html)
+        self.assertIn("#stage", composition.css)
+        self.assertIn("window.hyperframes", composition.js)
+
+    def test_deux_executions_donnent_la_meme_empreinte(self):
+        document = fixture("edit-document")
+        premier = build_composition(document, style_par_defaut(), media_urls=URLS)
+        second = build_composition(document, style_par_defaut(), media_urls=URLS)
+        self.assertEqual(premier.digest, second.digest)
+        self.assertEqual(premier.html, second.html)
+        self.assertEqual(premier.js, second.js)
+
+    def test_l_empreinte_change_avec_le_document(self):
+        document = fixture("edit-document")
+        avant = build_composition(document, style_par_defaut(), media_urls=URLS).digest
+        document["title"] = "Autre titre"
+        apres = build_composition(document, style_par_defaut(), media_urls=URLS).digest
+        self.assertNotEqual(avant, apres)
+
+    def test_le_digest_depend_du_style(self):
+        document = fixture("edit-document")
+        neutre = build_composition(document, style_par_defaut(), media_urls=URLS).digest
+        colore = style_par_defaut()
+        colore = HouseStyle(**{**colore.__dict__, "tokens": {"accent": "#ff0000"}})
+        self.assertNotEqual(neutre, build_composition(document, colore, media_urls=URLS).digest)
+
+    def test_la_configuration_cli_est_complete(self):
+        document = fixture("edit-document")
+        composition = build_composition(document, style_par_defaut(), media_urls=URLS)
+        config = composition.config
+        self.assertEqual(30, config["fps"])
+        self.assertEqual(1080, config["width"])
+        self.assertEqual(1920, config["height"])
+        self.assertEqual(300000, config["duration_ms"])
+        self.assertEqual("9:16", config["ratio"])
+        self.assertEqual("mp4", config["container"])
+
+
+class TestElementsDeComposition(unittest.TestCase):
+    """Chaque élément du contrat a une traduction HTML déterministe."""
+
+    def test_les_clips_videos_deviennent_des_balises_video(self):
+        document = fixture("edit-document")
+        composition = build_composition(document, style_par_defaut(), media_urls=URLS)
+        self.assertIn("<video", composition.html)
+        self.assertEqual(3, composition.html.count("<video"))
+
+    def test_les_cues_de_sous_titres_deviennent_des_elements_dedies(self):
+        document = fixture("edit-document")
+        composition = build_composition(document, style_par_defaut(), media_urls=URLS)
+        self.assertIn('data-cue-index="1"', composition.html)
+        self.assertIn("Bienvenue dans cet épisode.", composition.html)
+        self.assertEqual(3, composition.html.count('class="subtitle"'))
+
+    def test_le_lower_third_est_positionne_en_pourcentages(self):
+        document = fixture("edit-document")
+        composition = build_composition(document, style_par_defaut(), media_urls=URLS)
+        self.assertIn('data-overlay-id="bandeau-invitee"', composition.html)
+        self.assertIn("Claire Dupont", composition.html)
+        self.assertIn("left: 50%", composition.html)
+        self.assertIn("top: 78%", composition.html)
+
+    def test_les_transitions_sont_declarees_pour_le_moteur(self):
+        document = fixture("edit-document")
+        composition = build_composition(document, style_par_defaut(), media_urls=URLS)
+        self.assertIn("dissolve", composition.js)
+        self.assertIn('data-transition-id="tr-1"', composition.html)
+        self.assertIn('data-transition="dissolve"', composition.html)
+        self.assertIn("transition-dissolve", composition.css)
+
+    def test_le_titre_de_la_production_est_ajoute(self):
+        document = fixture("edit-document")
+        composition = build_composition(document, style_par_defaut(), media_urls=URLS)
+        self.assertIn("Rencontre clients", composition.html)
+
+    def test_un_graphique_est_dessine_en_svg(self):
+        document = fixture("edit-document")
+        document["tracks"].append({
+            "id": "o-chart", "kind": "overlay",
+            "elements": [{
+                "id": "chart-ca", "kind": "chart", "style": "bar",
+                "start_ms": 0, "end_ms": 100000,
+                "position": {"x": 0.5, "y": 0.3},
+                "data": {"series": [{"label": "A", "value": 3}, {"label": "B", "value": 7}]},
+            }],
+        })
+        composition = build_composition(document, style_par_defaut(), media_urls=URLS)
+        self.assertIn("<svg", composition.html)
+        self.assertIn('data-chart-id="chart-ca"', composition.html)
+
+    def test_les_positions_normalisees_sont_converties_en_pourcentages(self):
+        self.assertEqual("left: 25%; top: 50%",
+                         overlay_position_css({"position": {"x": 0.25, "y": 0.5}}))
+        self.assertEqual("left: 25%; top: 10%",
+                         overlay_position_css({"position": {"x": 0.25, "y": 0.1}}))
+
+    def test_les_types_d_overlay_ont_une_classe_dediee(self):
+        self.assertEqual("overlay-lower-third", overlay_kind_class("lower_third"))
+        self.assertEqual("overlay-generic", overlay_kind_class("inconnu"))
+
+    def test_un_media_sans_url_est_signale(self):
+        document = fixture("edit-document")
+        with self.assertRaises(InvalidRequest):
+            build_composition(document, style_par_defaut(), media_urls={})
+
+    def test_la_scene_ne_contient_que_du_html_echappe(self):
+        document = fixture("edit-document")
+        document["title"] = "<script>alert(1)</script>"
+        composition = build_composition(document, style_par_defaut(), media_urls=URLS)
+        self.assertNotIn("<script>alert(1)</script>", composition.html)
+        self.assertIn("&lt;script&gt;", composition.html)
+
+
+class TestHouseStyle(unittest.TestCase):
+    """Les house styles sont versionnés par workspace."""
+
+    def test_le_style_par_defaut_est_resolu(self):
+        registry = HouseStyleRegistry()
+        style = HouseStyle(id="hs_1", workspace_id="ws_" + "0" * 32, version=1,
+                           name="clair", tokens={"accent": "#00ff00"},
+                           created_at="2026-12-19T08:00:00.000Z")
+        registry.publish(style)
+        self.assertEqual(style.tokens, registry.resolve("ws_" + "0" * 32, "clair").tokens)
+
+    def test_une_nouvelle_version_remplace_l_ancienne(self):
+        registry = HouseStyleRegistry()
+        workspace = "ws_" + "0" * 32
+        registry.publish(HouseStyle(id="hs_1", workspace_id=workspace, version=1, name="clair",
+                                    tokens={"accent": "#00ff00"}, created_at="2026-12-19T08:00:00.000Z"))
+        registry.publish(HouseStyle(id="hs_2", workspace_id=workspace, version=2, name="clair",
+                                    tokens={"accent": "#0000ff"}, created_at="2026-12-19T09:00:00.000Z"))
+        resolu = registry.resolve(workspace, "clair")
+        self.assertEqual(2, resolu.version)
+        self.assertEqual("#0000ff", resolu.tokens["accent"])
+
+    def test_les_workspaces_sont_isoles(self):
+        registry = HouseStyleRegistry()
+        workspace = "ws_" + "1" * 32
+        registry.publish(HouseStyle(id="hs_1", workspace_id=workspace, version=1, name="clair",
+                                    tokens={"accent": "#00ff00"},
+                                    created_at="2026-12-19T08:00:00.000Z"))
+        # Un autre workspace ne voit pas le style : il retombe sur le défaut.
+        autre = registry.resolve("ws_" + "2" * 32, "clair")
+        self.assertEqual("defaut", autre.name)
+        self.assertNotEqual("#00ff00", autre.resolved_tokens()["accent"])
+
+    def test_un_style_inconnu_tombe_sur_le_defaut(self):
+        registry = HouseStyleRegistry()
+        self.assertEqual("defaut", registry.resolve("ws_" + "0" * 32, "inconnu").name)
+
+    def test_le_registre_refuse_un_style_d_un_autre_workspace(self):
+        registry = HouseStyleRegistry()
+        style = HouseStyle(id="hs_1", workspace_id="ws_" + "1" * 32, version=1, name="clair",
+                           tokens={}, created_at="2026-12-19T08:00:00.000Z")
+        with self.assertRaises(InvalidRequest):
+            registry.publish(style, workspace_id="ws_" + "2" * 32)
+
+
+class TestScene(unittest.TestCase):
+    """La scène est l'unité rendue : une composition par ratio et par style."""
+
+    def test_une_scene_par_ratio(self):
+        document = fixture("edit-document")
+        scenes = compose_scene(document, style_par_defaut(), media_urls=URLS,
+                                ratios=("16:9", "9:16"))
+        self.assertEqual(2, len(scenes))
+        self.assertEqual({"16:9", "9:16"}, {scene.ratio for scene in scenes})
+
+    def test_les_scenes_sont_deterministes(self):
+        document = fixture("edit-document")
+        première = compose_scene(document, style_par_defaut(), media_urls=URLS, ratios=("9:16",))
+        seconde = compose_scene(document, style_par_defaut(), media_urls=URLS, ratios=("9:16",))
+        self.assertEqual(première[0].digest, seconde[0].digest)
+
+    def test_le_digest_de_la_scene_emble_son_contenu(self):
+        document = fixture("edit-document")
+        scène = compose_scene(document, style_par_defaut(), media_urls=URLS, ratios=("9:16",))[0]
+        self.assertEqual(digest({"html": scène.html, "css": scène.css, "js": scène.js,
+                                  "config": scène.config}), scène.digest)
+
+
+if __name__ == "__main__":
+    unittest.main()
