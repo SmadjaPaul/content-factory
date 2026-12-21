@@ -44,12 +44,15 @@ class OidcToken:
     @classmethod
     def from_claims(cls, claims: Mapping[str, Any]) -> "OidcToken":
         """Construit un jeton à partir des réclamations vérifiées."""
-        subject = str(claims.get("sub") or "").strip()
+        sujet = claims.get("sub")
+        subject = sujet.strip() if isinstance(sujet, str) else ""
         if not subject:
-            raise InvalidRequest("jeton OIDC sans sujet (sub)")
+            raise InvalidRequest("jeton OIDC sans sujet (sub) textuel")
         groupes = claims.get("groups") or []
         if isinstance(groupes, str):
             groupes = [groupes]
+        if not isinstance(groupes, (list, tuple)):
+            raise InvalidRequest("jeton OIDC : groups doit être une liste")
         return cls(
             subject=subject,
             display_name=str(claims.get("name") or claims.get("preferred_username") or ""),
@@ -190,7 +193,7 @@ class JwtVerifier:
             raise TokenError("signature du jeton invalide")
         try:
             body = json.loads(_b64decode(charge))
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, RecursionError, OverflowError) as exc:
             raise TokenError("charge du jeton illisible") from exc
         if not isinstance(body, dict):
             raise TokenError("charge du jeton illisible")
@@ -206,7 +209,7 @@ class JwtVerifier:
             raise TokenError("jeton mal formé")
         try:
             entete = json.loads(_b64decode(morceaux[0]))
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, RecursionError, OverflowError) as exc:
             raise TokenError("en-tête du jeton illisible") from exc
         if not isinstance(entete, dict):
             raise TokenError("en-tête du jeton illisible")
@@ -243,9 +246,15 @@ def _numeric_claim(body: Mapping[str, Any], nom: str, *, required: bool) -> floa
         if required:
             raise TokenError(f"réclamation {nom} obligatoire absente")
         return None
-    if isinstance(valeur, bool) or not isinstance(valeur, (int, float)) or not math.isfinite(valeur):
+    if isinstance(valeur, bool) or not isinstance(valeur, (int, float)):
         raise TokenError(f"réclamation {nom} non numérique")
-    return float(valeur)
+    try:
+        nombre = float(valeur)
+    except OverflowError as exc:
+        raise TokenError(f"réclamation {nom} hors bornes") from exc
+    if not math.isfinite(nombre):
+        raise TokenError(f"réclamation {nom} non numérique")
+    return nombre
 
 
 def groups_to_roles(groups: Sequence[str], mapping: Mapping[str, str]) -> str | None:

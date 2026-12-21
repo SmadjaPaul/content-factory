@@ -116,6 +116,11 @@ class TestJwtVerifier(unittest.TestCase):
             signe(_b64(b"[1, 2]")),                     # charge non objet
             signe(_b64(json.dumps(self._claims(sub=None) | {"iat": int(time.time())}).encode())),
             "a.b.c", "é.é.é", None, 42,
+            f"{_b64(b'[' * 100000)}.e30.sig",           # JSON trop imbriqué (avant signature)
+            signe(_b64(b'[' * 100000)),                 # charge trop imbriquée
+            signe(_b64(json.dumps(self._claims(exp=10 ** 400) | {"iat": 1}).encode())),
+            signe(_b64(json.dumps(self._claims(sub=["x"]) | {"iat": 1}).encode())),
+            signe(_b64(json.dumps(self._claims(groups=7) | {"iat": int(time.time())}).encode())),
         ]
         for jeton in cas:
             with self.subTest(jeton=jeton), self.assertRaises(TokenError):

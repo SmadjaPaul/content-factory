@@ -209,6 +209,29 @@ class TestProtectionSsrf(unittest.TestCase):
             with self.subTest(url=url), self.assertRaises(InvalidRequest):
                 validate_webhook_url(url, resolver=resolveur_public)
 
+    def test_un_hote_invalide_ou_nat64_est_refuse_sans_erreur_brute(self):
+        with self.assertRaises(InvalidRequest):
+            validate_webhook_url("https://" + "a" * 70 + ".com/")  # résolveur système
+        with self.assertRaises(InvalidRequest):
+            validate_webhook_url("https://[64:ff9b::a9fe:a9fe]/")
+
+        def resolveur_casse(host):
+            raise UnicodeError("label too long")
+        with self.assertRaises(InvalidRequest):
+            validate_webhook_url("https://exemple.test/", resolver=resolveur_casse)
+
+    def test_un_webhook_ne_change_pas_de_workspace_et_ses_types_sont_connus(self):
+        bus = EventBus(resolver=resolveur_public)
+        bus.subscribe(Webhook(id="wh", url="https://exemple.test/", workspace_id="ws_1",
+                              secret=b"s" * 32))
+        with self.assertRaises(InvalidRequest):
+            bus.subscribe(Webhook(id="wh", url="https://exemple.test/", workspace_id="ws_2",
+                                  secret=b"t" * 32))
+        for types in ("production.created", ("pas.un.type",)):
+            with self.subTest(types=types), self.assertRaises(InvalidRequest):
+                bus.subscribe(Webhook(id="wh2", url="https://exemple.test/", workspace_id="ws_1",
+                                      events=types, secret=b"s" * 32))
+
     def test_un_nom_resolu_vers_une_ip_privee_est_refuse(self):
         for adresses in (["10.0.0.5"], ["93.184.216.34", "127.0.0.1"], ["169.254.169.254"], []):
             with self.subTest(adresses=adresses), self.assertRaises(InvalidRequest):

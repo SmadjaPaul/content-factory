@@ -1,5 +1,11 @@
 # API HTTP Content Factory (PRD-212)
 
+> **Statut : contrat cible.** Cette tranche livre les identités
+> (`content_factory/identity.py`) et les événements et webhooks
+> (`content_factory/events.py`). Le noyau `Api.handle`, `GET /v1/openapi.json`
+> et `tests/test_api_parcours.py` décrits ci-dessous ne sont pas encore dans le
+> dépôt (reste de PRD-212).
+
 Surface HTTP de la Content Factory : workspaces, productions, assets, tâches,
 permissions. Elle est **agnostique** du framework : le noyau
 (`content_factory.api.Api.handle`) reçoit une méthode, un chemin, des en-têtes
@@ -175,9 +181,10 @@ l'événement de workflow est la trace de coordination.
 
 Un webhook est une URL `https://` abonnée à des types d'événements, avec un
 secret d'au moins 32 octets (jamais affiché). À l'abonnement **et** à chaque
-livraison (rebinding DNS), l'hôte, littéral ou résolu, doit ne donner que des
+livraison (rebinding DNS ; le client HTTP doit aussi se connecter à l'adresse
+validée pour fermer la fenêtre), l'hôte, littéral ou résolu, doit ne donner que des
 adresses publiques : loopback, réseaux privés et du cluster, link-local (dont
-`169.254.169.254`), multicast, réservées et `localhost` sont refusés, de même
+`169.254.169.254`), NAT64, multicast, réservées et `localhost` sont refusés, de même
 que les identifiants dans l'URL. Les redirections ne sont pas suivies.
 
 Le corps envoyé est la forme canonique JSON de l'événement. La signature est

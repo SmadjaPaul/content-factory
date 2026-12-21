@@ -46,6 +46,9 @@ SIGNATURE_HEADER = "X-Content-Factory-Signature"
 #: Fenêtre d'acceptation d'une signature (secondes) : au-delà, rejeu refusé.
 SIGNATURE_TOLERANCE = 300
 
+#: Préfixes NAT64 (RFC 6052, RFC 8215) : ils traduisent vers n'importe quelle IPv4.
+_NAT64 = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"))
+
 #: Résolveur DNS : ``host -> adresses IP`` (injectable pour les tests).
 Resolver = Callable[[str], Iterable[str]]
 
@@ -54,8 +57,8 @@ def system_resolver(host: str) -> list[str]:
     """Résout un nom d'hôte en adresses IP (IPv4 et IPv6)."""
     try:
         infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
-    except OSError as exc:
-        raise InvalidRequest(f"hôte de webhook non résolu : {host}") from exc
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise InvalidRequest("hôte de webhook non résolu ou invalide") from exc
     return sorted({str(info[4][0]) for info in infos})
 
 
@@ -88,7 +91,12 @@ def validate_webhook_url(url: str, *, resolver: Resolver = system_resolver) -> s
     except ValueError:
         if hote.rstrip(".").lower() in ("localhost",) or hote.rstrip(".").lower().endswith(".localhost"):
             raise InvalidRequest("URL de webhook : hôte local refusé") from None
-        adresses = list(resolver(hote))
+        try:
+            adresses = list(resolver(hote))
+        except InvalidRequest:
+            raise
+        except Exception as exc:  # résolveur injecté : jamais d'erreur brute
+            raise InvalidRequest("hôte de webhook non résolu ou invalide") from exc
     if not adresses:
         raise InvalidRequest(f"hôte de webhook non résolu : {hote}")
     for adresse in adresses:
@@ -98,6 +106,8 @@ def validate_webhook_url(url: str, *, resolver: Resolver = system_resolver) -> s
             raise InvalidRequest("URL de webhook : adresse résolue invalide") from exc
         if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
             ip = ip.ipv4_mapped
+        if isinstance(ip, ipaddress.IPv6Address) and any(ip in reseau for reseau in _NAT64):
+            raise InvalidRequest(f"URL de webhook : préfixe NAT64 refusé ({ip})")
         if not ip.is_global or ip.is_multicast:
             raise InvalidRequest(f"URL de webhook : adresse non publique refusée ({ip})")
     return url
@@ -164,6 +174,11 @@ class EventBus:
         validate_webhook_url(webhook.url, resolver=self._resolver)
         if not isinstance(webhook.secret, bytes) or len(webhook.secret) < 32:
             raise InvalidRequest("secret de webhook : 32 octets au moins")
+        if isinstance(webhook.events, str) or any(t not in EVENT_TYPES for t in webhook.events):
+            raise InvalidRequest("webhook : liste de types d'événements connus attendue")
+        existant = self._webhooks.get(webhook.id)
+        if existant is not None and existant.workspace_id != webhook.workspace_id:
+            raise InvalidRequest(f"webhook {webhook.id} : appartient à un autre workspace")
         self._webhooks[webhook.id] = webhook
 
     def unsubscribe(self, webhook_id: str) -> bool:
@@ -249,7 +264,11 @@ def verify(secret: bytes, body: str, signature: str, *, now: float | None = None
     maintenant = time.time() if now is None else now
     if abs(maintenant - t) > tolerance:
         return False
-    if not hmac.compare_digest(_mac(secret, t, body).encode("ascii"), recue.encode("utf-8")):
+    try:
+        attendue = _mac(secret, t, body)
+    except UnicodeEncodeError:
+        return False
+    if not hmac.compare_digest(attendue.encode("ascii"), recue.encode("utf-8", "surrogatepass")):
         return False
     if seen is not None:
         if signature in seen:
@@ -292,7 +311,9 @@ class HttpDeliverer:
     def __init__(self, *, post: Callable[[str, bytes, Mapping[str, str]], tuple[int, str]],
                  max_attempts: int = 3, backoff: float = 0.5,
                  resolver: Resolver = system_resolver, clock=time.time) -> None:
-        # ``post`` ne doit suivre aucune redirection : un 3xx est un échec.
+        # ``post`` ne doit suivre aucune redirection (un 3xx est un échec) et
+        # doit se connecter à une adresse validée : la revalidation à chaque
+        # livraison réduit la fenêtre de rebinding DNS sans la fermer.
         self._post = post
         self._resolver = resolver
         self._clock = clock
@@ -306,8 +327,9 @@ class HttpDeliverer:
             # Revalidée à chaque livraison : le DNS a pu changer (rebinding).
             validate_webhook_url(webhook.url, resolver=self._resolver)
             signature = sign(webhook.secret, body.decode("utf-8"), timestamp=int(self._clock()))
-        except InvalidRequest as exc:
-            self.deliveries.append(Delivery(webhook.id, evenement.id, False, None, str(exc), 0))
+        except Exception as exc:  # une URL invalide n'arrête pas les autres webhooks
+            erreur = str(exc) if isinstance(exc, InvalidRequest) else "URL de webhook invalide"
+            self.deliveries.append(Delivery(webhook.id, evenement.id, False, None, erreur, 0))
             return False
         headers = {"Content-Type": "application/json", SIGNATURE_HEADER: signature,
                    "X-Content-Factory-Event": evenement.type,
