@@ -26,8 +26,7 @@ from __future__ import annotations
 
 import html
 import json
-import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
 from .canonical import digest
@@ -102,14 +101,6 @@ class Scene:
 
 
 # --- Helpers ----------------------------------------------------------------
-
-
-def _ms_to_s(milliseconds: Any) -> float:
-    """Convertit des millisecondes en secondes (arrondi à l'image)."""
-    try:
-        return round(float(milliseconds) / 1000.0, 3)
-    except (TypeError, ValueError):
-        return 0.0
 
 
 def _percent(value: Any, fallback: float = 0.0) -> str:
@@ -409,9 +400,8 @@ body {{
   position: absolute; left: var(--safe-margin); right: var(--safe-margin);
   bottom: calc(var(--safe-margin) + 6%); text-align: center;
   font-size: var(--subtitle-size); font-weight: 600; line-height: 1.25;
-  text-shadow: 0 2px 8px rgba(0, 0, 0, 0.75); display: none;
+  text-shadow: 0 2px 8px rgba(0, 0, 0, 0.75);
 }}
-.subtitle.is-active {{ display: block; }}
 .overlay-title {{
   position: absolute; left: var(--safe-margin); top: var(--safe-margin);
   font-size: var(--title-size); font-weight: 800; letter-spacing: -0.01em;
@@ -419,16 +409,16 @@ body {{
 }}
 .overlay-document-title {{ top: calc(var(--safe-margin) + 1%); }}
 .overlay-lower-third {{
-  transform: translate(-50%, -50%); display: none; max-width: 86%;
-  padding: 12px 22px; border-radius: 12px;
+  max-width: 86%; padding: 12px 22px; border-radius: 12px;
   background: rgba(11, 15, 25, 0.82); border-left: 6px solid var(--accent);
   font-size: var(--lower-third-size); font-weight: 600;
 }}
-.overlay-lower-third.is-active {{ display: block; }}
-.overlay-chart {{ transform: translate(-50%, -50%); display: none; }}
-.overlay-chart.is-active {{ display: block; }}
-.overlay-logo {{ transform: translate(-50%, -50%); display: none; }}
-.overlay-logo.is-active {{ display: block; }}
+/* Éléments posés en pourcentage : centrés sur leur point d'ancrage. */
+.overlay-lower-third, .overlay-chart, .overlay-logo {{ transform: translate(-50%, -50%); }}
+/* Éléments visibles seulement pendant leur plage de temps. */
+.subtitle, .overlay-lower-third, .overlay-chart, .overlay-logo {{ display: none; }}
+.subtitle.is-active, .overlay-lower-third.is-active,
+.overlay-chart.is-active, .overlay-logo.is-active {{ display: block; }}
 .chart-svg {{ width: 480px; height: 270px; }}
 .chart-bar {{ fill: var(--accent); }}
 .chart-line {{ stroke: var(--accent); stroke-width: 4; }}
@@ -457,33 +447,33 @@ def _build_js(document: Mapping[str, Any], fps: float) -> str:
   var FPS = {fps};
   var DURATION_MS = {duree};
   var stage = document.getElementById("stage");
-  var videos = Array.prototype.slice.call(stage.querySelectorAll("video"));
-  var audios = Array.prototype.slice.call(stage.querySelectorAll("audio"));
-  var subtitles = Array.prototype.slice.call(stage.querySelectorAll(".subtitle"));
-  var overlays = Array.prototype.slice.call(stage.querySelectorAll("[data-overlay-id]"));
-  var transitions = Array.prototype.slice.call(stage.querySelectorAll("[data-transition-id]"));
+  var all = function (selector) {{ return Array.prototype.slice.call(stage.querySelectorAll(selector)); }};
+  var videos = all("video");
+  var audios = all("audio");
+  var windows = all("[data-start-ms]");
+  // Types de transition du contrat, appliqués par le moteur.
+  var TRANSITIONS = {json.dumps(types, ensure_ascii=False)};
 
   function frameAt(timeMs) {{
     return Math.floor((timeMs / 1000) * FPS);
   }}
 
-  function active(el, start, end) {{
-    return timeMs >= start && timeMs < end;
+  function syncMedia(el, timeMs, speed) {{
+    // Positionne le média sur la timeline ; l'écart toléré évite les
+    // recalculs d'une image à l'autre.
+    var start = Number(el.dataset.startMs);
+    var inMs = Number(el.dataset.inMs);
+    var local = (timeMs - start) * speed + inMs;
+    if (Math.abs(el.currentTime * 1000 - local) > 40) {{ el.currentTime = local / 1000; }}
   }}
 
   function seek(timeMs) {{
     videos.forEach(function (video) {{
-      var start = Number(video.dataset.startMs);
-      var inMs = Number(video.dataset.inMs);
-      var outMs = Number(video.dataset.outMs);
-      var duration = Number(video.dataset.durationMs);
       var speed = Number(video.dataset.speed) || 1;
-      var visible = timeMs >= start && timeMs < start + duration;
+      var visible = timeMs >= Number(video.dataset.startMs) &&
+                    timeMs < Number(video.dataset.startMs) + Number(video.dataset.durationMs);
       if (visible) {{
-        var local = (timeMs - start) * speed + inMs;
-        if (Math.abs(video.currentTime * 1000 - local) > 20) {{
-          video.currentTime = local / 1000;
-        }}
+        syncMedia(video, timeMs, speed);
         video.classList.add("is-active");
         video.playbackRate = speed;
       }} else {{
@@ -492,14 +482,11 @@ def _build_js(document: Mapping[str, Any], fps: float) -> str:
       }}
     }});
     audios.forEach(function (audio) {{
-      var start = Number(audio.dataset.startMs);
-      var inMs = Number(audio.dataset.inMs);
-      var duration = Number(audio.dataset.outMs) - inMs;
-      if (timeMs >= start && timeMs < start + duration) {{
-        var local = timeMs - start + inMs;
-        if (Math.abs(audio.currentTime * 1000 - local) > 40) {{
-          audio.currentTime = local / 1000;
-        }}
+      var visible = timeMs >= Number(audio.dataset.startMs) &&
+                    timeMs < Number(audio.dataset.startMs) +
+                            (Number(audio.dataset.outMs) - Number(audio.dataset.inMs));
+      if (visible) {{
+        syncMedia(audio, timeMs, 1);
         audio.volume = Math.pow(10, Number(audio.dataset.gainDb || 0) / 20);
         audio.classList.add("is-active");
       }} else {{
@@ -507,29 +494,23 @@ def _build_js(document: Mapping[str, Any], fps: float) -> str:
         audio.pause();
       }}
     }});
-    subtitles.forEach(function (subtitle) {{
-      var on = timeMs >= Number(subtitle.dataset.startMs) && timeMs < Number(subtitle.dataset.outMs);
-      subtitle.classList.toggle("is-active", on);
-    }});
-    overlays.forEach(function (overlay) {{
-      var on = timeMs >= Number(overlay.dataset.startMs) && timeMs < Number(overlay.dataset.outMs);
-      overlay.classList.toggle("is-active", on);
-    }});
-    transitions.forEach(function (marker) {{
-      var start = Number(marker.dataset.startMs);
-      var duration = Number(marker.dataset.durationMs);
-      var on = timeMs >= start && timeMs < start + duration;
-      marker.style.display = on ? "block" : "none";
+    // Sous-titres, overlays et transitions partagent la même fenêtre de temps.
+    windows.forEach(function (el) {{
+      if (el.tagName === "VIDEO" || el.tagName === "AUDIO") {{ return; }}
+      var on = timeMs >= Number(el.dataset.startMs) && timeMs < Number(el.dataset.outMs);
+      if (el.classList.contains("transition-marker")) {{
+        el.style.display = on ? "block" : "none";
+      }} else {{
+        el.classList.toggle("is-active", on);
+      }}
     }});
   }}
-
-  // Types de transition du contrat, appliqués par le moteur.
-  var TRANSITIONS = {json.dumps(types, ensure_ascii=False)};
 
   window.hyperframes = {{
     fps: FPS,
     durationMs: DURATION_MS,
     frames: Math.round((DURATION_MS / 1000) * FPS),
+    transitions: TRANSITIONS,
     frameAt: frameAt,
     seek: seek,
     render: function (timeMs) {{ seek(timeMs); }}
@@ -537,6 +518,7 @@ def _build_js(document: Mapping[str, Any], fps: float) -> str:
   seek(0);
 }})();
 """
+
 
 
 def _config(document: Mapping[str, Any], ratio: str, largeur: int, hauteur: int) -> dict[str, Any]:
