@@ -13,5 +13,13 @@
   "internalChecksFilter": "strict",
   "labels": [
     "dependencies"
+  ],
+  "packageRules": [
+    {
+      "description": "requires-python est une plage de compatibilité (Python 3.12 en pratique), pas une dépendance à épingler",
+      "matchManagers": ["pep621"],
+      "matchDepTypes": ["requires-python"],
+      "enabled": false
+    }
   ]
 }
