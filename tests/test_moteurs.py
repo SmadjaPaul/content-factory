@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from content_factory.errors import ContentFactoryError, DependencyMissing, InvalidRequest
 from content_factory.moteurs import ErreurMoteur, MakeMyClip, audio
@@ -77,6 +78,25 @@ class Traduction(unittest.TestCase):
         self.assertEqual(bases, sorted(bases))
         self.assertEqual(bases[-1], 1440)
         self.assertEqual({(c["startSec"], c["durationSec"]) for c in lignes}, {(0.2, 1.6)})
+
+    def test_cadrage_par_plan(self):
+        doc = document()
+        doc["correction"] = {"cadrage": {"p2": {"x": 0.8, "y": 0.4}}}
+        # Le champ `correction` entre dans le schéma avec la PR #15 : hors sujet ici.
+        with mock.patch("content_factory.moteurs.makemyclip.assert_valid_edit_document"):
+            premier, second = traduire(doc, "9:16")["tracks"][0]["clips"]
+            meme_forme = traduire(doc, "16:9")["tracks"][0]["clips"]
+        self.assertNotIn("transform", premier)
+        self.assertEqual(second["transform"], {"x": 0.8, "y": 0.4})
+        self.assertFalse(any("transform" in c for c in meme_forme))
+
+    def test_troncons_coupent_dans_les_pauses(self):
+        niveaux = audio.energies(pcm((12000, 8000), (1000, 0), (12000, 8000), (1000, 0), (40000, 8000)))
+        morceaux = audio.troncons(niveaux)
+        self.assertEqual(morceaux[:2], [(0, 12500), (12500, 25500)])
+        self.assertEqual(morceaux[-1][1], 66000)
+        self.assertTrue(all(b - a <= 28000 for a, b in morceaux))
+        self.assertEqual(audio.troncons(audio.energies(pcm((3000, 0)))), [])
 
     def test_sous_titres_desactives(self):
         doc = document(cues=[CUE])
@@ -148,8 +168,8 @@ class SousProcessus(unittest.TestCase):
             MakeMyClip({}, delai_s=0.2)._lancer([python, "-c", "import time; time.sleep(5)"])
         with self.assertRaisesRegex(ErreurMoteur, "code 3"):
             MakeMyClip({})._lancer([python, "-c", "raise SystemExit(3)"])
-        with self.assertRaisesRegex(DependencyMissing, "MAKEMYCLIP_WHISPER_PATH"):
-            MakeMyClip({"MAKEMYCLIP_WHISPER_PATH": "/absent"}).transcrire(Path("x"), Path("y"))
+        with self.assertRaisesRegex(DependencyMissing, "CF_WHISPER_PATH"):
+            MakeMyClip({"CF_WHISPER_PATH": "/absent"}).transcrire(Path("x"), Path("y"))
 
 
 def _outils_presents():
