@@ -73,6 +73,9 @@ class Cas(unittest.TestCase):
     def invariants(self, document, mots):
         self.assertEqual([], validate_edit_document(document))
         pas = {25: 40, 50: 20}[document["timebase"]["fps"]]
+        cues = piste(document, "subtitle")["cues"]
+        if len(cues) > 1:
+            self.assertGreaterEqual(min(c["out_ms"] - c["in_ms"] for c in cues), 700)
         clips = piste(document, "video")["clips"]
         self.assertEqual(len(clips), len({c["id"] for c in clips}))
         depart = 0
@@ -347,6 +350,28 @@ class TestRelecture(Cas):
         for document in (None, {}, {**self.document, "correction": {}}, {**self.document, "tracks": 3}):
             with self.assertRaises(InvalidRequest):
                 lire_montage(document, MOTS)
+
+    def test_sous_titre_bref_prend_la_place_libre(self):
+        mots = transcription([(1000, "Oui."), (5000, "On parle de montage.")])
+        cues = piste(montage(mots), "subtitle")["cues"]
+        self.assertEqual(["Oui.", "On parle de montage."], [c["text"] for c in cues])
+        self.assertGreaterEqual(cues[0]["out_ms"] - cues[0]["in_ms"], 700)
+        self.assertLessEqual(cues[0]["out_ms"], cues[1]["in_ms"])
+
+    def test_sous_titre_bref_sans_place_rejoint_sa_voisine(self):
+        mots = transcription([(1000, "On parle de montage."), (2600, "Oui."), (3200, "Merci et à bientôt.")])
+        document = montage(mots)
+        self.invariants(document, mots)
+        self.assertEqual(["On parle de montage. Oui.", "Merci et à bientôt."], textes(document))
+        # Une correction à cheval sur les deux lignes regroupées s'affiche.
+        corrige = self.appliquer(document, {"op": "corriger_sous_titre", "sous_titre_id": 0,
+                                            "texte": "On parle de vidéo, oui."}, mots=mots)
+        self.assertEqual("On parle de vidéo, oui.", textes(corrige)[0])
+
+    def test_texte_invisible_refuse(self):
+        for texte in ("\u200b", "\u200b \u200c\u2060\ufeff", "\u3164"):
+            self.refuse(self.document, {"op": "corriger_sous_titre", "sous_titre_id": 0, "texte": texte},
+                        motif="vide")
 
     def test_texte_de_sous_titre_borne(self):
         for texte in ("a" * 201, "a\x00b", "a\x1b[31m", "a\nb", "a \u202e b", "a\u200fb", "a\ud800", "a\u2028b"):

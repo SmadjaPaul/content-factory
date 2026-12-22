@@ -151,6 +151,13 @@ class Son(unittest.TestCase):
         self.assertEqual([(m["debut_ms"], m["fin_ms"]) for m in recales],
                          [(1000, 1500), (1500, 2000), (3000, 3400)])
 
+    def test_coupe_au_creux_entre_deux_mots_enchaines(self):
+        niveaux = audio.energies(pcm((1000, 0), (500, 8000), (40, 600), (500, 8000), (1000, 0)))
+        mots = [{"texte": "a", "debut_ms": 1000, "fin_ms": 1420}, {"texte": "b", "debut_ms": 1420, "fin_ms": 2040}]
+        premier, second = audio.recaler(mots, niveaux)
+        self.assertEqual(premier["fin_ms"], second["debut_ms"])
+        self.assertIn(premier["fin_ms"], range(1500, 1540))
+
     def test_parole_non_transcrite(self):
         mots = [{"debut_ms": 1000, "fin_ms": 2000}]
         self.assertEqual(audio.parole_non_transcrite(mots, self.NIVEAUX), [{"debut_ms": 3000, "fin_ms": 4000}])

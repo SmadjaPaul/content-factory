@@ -18,7 +18,8 @@ _PAR_FENETRE = FREQUENCE * PAS_MS // 1000
 CREUX_MS = 200         # plus court : occlusive ou liaison, le mot continue
 MOT_MIN_MS = 60
 RACCORD_MS = 150       # un bord aussi près d'un silence est ramené sur ce silence
-JONCTION_MS = 60       # recherche du creux d'énergie entre deux mots collés
+JONCTION_MS = 150      # recherche du creux d'énergie entre deux mots collés
+_DB_PAR_MS = 0.05      # s'éloigner de la date de Whisper coûte : 5 dB pour 100 ms
 
 
 def energies(pcm: bytes) -> list[float]:
@@ -112,15 +113,14 @@ def recaler(mots: Sequence[Mapping[str, Any]], niveaux: Sequence[float]) -> list
         mot["debut_ms"], mot["fin_ms"] = debut, fin
     for precedent, mot in zip(resultat, resultat[1:]):
         ecart = mot["debut_ms"] - precedent["fin_ms"]
-        if ecart > 2 * JONCTION_MS:
+        if ecart >= CREUX_MS:  # une vraie pause les sépare : déjà recalés sur elle
             continue
         a = max(precedent["debut_ms"] + MOT_MIN_MS, min(precedent["fin_ms"], mot["debut_ms"]) - JONCTION_MS)
         b = min(mot["fin_ms"] - MOT_MIN_MS, max(precedent["fin_ms"], mot["debut_ms"]) + JONCTION_MS)
-        if ecart > 0 and any(niveaux[j] < seuil(niveaux)
-                             for j in range(precedent["fin_ms"] // PAS_MS, mot["debut_ms"] // PAS_MS)):
-            continue  # un vrai silence les sépare déjà
         if b > a:
-            creux = min(range(a // PAS_MS, min(b // PAS_MS + 1, len(niveaux))), key=niveaux.__getitem__)
+            date = (precedent["fin_ms"] + mot["debut_ms"]) / 2
+            creux = min(range(a // PAS_MS, min(b // PAS_MS + 1, len(niveaux))),
+                        key=lambda j: niveaux[j] + _DB_PAR_MS * abs(j * PAS_MS - date))
             precedent["fin_ms"] = mot["debut_ms"] = creux * PAS_MS
     for precedent, mot in zip(resultat, resultat[1:]):
         if mot["debut_ms"] >= precedent["fin_ms"]:
