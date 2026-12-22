@@ -10,6 +10,8 @@ from content_factory.entities import AuditLog, Store, make_entity, new_id, utcno
 from content_factory.errors import ConflictError
 from content_factory.identity import HumanPrincipal
 
+from tests.helpers import montage
+
 FIXTURES = Path(__file__).parent / "fixtures" / "v1"
 WORKSPACE = "ws_" + "0" * 32
 #: Charges utiles d'exemple : elles vivent dans les fixtures (version v1).
@@ -55,10 +57,14 @@ class TestCommandes(unittest.TestCase):
         for etape in etapes:
             self.executer("production.transition", {"production_id": production_id, "to_stage": etape})
 
+    def montage(self, production_id):
+        """Le document de référence, rattaché à la production."""
+        return montage(self.state, WORKSPACE, production_id, self.document)
+
     def version(self, production_id):
         """Dépose une version de montage (la production doit être en « edit »)."""
         return self.executer("edit.version.commit",
-                             {"production_id": production_id, "document": self.document}).result["edit_version_id"]
+                             {"production_id": production_id, "document": self.montage(production_id)}).result["edit_version_id"]
 
     # -- Idempotence --------------------------------------------------------
 
@@ -116,7 +122,7 @@ class TestCommandes(unittest.TestCase):
 
     def test_une_version_de_montage_exige_l_etape_edit(self):
         production_id = self.production()
-        resultat = self.envoyer(self.commande("edit.version.commit", {"production_id": production_id, "document": self.document}))
+        resultat = self.envoyer(self.commande("edit.version.commit", {"production_id": production_id, "document": self.montage(production_id)}))
         self.assertEqual("rejected", resultat.status)
 
     def test_les_versions_de_montage_sont_immuables_et_reproductibles(self):
@@ -136,7 +142,9 @@ class TestCommandes(unittest.TestCase):
         production_id = self.production()
         self.avancer(production_id, "ingest", "analysis", "edit")
         version_id = self.version(production_id)
-        self.avancer(production_id, "review", "approved")
+        self.avancer(production_id, "review")
+        # Étape forcée en base : la publication vérifie elle-même l'approbation.
+        self.state.put("Production", dict(self.state.get("Production", production_id), stage="approved"))
         publication = self.executer("publication.enqueue", {**CHARGE["publication"], "production_id": production_id, "edit_version_id": version_id})
         resultat = self.envoyer(self.commande("publication.publish", {"production_id": production_id, "publication_id": publication.result["publication_id"]}))
         self.assertEqual("rejected", resultat.status)
