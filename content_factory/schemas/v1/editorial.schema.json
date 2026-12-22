@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://content-factory.local/schemas/v1/editorial.schema.json", "title": "Content Factory — agent éditorial (v1)",
+  "description": "Brief par créateur, plan proposé par un modèle, proposition de montage soumise à un humain (PRD-209). Le document de montage reste décrit par edit-document.schema.json.", "x-schema-version": "1.0.0", "type": "object",
+  "oneOf": [{"$ref": "#/$defs/CreatorBrief"}, {"$ref": "#/$defs/EditorialPlan"}, {"$ref": "#/$defs/EditProposal"}],
+  "$defs": {
+    "Text": {"type": "string", "pattern": "\\S"},
+    "CreatorBrief": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema_version", "creator", "audience", "platform", "language", "tone", "format", "target_duration_ms", "duration_tolerance_ms", "brand_rules"],
+      "properties": {
+        "schema_version": {"enum": ["creator-brief/v1"]}, "creator": {"$ref": "#/$defs/Text"}, "audience": {"$ref": "#/$defs/Text"},
+        "platform": {"enum": ["instagram_reels", "tiktok", "youtube_shorts", "youtube", "linkedin"]}, "language": {"type": "string", "pattern": "^[a-z]{2}(-[A-Z]{2})?$"}, "tone": {"$ref": "#/$defs/Text"},
+        "format": {"$ref": "#/$defs/Format"}, "target_duration_ms": {"type": "integer", "minimum": 1000}, "duration_tolerance_ms": {"type": "integer", "minimum": 0}, "brand_rules": {"$ref": "#/$defs/BrandRules"}
+      }
+    },
+    "Format": {
+      "type": "object", "additionalProperties": false, "required": ["ratio", "width", "height", "fps"], "properties": {
+        "ratio": {"type": "string", "pattern": "^[1-9][0-9]*:[1-9][0-9]*$"}, "width": {"type": "integer", "minimum": 2}, "height": {"type": "integer", "minimum": 2}, "fps": {"enum": [24, 25, 30, 50, 60]}
+      }
+    },
+    "BrandRules": {
+      "type": "object", "additionalProperties": false, "required": ["forbidden_terms", "call_to_action", "guidelines"], "properties": {
+        "forbidden_terms": {"type": "array", "items": {"$ref": "#/$defs/Text"}}, "call_to_action": {"type": ["string", "null"], "pattern": "\\S"}, "guidelines": {"type": "array", "items": {"$ref": "#/$defs/Text"}}
+      }
+    },
+    "EditorialPlan": {
+      "type": "object", "additionalProperties": false, "required": ["schema_version", "synopsis", "cuts", "cta", "excluded", "uncertainties"],
+      "properties": {
+        "schema_version": {"enum": ["editorial-plan/v1"]}, "synopsis": {"$ref": "#/$defs/Text"}, "cuts": {"type": "array", "items": {"$ref": "#/$defs/Cut"}},
+        "cta": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/CtaPlacement"}]}, "excluded": {"type": "array", "items": {"$ref": "#/$defs/Exclusion"}}, "uncertainties": {"type": "array", "items": {"$ref": "#/$defs/ModelUncertainty"}}
+      }
+    },
+    "Cut": {
+      "type": "object", "additionalProperties": false, "required": ["id", "role", "beat", "asset_id", "segment_ids", "in_ms", "out_ms", "reason"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$"}, "role": {"enum": ["hook", "body", "closing", "broll"]}, "beat": {"$ref": "#/$defs/Text"}, "asset_id": {"type": "string", "minLength": 1},
+        "segment_ids": {"type": "array", "items": {"type": "string", "minLength": 1}}, "in_ms": {"type": "integer", "minimum": 0}, "out_ms": {"type": "integer", "minimum": 1}, "reason": {"$ref": "#/$defs/Text"}, "covers_cut_id": {"type": ["string", "null"]}
+      }
+    },
+    "CtaPlacement": {
+      "type": "object", "additionalProperties": false, "required": ["cut_id", "reason"], "properties": {
+        "cut_id": {"type": "string", "minLength": 1}, "reason": {"$ref": "#/$defs/Text"}
+      }
+    },
+    "Exclusion": {
+      "type": "object", "additionalProperties": false, "required": ["segment_id", "kind", "reason"], "properties": {
+        "segment_id": {"type": "string", "minLength": 1}, "kind": {"enum": ["repetition", "hesitation", "off_topic", "duration", "quality"]}, "reason": {"$ref": "#/$defs/Text"}
+      }
+    },
+    "ModelUncertainty": {
+      "type": "object", "additionalProperties": false, "required": ["message", "cut_id"], "properties": {
+        "message": {"$ref": "#/$defs/Text"}, "cut_id": {"type": ["string", "null"]}
+      }
+    },
+    "Uncertainty": {
+      "type": "object", "additionalProperties": false, "required": ["origin", "code", "message", "cut_id"], "properties": {
+        "origin": {"enum": ["model", "control"]}, "code": {"type": "string", "pattern": "^[a-z][a-z_]*$"}, "message": {"$ref": "#/$defs/Text"}, "cut_id": {"type": ["string", "null"]}
+      }
+    },
+    "StoryboardEntry": {
+      "type": "object", "additionalProperties": false, "required": ["cut_id", "clip_ids", "role", "beat", "asset_id", "sha256", "segment_ids", "cited_in_ms", "cited_out_ms", "in_ms", "out_ms", "start_ms", "in_timecode", "out_timecode", "excerpt", "reason"],
+      "properties": {
+        "cut_id": {"type": "string", "minLength": 1}, "clip_ids": {"type": "array", "items": {"type": "string"}}, "role": {"enum": ["hook", "body", "closing", "broll"]}, "beat": {"type": "string"}, "asset_id": {"type": "string", "pattern": "^asset_[0-9a-f]{32}$"}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "segment_ids": {"type": "array", "items": {"type": "string"}}, "cited_in_ms": {"type": "integer", "minimum": 0}, "cited_out_ms": {"type": "integer", "minimum": 1}, "in_ms": {"type": "integer", "minimum": 0}, "out_ms": {"type": "integer", "minimum": 1}, "start_ms": {"type": "integer", "minimum": 0},
+        "in_timecode": {"type": "string"}, "out_timecode": {"type": "string"}, "excerpt": {"type": "string"}, "reason": {"$ref": "#/$defs/Text"}
+      }
+    },
+    "Change": {
+      "type": "object", "additionalProperties": false, "required": ["target", "change", "before", "after"], "properties": {
+        "target": {"type": "string", "minLength": 1}, "change": {"enum": ["added", "removed", "modified", "moved"]}, "before": {"type": ["object", "null"]}, "after": {"type": ["object", "null"]}
+      }
+    },
+    "Evaluation": {
+      "type": "object", "additionalProperties": false, "properties": {
+        "hook": {"$ref": "#/$defs/Level"}, "structure": {"$ref": "#/$defs/Level"}, "fidelity": {"$ref": "#/$defs/Level"}, "rhythm": {"$ref": "#/$defs/Level"}, "brand": {"$ref": "#/$defs/Level"}, "call_to_action": {"$ref": "#/$defs/Level"}
+      }
+    },
+    "Level": {"type": "integer", "enum": [0, 1, 2]},
+    "Decision": {
+      "type": "object", "additionalProperties": false, "required": ["decision", "subject", "decided_at", "reason", "instruction", "cut_ids", "evaluation"], "properties": {
+        "decision": {"enum": ["accepted", "rejected", "revision_requested"]}, "subject": {"type": "string", "minLength": 1}, "decided_at": {"type": "string", "format": "date-time"}, "reason": {"type": ["string", "null"], "pattern": "\\S"}, "instruction": {"type": ["string", "null"], "pattern": "\\S"},
+        "cut_ids": {"type": "array", "items": {"type": "string", "minLength": 1}}, "evaluation": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/Evaluation"}]}
+      }
+    },
+    "EditProposal": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "schema_version", "workspace_id", "production_id", "status", "model", "brief", "asset_ids", "plan", "storyboard", "uncertainties", "document", "document_digest", "evidence_digest", "base_version_id", "parent_proposal_id", "changes", "created_by", "created_at", "decision", "edit_version_id"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^prop_[0-9a-f]{32}$"}, "schema_version": {"enum": ["edit-proposal/v1"]}, "workspace_id": {"type": "string", "pattern": "^ws_[0-9a-f]{32}$"}, "production_id": {"type": "string", "pattern": "^prod_[0-9a-f]{32}$"}, "status": {"enum": ["pending", "accepted", "rejected", "revision_requested"]},
+        "model": {"$ref": "#/$defs/Text"}, "brief": {"$ref": "#/$defs/CreatorBrief"}, "asset_ids": {"type": "array", "items": {"type": "string"}}, "plan": {"$ref": "#/$defs/EditorialPlan"}, "storyboard": {"type": "array", "items": {"$ref": "#/$defs/StoryboardEntry"}}, "uncertainties": {"type": "array", "items": {"$ref": "#/$defs/Uncertainty"}},
+        "document": {"type": "object"}, "document_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}, "evidence_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        "base_version_id": {"type": ["string", "null"], "pattern": "^ver_[0-9a-f]{32}$"}, "parent_proposal_id": {"type": ["string", "null"], "pattern": "^prop_[0-9a-f]{32}$"}, "changes": {"type": "array", "items": {"$ref": "#/$defs/Change"}},
+        "created_by": {"type": "string", "minLength": 1}, "created_at": {"type": "string", "format": "date-time"}, "decision": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/Decision"}]}, "edit_version_id": {"type": ["string", "null"], "pattern": "^ver_[0-9a-f]{32}$"}
+      }
+    }
+  }
+}

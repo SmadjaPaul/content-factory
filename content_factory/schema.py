@@ -20,7 +20,7 @@ from typing import Any, Mapping, Optional
 
 SCHEMA_DIR = Path(__file__).resolve().parent / "schemas" / "v1"
 SCHEMA_FILES = ("entities.schema.json", "edit-document.schema.json", "command.schema.json",
-                "analysis.schema.json")
+                "analysis.schema.json", "editorial.schema.json")
 
 _TYPE_CHECKS = {
     "object": lambda v: isinstance(v, Mapping), "array": lambda v: isinstance(v, list),

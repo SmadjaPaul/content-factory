@@ -14,6 +14,7 @@ d'un rush caméra et d'un fond musical.
 | `approval-5min.json` | `Approval` | décision humaine `approved` |
 | `publication-5min.json` | `Publication` | diffusion Postiz/Reels à l'état `published` |
 | `audit-event-5min.json` | `AuditEvent` | trace du dépôt de version |
+| `creator-brief-5min.json` | `CreatorBrief` | brief de créateur 9:16, 300 s ± 15 s, règles de marque (PRD-209) |
 | `commandes.json` | charges utiles d'exemple | payloads des commandes (production, approbation, publication) utilisés par les tests |
 
 ## Cohérence des exemples

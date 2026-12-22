@@ -1,0 +1,16 @@
+{
+  "schema_version": "creator-brief/v1",
+  "creator": "atelier-exemple",
+  "audience": "artisans qui découvrent la vidéo sociale",
+  "platform": "instagram_reels",
+  "language": "fr-FR",
+  "tone": "direct et chaleureux",
+  "format": {"ratio": "9:16", "width": 1080, "height": 1920, "fps": 30},
+  "target_duration_ms": 300000,
+  "duration_tolerance_ms": 15000,
+  "brand_rules": {
+    "forbidden_terms": ["concurrent exemple"],
+    "call_to_action": "Abonnez-vous pour la suite",
+    "guidelines": ["Tutoiement interdit"]
+  }
+}

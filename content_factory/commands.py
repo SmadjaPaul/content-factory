@@ -55,6 +55,8 @@ COMMAND_SPECS: dict[str, CommandSpec] = {
         CommandSpec("task.lease", frozenset({"owner", "editor"}), ("task_id", "assignee")),
         CommandSpec("task.complete", frozenset({"owner", "editor"}), ("task_id",), ("state", "output_refs", "error")),
         CommandSpec("edit.version.commit", frozenset({"owner", "editor"}), ("production_id", "document"), ("edit_sequence_id",)),
+        CommandSpec("edit.proposal.submit", frozenset({"owner", "editor"}), ("production_id", "brief", "asset_ids", "model", "plan"), ("parent_proposal_id",)),
+        CommandSpec("edit.proposal.decide", frozenset({"owner", "reviewer"}), ("production_id", "proposal_id", "decision"), ("reason", "instruction", "cut_ids", "evaluation")),
         CommandSpec("review.comment.add", frozenset({"owner", "editor", "reviewer"}), ("production_id", "edit_version_id", "body"), ("anchor",)),
         CommandSpec("approval.decide", frozenset({"owner", "reviewer"}), ("production_id", "edit_version_id", "decision"), ("reason",)),
         CommandSpec("publication.enqueue", frozenset({"owner", "publisher"}), ("production_id", "edit_version_id", "target"), ("caption",)),
@@ -172,7 +174,7 @@ def _create_handler(kind: str, cle: str, champs: Mapping[str, Any], fixes: Mappi
 
     def handler(bus: CommandBus, enveloppe: Mapping[str, Any], role: str) -> Mapping[str, Any]:
         payload = enveloppe["payload"]
-        _require(COMMAND_SPECS[enveloppe["kind"]], payload)
+        require_payload(COMMAND_SPECS[enveloppe["kind"]], payload)
         valeurs: dict[str, Any] = {}
         calcules: dict[Any, Any] = {}
         for cible, source in champs.items():
@@ -226,11 +228,11 @@ def _register_default_handlers(bus: CommandBus) -> None:
     bus.register("production.transition", _handle_production_transition)
     bus.register("task.lease", _handle_task_lease)
     bus.register("task.complete", _handle_task_complete)
-    bus.register("edit.version.commit", _handle_edit_version_commit)
+    bus.register("edit.version.commit", commit_edit_version)
     bus.register("publication.publish", _handle_publication_publish)
 
 
-def _require(spec: CommandSpec, payload: Mapping[str, Any]) -> None:
+def require_payload(spec: CommandSpec, payload: Mapping[str, Any]) -> None:
     """Vérifie les champs obligatoires et refuse les champs inattendus."""
     manquants = [champ for champ in spec.required if payload.get(champ) in (None, "")]
     if manquants:
@@ -250,7 +252,7 @@ def _production(bus: CommandBus, production_id: str) -> dict[str, Any]:
 
 def _handle_production_transition(bus: CommandBus, enveloppe: Mapping[str, Any], role: str) -> Mapping[str, Any]:
     payload = enveloppe["payload"]
-    _require(COMMAND_SPECS["production.transition"], payload)
+    require_payload(COMMAND_SPECS["production.transition"], payload)
     production = _production(bus, str(payload["production_id"]))
     moved = transition_production(production, str(payload["to_stage"]), role=role)
     bus.state.put("Production", moved)
@@ -259,7 +261,7 @@ def _handle_production_transition(bus: CommandBus, enveloppe: Mapping[str, Any],
 
 def _handle_task_lease(bus: CommandBus, enveloppe: Mapping[str, Any], role: str) -> Mapping[str, Any]:
     payload = enveloppe["payload"]
-    _require(COMMAND_SPECS["task.lease"], payload)
+    require_payload(COMMAND_SPECS["task.lease"], payload)
     task = bus.state.get("Task", str(payload["task_id"]))
     if task is None:
         raise InvalidEntity(f"tâche inconnue: {payload['task_id']!r}")
@@ -274,7 +276,7 @@ def _handle_task_lease(bus: CommandBus, enveloppe: Mapping[str, Any], role: str)
 
 def _handle_task_complete(bus: CommandBus, enveloppe: Mapping[str, Any], role: str) -> Mapping[str, Any]:
     payload = enveloppe["payload"]
-    _require(COMMAND_SPECS["task.complete"], payload)
+    require_payload(COMMAND_SPECS["task.complete"], payload)
     task = bus.state.get("Task", str(payload["task_id"]))
     if task is None:
         raise InvalidEntity(f"tâche inconnue: {payload['task_id']!r}")
@@ -286,9 +288,10 @@ def _handle_task_complete(bus: CommandBus, enveloppe: Mapping[str, Any], role: s
     return {"task_id": task["id"], "state": etat}
 
 
-def _handle_edit_version_commit(bus: CommandBus, enveloppe: Mapping[str, Any], role: str) -> Mapping[str, Any]:
+def commit_edit_version(bus: CommandBus, enveloppe: Mapping[str, Any], role: str) -> Mapping[str, Any]:
+    """Dépose une nouvelle ``EditVersion`` ; sert aussi à l'acceptation d'une proposition (PRD-209)."""
     payload = enveloppe["payload"]
-    _require(COMMAND_SPECS["edit.version.commit"], payload)
+    require_payload(COMMAND_SPECS["edit.version.commit"], payload)
     production = _production(bus, str(payload["production_id"]))
     if production["stage"] != "edit":
         raise ConflictError(f"production {production['id']} en étape {production['stage']!r} : "
@@ -331,7 +334,7 @@ def _default_sequence(bus: CommandBus, production: Mapping[str, Any]) -> dict[st
 
 def _handle_publication_publish(bus: CommandBus, enveloppe: Mapping[str, Any], role: str) -> Mapping[str, Any]:
     payload = enveloppe["payload"]
-    _require(COMMAND_SPECS["publication.publish"], payload)
+    require_payload(COMMAND_SPECS["publication.publish"], payload)
     production = _production(bus, str(payload["production_id"]))
     if production["stage"] != "approved":
         raise ConflictError(f"production {production['id']} en étape {production['stage']!r} : "

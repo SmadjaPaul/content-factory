@@ -21,6 +21,10 @@ FFprobe, index de segments, jobs idempotents) :
 scènes (PySceneDetect, extra optionnel `scenes`) et l'export des timecodes. PLT-999 y
 ajoute la transcription (WhisperX, extra optionnel `whisperx`) et un benchmark CPU.
 
+PRD-209 pose l'agent éditorial (brief par créateur, modèle remplaçable, contrôle hors
+modèle, propositions décidées par un humain) : [Agent éditorial](docs/agent-editorial.md).
+Aucun modèle réel n'est branché.
+
 Les schémas versionnés sont dans `content_factory/schemas/v1/`, l'implémentation dans `content_factory/`.
 
 Tests (bibliothèque standard, aucune dépendance à installer) :

@@ -105,6 +105,8 @@ Matrice par commande (appliquée par `CommandBus.execute`) :
 | `media.register` / `rendition.register` | ✅ | ✅ | ❌ | ❌ | ❌ |
 | `task.enqueue` / `task.lease` / `task.complete` | ✅ | ✅ | ❌ | ❌ | ❌ |
 | `edit.version.commit` | ✅ | ✅ | ❌ | ❌ | ❌ |
+| `edit.proposal.submit` | ✅ | ✅ | ❌ | ❌ | ❌ |
+| `edit.proposal.decide` | ✅ | ❌ | ✅ | ❌ | ❌ |
 | `review.comment.add` | ✅ | ✅ | ✅ | ❌ | ❌ |
 | `approval.decide` | ✅ | ❌ | ✅ | ❌ | ❌ |
 | `publication.enqueue` / `publication.publish` | ✅ | ❌ | ❌ | ✅ | ❌ |
