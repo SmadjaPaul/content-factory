@@ -10,7 +10,7 @@ import json
 import re
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from content_factory.analysis import (
     ANALYSIS_VERSION,
@@ -109,6 +109,34 @@ class FakeSceneAnalyzer:
             self.fail_times -= 1
             raise InvalidRequest(self.error)
         return self.segments
+
+
+class MagasinEcriturePartielle:
+    """Magasin qui interrompt l'insertion du N-ième segment (échec d'écriture partiel)."""
+
+    def __init__(self, store: Any, echoue_au: int = 2) -> None:
+        self.store = store
+        self.echoue_au = echoue_au
+        self.insertions = 0
+
+    def insert(self, table: str, row: Mapping[str, Any]) -> None:
+        if table == "analysis_segments":
+            self.insertions += 1
+            if self.insertions == self.echoue_au:
+                raise InvalidRequest("écriture du segment interrompue")
+        self.store.insert(table, row)
+
+    def get(self, table: str, row_id: str) -> dict[str, Any] | None:
+        return self.store.get(table, row_id)
+
+    def list(self, table: str, **filters: Any) -> list[dict[str, Any]]:
+        return self.store.list(table, **filters)
+
+    def update(self, table: str, row_id: str, values: Mapping[str, Any]) -> None:
+        self.store.update(table, row_id, values)
+
+    def delete(self, table: str, row_id: str) -> None:
+        self.store.delete(table, row_id)
 
 
 class TestContratAnalyse(unittest.TestCase):
@@ -318,6 +346,30 @@ class TestRepriseApresEchec(AnalysisCase):
                          (repris.id, repris.state, repris.attempts, repris.error))
         self.assertIsNotNone(self.analysis.report_for(asset.id, workspace_id=WORKSPACE_A))
         self.assertEqual(1, len(self.analysis.segments_for(asset.id, workspace_id=WORKSPACE_A)))
+
+    def test_une_ecriture_partielle_ne_duplique_rien_a_la_reprise(self):
+        asset = self.ingest()
+        analyseur = FakeSceneAnalyzer([SegmentDraft(0, 1_000, "scene"),
+                                       SegmentDraft(1_000, 2_000, "scene")])
+        magasin = MagasinEcriturePartielle(self.store)
+        service = AnalysisService(store=magasin, objects=self.objects, media=self.media,
+                                  settings=self.settings, clock=self.clock)
+        # L'insertion du second segment échoue : l'essai en échec ne publie rien.
+        with self.assertRaises(InvalidRequest):
+            service.analyze(asset.id, workspace_id=WORKSPACE_A, analyzer=analyseur)
+        self.assertEqual([], magasin.list("analysis_reports", asset_id=asset.id))
+        self.assertEqual([], magasin.list("analysis_segments", asset_id=asset.id))
+        self.assertEqual([], service.segments_for(asset.id, workspace_id=WORKSPACE_A))
+
+        repris = service.analyze(asset.id, workspace_id=WORKSPACE_A, analyzer=analyseur)
+        self.assertEqual(("succeeded", 2), (repris.state, repris.attempts))
+        # La reprise renvoie exactement deux segments et un seul rapport.
+        self.assertEqual(2, len(service.segments_for(asset.id, workspace_id=WORKSPACE_A)))
+        self.assertEqual(1, len(magasin.list("analysis_reports", asset_id=asset.id)))
+        self.assertEqual(2, len(magasin.list("analysis_segments", asset_id=asset.id)))
+        self.assertEqual([(0, 1_000), (1_000, 2_000)],
+                         [(s.start_ms, s.end_ms) for s in
+                          service.segments_for(asset.id, workspace_id=WORKSPACE_A)])
 
     def test_le_nombre_de_reprises_est_borne(self):
         asset = self.ingest()

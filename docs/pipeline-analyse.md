@@ -72,6 +72,27 @@ Toute lecture ou analyse d'un asset d'un autre workspace lève
 `PermissionDenied` ; les listes ne renvoient jamais de ligne d'un autre
 workspace.
 
+## Persistance (PostgreSQL)
+
+`content_factory/schema.sql` décrit les trois tables du pipeline :
+
+| Table | Contenu |
+|---|---|
+| `analysis_reports` | Le rapport technique d'une analyse réussie. |
+| `analysis_jobs` | Un job par `(workspace_id, asset_id, analyzer_version)` (contrainte `UNIQUE`). |
+| `analysis_segments` | Les segments indexés, rattachés à leur job (`analysis_id`). |
+
+Les identifiants produits par l'analyse (`analysis_<hex>`, `report_<hex>`,
+`segment_<hex>`) ne sont pas des `uuid` : la clé primaire de ces tables est
+donc `text`, comme `report_id` et `analysis_id`. Seules des métadonnées sont
+stockées, jamais d'octets média.
+
+L'écriture est **idempotente** : l'identifiant du rapport est déterministe
+(dérivé du job) et celui de chaque segment l'est aussi (job et rang du
+segment). Une reprise réécrit donc les mêmes lignes au lieu d'en ajouter, et
+un essai en échec ne laisse rien derrière lui (les lignes déjà écrites sont
+retirées) : l'index ne contient que les segments de l'essai réussi.
+
 ## Hors périmètre
 
 Transcription, détection de scènes, benchmark, déploiement.

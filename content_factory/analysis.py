@@ -18,6 +18,7 @@ erreur) et rejouable, avec un nombre de tentatives borné.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import shutil
 import time
@@ -63,6 +64,15 @@ def _exiger_bornes(start_ms: Any, end_ms: Any) -> None:
         raise InvalidRequest(f"end_ms {end_ms!r} : doit être strictement supérieur à start_ms")
 
 
+def _identifiant(prefixe: str, graine: str) -> str:
+    """Identifiant déterministe : même graine, même identifiant.
+
+    La reprise d'un job réécrit donc les mêmes lignes au lieu d'en créer de
+    nouvelles (le rapport et les segments d'un job ont toujours le même id).
+    """
+    return f"{prefixe}_{hashlib.sha256(graine.encode('utf-8')).hexdigest()[:32]}"
+
+
 @dataclass(frozen=True)
 class TechnicalReport:
     """Rapport technique d'un asset : sortie structurée de ffprobe (sans octets)."""
@@ -92,13 +102,17 @@ class TechnicalReport:
     @classmethod
     def from_media(cls, info: MediaInfo, *, workspace_id: str, asset_id: str,
                    original_asset_id: str, analyzer_version: str,
-                   produced_at: float) -> "TechnicalReport":
-        """Construit le rapport depuis les métadonnées techniques de ``probe``."""
-        return cls(workspace_id=workspace_id, asset_id=asset_id,
-                   original_asset_id=original_asset_id, analyzer_version=analyzer_version,
-                   duration_ms=int(info.duration_ms), codec=str(info.codec),
-                   width=int(info.width), height=int(info.height), fps=float(info.fps),
-                   container=str(info.container), produced_at=produced_at)
+                   produced_at: float, report_id: Optional[str] = None) -> "TechnicalReport":
+        """Construit le rapport depuis les métadonnées techniques de ``probe``.
+
+        ``report_id`` permet un identifiant déterministe : la reprise d'un job
+        réécrit le même rapport au lieu d'en publier un second.
+        """
+        return cls(id=report_id or f"report_{uuid.uuid4().hex}", workspace_id=workspace_id,
+                   asset_id=asset_id, original_asset_id=original_asset_id,
+                   analyzer_version=analyzer_version, duration_ms=int(info.duration_ms),
+                   codec=str(info.codec), width=int(info.width), height=int(info.height),
+                   fps=float(info.fps), container=str(info.container), produced_at=produced_at)
 
     def to_row(self) -> dict[str, Any]:
         return asdict(self)
@@ -282,22 +296,61 @@ class AnalysisService:
             rapport = TechnicalReport.from_media(
                 info, workspace_id=job.workspace_id, asset_id=asset.id,
                 original_asset_id=job.original_asset_id, analyzer_version=job.analyzer_version,
-                produced_at=self._clock())
+                produced_at=self._clock(), report_id=_identifiant("report", job.id))
             brouillons = tuple(analyzer.analyze(scratch, rapport) or ())
         finally:
             scratch.unlink(missing_ok=True)
-        segments = tuple(Segment(id=f"segment_{uuid.uuid4().hex}", workspace_id=job.workspace_id,
-                                 original_asset_id=job.original_asset_id, asset_id=asset.id,
-                                 analysis_id=job.id, analyzer_version=job.analyzer_version,
+        segments = tuple(Segment(id=_identifiant("segment", f"{job.id}:{index}"),
+                                 workspace_id=job.workspace_id,
+                                 original_asset_id=job.original_asset_id,
+                                 asset_id=asset.id, analysis_id=job.id,
+                                 analyzer_version=job.analyzer_version,
                                  start_ms=brouillon.start_ms, end_ms=brouillon.end_ms,
-                                 source=brouillon.source) for brouillon in brouillons)
+                                 source=brouillon.source)
+                         for index, brouillon in enumerate(brouillons))
         _assert_conforme("TechnicalReport", rapport.to_row())
         for segment in segments:
             _assert_conforme("Segment", segment.to_row())
-        self._store.insert("analysis_reports", rapport.to_row())
-        for segment in segments:
-            self._store.insert("analysis_segments", segment.to_row())
+        self._persist(rapport, segments, job=job)
         return rapport, segments
+
+    def _persist(self, rapport: TechnicalReport, segments: tuple[Segment, ...], *,
+                 job: AnalysisJob) -> None:
+        """Persiste le rapport et les segments de l'essai.
+
+        L'écriture est idempotente (identifiants déterministes : insertion ou
+        mise à jour) et un essai en échec ne laisse aucune ligne derrière lui.
+        La reprise réécrit donc le même rapport et les mêmes segments au lieu
+        d'en dupliquer, et l'index ne contient que les segments de l'essai
+        réussi.
+        """
+        ecrits: list[tuple[str, str]] = []
+        try:
+            self._upsert("analysis_reports", rapport.to_row())
+            ecrits.append(("analysis_reports", rapport.id))
+            for segment in segments:
+                self._upsert("analysis_segments", segment.to_row())
+                ecrits.append(("analysis_segments", segment.id))
+        except Exception:
+            for table, row_id in reversed(ecrits):
+                try:
+                    self._store.delete(table, row_id)
+                except Exception:  # le nettoyage ne doit pas masquer l'échec d'origine
+                    pass
+            raise
+        indexes = {segment.id for segment in segments}
+        for ligne in self._store.list("analysis_segments", analysis_id=job.id,
+                                      workspace_id=job.workspace_id):
+            if str(ligne.get("id")) not in indexes:
+                self._store.delete("analysis_segments", str(ligne.get("id")))
+
+    def _upsert(self, table: str, row: Mapping[str, Any]) -> None:
+        """Écriture idempotente : insère la ligne ou met à jour l'existant."""
+        row_id = str(row["id"])
+        if self._store.get(table, row_id) is None:
+            self._store.insert(table, row)
+        else:
+            self._store.update(table, row_id, row)
 
     def _save_job(self, job: AnalysisJob, *, creation: bool = False) -> AnalysisJob:
         ligne = job.to_row()

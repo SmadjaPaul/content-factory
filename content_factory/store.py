@@ -16,6 +16,7 @@ class MetadataStore(Protocol):
     def get(self, table: str, row_id: str) -> dict[str, Any] | None: ...
     def list(self, table: str, **filters: Any) -> list[dict[str, Any]]: ...
     def update(self, table: str, row_id: str, values: Mapping[str, Any]) -> None: ...
+    def delete(self, table: str, row_id: str) -> None: ...
 
 
 def assert_metadata_only(values: Mapping[str, Any]) -> None:
@@ -63,6 +64,9 @@ class MemoryMetadataStore:
             raise InvalidRequest(f"ligne inconnue : {table}/{row_id}")
         rows[str(row_id)].update(values)
 
+    def delete(self, table: str, row_id: str) -> None:
+        self._tables.get(table, {}).pop(str(row_id), None)
+
 
 class PostgresMetadataStore:
     """Implémentation PostgreSQL (psycopg 3) des métadonnées."""
@@ -109,3 +113,6 @@ class PostgresMetadataStore:
         self._sql(table, f"UPDATE {{table}} SET {', '.join(f'{c} = %s' for c in columns)} "
                          f"WHERE id = %s",
                   [self._adapt(values[name]) for name in columns] + [row_id])
+
+    def delete(self, table: str, row_id: str) -> None:
+        self._sql(table, "DELETE FROM {table} WHERE id = %s", [row_id])
