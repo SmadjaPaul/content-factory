@@ -79,7 +79,7 @@ Une source est un **média référencé**, jamais un média embarqué :
   "id": "src-cam-a",
   "media_asset_id": "asset_…",
   "sha256": "a943e6…",
-  "object_ref": {"bucket": "cf-originals", "key": "prod/prod_…/rushes/cam-a-slot-3.mov"},
+  "object_ref": {"bucket": "cf-originals", "key": "originals/ws_…/asset_…/cam-a-slot-3.mov"},
   "duration_ms": 312000,
   "width": 1920, "height": 1080, "fps": 30, "kind": "camera"
 }

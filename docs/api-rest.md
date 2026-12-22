@@ -165,7 +165,7 @@ niveau HTTP, pas seulement au niveau base.
 ```json
 {
   "media": {"duration_ms": 300000, "fps": 25.0, "width": 1920, "height": 1080},
-  "object_ref": {"bucket": "cf-originals", "key": "prod/…/cam-a.mov"},
+  "object_ref": {"bucket": "cf-originals", "key": "originals/ws_…/asset_…/cam-a.mov"},
   "provenance": {"source": "upload", "sha256": "a943…"}
 }
 ```

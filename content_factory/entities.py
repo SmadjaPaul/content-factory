@@ -21,7 +21,7 @@ ENTITY_PREFIXES = {
     "Workspace": "ws", "Membership": "mbr", "Production": "prod", "MediaAsset": "asset",
     "Rendition": "rend", "Task": "task", "Assignment": "assign", "EditSequence": "seq",
     "EditVersion": "ver", "ReviewComment": "cmt", "Approval": "appr", "Publication": "pub",
-    "AuditEvent": "audit", "Command": "cmd", "Webhook": "wh", "Event": "evt",
+    "AuditEvent": "audit", "Command": "cmd", "Webhook": "wh", "Event": "evt", "Delegation": "deleg",
 }
 
 #: Clés proscrites : un média binaire ne doit jamais arriver en base.
@@ -83,10 +83,12 @@ class Store:
 
     def __init__(self) -> None:
         self._tables: dict[str, dict[str, dict[str, Any]]] = {}
+        self._revisions: dict[tuple[str, str], int] = {}
 
     def put(self, kind: str, entity: Mapping[str, Any]) -> None:
         """Enregistre ou remplace une entité (remplacement = nouvelle version)."""
         self._tables.setdefault(kind, {})[entity["id"]] = dict(entity)
+        self._revisions[kind, entity["id"]] = self._revisions.get((kind, entity["id"]), 0) + 1
 
     def append(self, kind: str, entity: Mapping[str, Any]) -> None:
         """Dépose une entité immuable : refuse d'écraser un identifiant existant."""
@@ -94,9 +96,18 @@ class Store:
         if entity["id"] in table:
             raise InvalidEntity(f"{kind} {entity['id']} existe déjà : dépôt immuable refusé")
         table[entity["id"]] = dict(entity)
+        self._revisions[kind, entity["id"]] = 1
 
     def get(self, kind: str, entity_id: str) -> Optional[dict[str, Any]]:
         return self._tables.get(kind, {}).get(entity_id)
+
+    def version_of(self, kind: str, entity_id: str) -> Optional[int]:
+        """Version d'une ressource : numéro métier d'une ``EditVersion`` (immuable),
+        sinon nombre d'écritures de l'entité. ``None`` si elle est inconnue."""
+        entite = self.get(kind, entity_id)
+        if entite is None:
+            return None
+        return entite["version"] if kind == "EditVersion" else self._revisions[kind, entity_id]
 
     def remove(self, kind: str, entity_id: str) -> bool:
         """Supprime une entité ; renvoie ``True`` si elle existait."""

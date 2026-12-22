@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://content-factory.local/schemas/v1/entities.schema.json", "title": "Content Factory — entités métier (v1)", "description": "Entités minimales de la Content Factory. Aucun média binaire : uniquement des métadonnées, des empreintes SHA-256 et des références d'objets.",
   "x-schema-version": "1.0.0",
-  "oneOf": [{"$ref": "#/$defs/Workspace"}, {"$ref": "#/$defs/Membership"}, {"$ref": "#/$defs/Production"}, {"$ref": "#/$defs/MediaAsset"}, {"$ref": "#/$defs/Rendition"}, {"$ref": "#/$defs/Task"}, {"$ref": "#/$defs/Assignment"}, {"$ref": "#/$defs/EditSequence"}, {"$ref": "#/$defs/EditVersion"}, {"$ref": "#/$defs/ReviewComment"}, {"$ref": "#/$defs/Approval"}, {"$ref": "#/$defs/Publication"}, {"$ref": "#/$defs/AuditEvent"}],
+  "oneOf": [{"$ref": "#/$defs/Workspace"}, {"$ref": "#/$defs/Membership"}, {"$ref": "#/$defs/Production"}, {"$ref": "#/$defs/MediaAsset"}, {"$ref": "#/$defs/Rendition"}, {"$ref": "#/$defs/Task"}, {"$ref": "#/$defs/Assignment"}, {"$ref": "#/$defs/EditSequence"}, {"$ref": "#/$defs/EditVersion"}, {"$ref": "#/$defs/ReviewComment"}, {"$ref": "#/$defs/Approval"}, {"$ref": "#/$defs/Publication"}, {"$ref": "#/$defs/AuditEvent"}, {"$ref": "#/$defs/Delegation"}],
   "$defs": {
     "Workspace": {
       "type": "object", "additionalProperties": false, "required": ["id", "name", "slug", "created_at"], "properties": {
@@ -87,7 +87,18 @@
       "type": "object", "additionalProperties": false, "required": ["id", "workspace_id", "actor", "action", "at", "subject"],
       "properties": {
         "id": {"type": "string", "pattern": "^audit_[0-9a-f]{32}$"}, "workspace_id": {"type": "string", "pattern": "^ws_[0-9a-f]{32}$"}, "actor": {"type": "string", "minLength": 1}, "action": {"type": "string", "minLength": 1}, "at": {"type": "string", "format": "date-time"}, "subject": {"type": "object"},
-        "production_id": {"type": ["string", "null"]}, "payload": {"type": ["object", "null"]}, "correlation_id": {"type": ["string", "null"], "pattern": "^cmd_[0-9a-f]{32}$"}, "idempotency_key": {"type": ["string", "null"]}
+        "production_id": {"type": ["string", "null"]}, "payload": {"type": ["object", "null"]}, "correlation_id": {"type": ["string", "null"], "pattern": "^cmd_[0-9a-f]{32}$"}, "idempotency_key": {"type": ["string", "null"]},
+        "version": {"type": ["integer", "null"], "minimum": 1}
+      }
+    },
+    "Delegation": {
+      "type": "object", "additionalProperties": false, "required": ["id", "workspace_id", "delegator", "agent", "permissions", "expires_at", "created_at"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^deleg_[0-9a-f]{32}$"}, "workspace_id": {"type": "string", "pattern": "^ws_[0-9a-f]{32}$"},
+        "delegator": {"type": "string", "minLength": 1}, "agent": {"type": "string", "minLength": 1},
+        "permissions": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+        "expires_at": {"type": "string", "format": "date-time"}, "created_at": {"type": "string", "format": "date-time"},
+        "revoked_at": {"type": ["string", "null"], "format": "date-time"}
       }
     },
     "ObjectRef": {
