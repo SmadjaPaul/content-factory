@@ -24,3 +24,6 @@ __pycache__/
 .terraform/
 *.tfstate
 *.tfstate.*
+
+# Moteur de rendu épinglé (npm ci dans moteur/)
+node_modules/
