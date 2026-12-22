@@ -74,8 +74,30 @@ l'enveloppe et, si un `production_id` est fourni, à cette production. Une entit
 d'un autre workspace et une entité absente donnent le même refus. Preuve :
 `tests/test_isolation.py`, trois workspaces croisés deux à deux.
 
-Hors de ce contrôle : les références **internes** au document de montage
-(`document.production_id`, `sources[].media_asset_id`, `object_ref`).
+Les références d'objets suivent la même règle, avec le même refus :
+
+* une clé déposée (`media.register`, `rendition.register`, `output_refs`,
+  overlay du document) a la forme `<préfixe>/<workspace_id>/…`
+  (`storage.object_key`), sans segment vide, `.` ou `..` ;
+* dans le document de montage, `production_id` est celui de la commande, chaque
+  `media_asset_id` appartient au workspace, et `object_ref` est l'objet de cet
+  asset ou l'une de ses renditions.
+
+Le stockage n'est pas interrogé : un refus ne dit pas si l'objet existe.
+`document.edit_sequence_id` n'est ni contrôlé ni utilisé : la séquence est celle
+du payload.
+
+L'autorisation précède la lecture de la clé d'idempotence. Le refus d'un
+principal étranger au workspace va dans `CommandBus.denied`, pas dans l'audit du
+workspace.
+
+### Approbation
+
+`production.transition` vers `approved` ou `published` exige une approbation
+humaine en vigueur sur la version courante de chaque séquence. La **dernière**
+décision l'emporte : un `rejected` ou un `changes_requested` annule
+l'approbation précédente, y compris pour `publication.publish`. Celle-ci refuse
+aussi une publication dont la version n'est plus la version courante.
 
 ---
 

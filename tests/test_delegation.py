@@ -15,6 +15,8 @@ from content_factory.entities import AuditLog, Store, make_entity, new_id, utcno
 from content_factory.errors import PermissionDenied
 from content_factory.identity import AgentPrincipal, HumanPrincipal
 
+from tests.helpers import montage
+
 FIXTURES = Path(__file__).parent / "fixtures" / "v1"
 CHARGE = json.loads((FIXTURES / "commandes.json").read_text(encoding="utf-8"))
 DOCUMENT = json.loads((FIXTURES / "edit-document-5min.json").read_text(encoding="utf-8"))
@@ -61,15 +63,19 @@ class Base(unittest.TestCase):
         return resultat.result
 
     def refuse(self, motif, principal, kind, payload, **options):
-        """Refus attendu : motif, état inchangé et trace d'audit."""
-        avant, traces = copy.deepcopy(self.state._tables), len(self.audit.events)
+        """Refus attendu : motif, état inchangé et une trace, dans l'un des deux journaux."""
+        avant, traces = copy.deepcopy(self.state._tables), self.traces()
         resultat = self.envoyer(principal, kind, payload, **options)
         self.assertEqual("rejected", resultat.status)
         self.assertIn(motif, resultat.error)
         self.assertEqual(avant, self.state._tables)
-        self.assertEqual(traces + 1, len(self.audit.events))
-        self.assertEqual("rejected", self.audit.events[-1]["payload"]["status"])
+        self.assertEqual(traces + 1, self.traces())
+        self.trace = next(e for e in self.audit.events + self.bus.denied.events if e["id"] == resultat.audit_id)
+        self.assertEqual("rejected", self.trace["payload"]["status"])
         return resultat
+
+    def traces(self):
+        return len(self.audit.events) + len(self.bus.denied.events)
 
     def deleguer(self, *permissions, par="bob", agent=HERMES, duree=3600):
         return self.ok(par, "delegation.grant", {
@@ -101,7 +107,7 @@ class TestPrincipal(Base):
             with self.subTest(principal=principal.subject):
                 self.refuse("n'est pas le principal", principal, "task.enqueue", self.tache, acteur="alice")
                 # L'audit nomme l'auteur réel, pas l'identité usurpée.
-                self.assertEqual(principal.subject, self.audit.events[-1]["actor"])
+                self.assertEqual(principal.subject, self.trace["actor"])
 
 
 class TestDelegation(Base):
@@ -190,7 +196,7 @@ class TestDecisionHumaine(Base):
         for etape in ("ingest", "analysis", "edit"):
             self.ok("alice", "production.transition", {"production_id": self.production, "to_stage": etape})
         self.version = self.ok("alice", "edit.version.commit", {
-            "production_id": self.production, "document": DOCUMENT})["edit_version_id"]
+            "production_id": self.production, "document": montage(self.state, self.espace, self.production, DOCUMENT)})["edit_version_id"]
         self.ok("alice", "production.transition", {"production_id": self.production, "to_stage": "review"})
         self.approbation = {"production_id": self.production, "edit_version_id": self.version, "decision": "approved"}
 
@@ -284,7 +290,7 @@ class TestVersionAuditee(Base):
             self.ok("alice", "production.transition", {"production_id": self.production, "to_stage": etape})
         for numero in (1, 2):
             identifiant = self.ok("alice", "edit.version.commit", {
-                "production_id": self.production, "document": DOCUMENT})["edit_version_id"]
+                "production_id": self.production, "document": montage(self.state, self.espace, self.production, DOCUMENT)})["edit_version_id"]
             self.assertEqual(("edit_version", identifiant, numero), self.dernier())
 
     def test_un_refus_metier_porte_la_ressource_et_sa_version_inchangee(self):
@@ -297,7 +303,7 @@ class TestVersionAuditee(Base):
         self.refuse("inconnu dans ce workspace", "zoe", "production.transition", transition, espace=self.autre)
         self.assertIsNone(self.dernier()[2])
         self.refuse("aucun rôle", "zoe", "production.transition", transition)
-        self.assertIsNone(self.dernier()[2])
+        self.assertIsNone(self.trace["version"])
 
 
 if __name__ == "__main__":
