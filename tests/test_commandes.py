@@ -8,6 +8,7 @@ from content_factory.canonical import digest
 from content_factory.commands import COMMAND_PERMISSIONS, CommandBus
 from content_factory.entities import AuditLog, Store, make_entity, new_id, utcnow_iso
 from content_factory.errors import ConflictError
+from content_factory.identity import HumanPrincipal
 
 FIXTURES = Path(__file__).parent / "fixtures" / "v1"
 WORKSPACE = "ws_" + "0" * 32
@@ -35,9 +36,13 @@ class TestCommandes(unittest.TestCase):
                 "actor": sujet, "workspace_id": WORKSPACE, "payload": payload,
                 "created_at": utcnow_iso()}
 
+    def envoyer(self, commande):
+        """Exécute une commande sous le principal humain qu'elle déclare."""
+        return self.bus.execute(commande, principal=HumanPrincipal(subject=commande["actor"]))
+
     def executer(self, kind, payload, sujet="alice", cle=None):
         """Exécute une commande et exige un statut « ok »."""
-        resultat = self.bus.execute(self.commande(kind, payload, sujet, cle))
+        resultat = self.envoyer(self.commande(kind, payload, sujet, cle))
         self.assertEqual("ok", resultat.status, resultat.error)
         return resultat
 
@@ -59,8 +64,8 @@ class TestCommandes(unittest.TestCase):
 
     def test_le_rejeu_ne_reexecute_pas_la_commande(self):
         commande = self.commande("production.create", CHARGE["production"])
-        premier = self.bus.execute(commande)
-        second = self.bus.execute(commande)
+        premier = self.envoyer(commande)
+        second = self.envoyer(commande)
         self.assertEqual("ok", premier.status)
         self.assertTrue(second.replayed)
         self.assertEqual(premier.result, second.result)
@@ -74,8 +79,8 @@ class TestCommandes(unittest.TestCase):
 
     def test_un_rejet_metier_est_memorise(self):
         commande = self.commande("production.transition", {"production_id": "prod_" + "0" * 32, "to_stage": "ingest"})
-        premier = self.bus.execute(commande)
-        second = self.bus.execute(commande)
+        premier = self.envoyer(commande)
+        second = self.envoyer(commande)
         self.assertEqual("rejected", premier.status)
         self.assertTrue(second.replayed)
         self.assertEqual(premier.error, second.error)
@@ -84,7 +89,7 @@ class TestCommandes(unittest.TestCase):
     # -- Permissions et audit ----------------------------------------------
 
     def test_un_role_non_autorise_est_rejete(self):
-        resultat = self.bus.execute(self.commande("approval.decide", CHARGE["approval"], sujet="bob"))
+        resultat = self.envoyer(self.commande("approval.decide", CHARGE["approval"], sujet="bob"))
         self.assertEqual("rejected", resultat.status)
         self.assertIn("non autorisé", resultat.error)
         self.assertEqual("rejected", self.audit.events[-1]["payload"]["status"])
@@ -105,13 +110,13 @@ class TestCommandes(unittest.TestCase):
 
     def test_une_transition_interdite_est_refusee(self):
         production_id = self.production()
-        resultat = self.bus.execute(self.commande("production.transition", {"production_id": production_id, "to_stage": "published"}))
+        resultat = self.envoyer(self.commande("production.transition", {"production_id": production_id, "to_stage": "published"}))
         self.assertEqual("rejected", resultat.status)
         self.assertEqual("draft", self.state.get("Production", production_id)["stage"])
 
     def test_une_version_de_montage_exige_l_etape_edit(self):
         production_id = self.production()
-        resultat = self.bus.execute(self.commande("edit.version.commit", {"production_id": production_id, "document": self.document}))
+        resultat = self.envoyer(self.commande("edit.version.commit", {"production_id": production_id, "document": self.document}))
         self.assertEqual("rejected", resultat.status)
 
     def test_les_versions_de_montage_sont_immuables_et_reproductibles(self):
@@ -133,7 +138,7 @@ class TestCommandes(unittest.TestCase):
         version_id = self.version(production_id)
         self.avancer(production_id, "review", "approved")
         publication = self.executer("publication.enqueue", {**CHARGE["publication"], "production_id": production_id, "edit_version_id": version_id})
-        resultat = self.bus.execute(self.commande("publication.publish", {"production_id": production_id, "publication_id": publication.result["publication_id"]}))
+        resultat = self.envoyer(self.commande("publication.publish", {"production_id": production_id, "publication_id": publication.result["publication_id"]}))
         self.assertEqual("rejected", resultat.status)
         self.assertIn("approbation", resultat.error)
 
