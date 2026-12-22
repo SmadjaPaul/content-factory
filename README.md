@@ -17,7 +17,8 @@ HyperFrames, worker conteneurisé, house styles versionnés) :
 
 PLT-996 pose le socle de l'analyse (contrat `analysis/v1`, rapport technique
 FFprobe, index de segments, jobs idempotents) :
-[Pipeline d'analyse](docs/pipeline-analyse.md).
+[Pipeline d'analyse](docs/pipeline-analyse.md). PLT-998 y ajoute la détection de
+scènes (PySceneDetect, extra optionnel `scenes`) et l'export des timecodes.
 
 Les schémas versionnés sont dans `content_factory/schemas/v1/`, l'implémentation dans `content_factory/`.
 
@@ -26,5 +27,8 @@ Tests (bibliothèque standard, aucune dépendance à installer) :
 ```bash
 python3 -m unittest discover -s tests -t .
 ```
+
+Le test de détection sur vidéo synthétique est sauté si l'extra `scenes` est absent
+(`pip install '.[scenes]'` pour le lancer).
 
 Point d'entrée des agents : [AGENTS.md](AGENTS.md).

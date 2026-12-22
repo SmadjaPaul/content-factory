@@ -6,7 +6,7 @@ technique** (issu de ``FfmpegToolchain.probe``, jamais réécrit ici) et un
 
 Le contrat est versionné (``analysis/v1``, schéma
 ``schemas/v1/analysis.schema.json``) : chaque document est validé avant
-persistance. Les analyseurs (WhisperX en tranche 2, PySceneDetect en tranche 3)
+persistance. Les analyseurs (PySceneDetect en tranche 2, WhisperX en tranche 3)
 implémentent le port :class:`Analyzer` et ne produisent que des
 :class:`SegmentDraft` ; le service attribue l'identité, rattache chaque segment
 à l'asset **original** et cloisonne par workspace.
@@ -49,11 +49,14 @@ ANALYSIS_VERSION = "analysis/v1"
 #: Nom du schéma versionné du contrat d'analyse.
 ANALYSIS_SCHEMA = "analysis.schema.json"
 
+#: Version du format d'export des timecodes (définition ``TimecodeExport`` du schéma).
+TIMECODES_VERSION = "timecodes/v1"
+
 #: États d'un job d'analyse.
 JOB_STATES = ("pending", "running", "succeeded", "failed")
 
 #: Sources de détection connues (extensibles : identifiant snake_case).
-#: ``speech`` viendra de WhisperX (tranche 2), ``scene`` de PySceneDetect (tranche 3).
+#: ``scene`` vient de PySceneDetect (tranche 2), ``speech`` viendra de WhisperX (tranche 3).
 SEGMENT_SOURCES = ("speech", "scene", "silence", "manual")
 
 _LOG = logging.getLogger(__name__)
@@ -78,6 +81,14 @@ def _identifiant_job(workspace_id: str, asset_id: str, analyzer_version: str) ->
     """Identifiant déterministe du job : deux premiers lancements visent la même ligne."""
     cle = json.dumps([workspace_id, asset_id, analyzer_version])
     return f"analysis_{hashlib.sha256(cle.encode('utf-8')).hexdigest()[:32]}"
+
+
+def format_timecode(ms: int) -> str:
+    """Position en ``HH:MM:SS.mmm`` : temps écoulé, sans numéro d'image ni cadence."""
+    secondes, millisecondes = divmod(ms, 1000)
+    minutes, secondes = divmod(secondes, 60)
+    heures, minutes = divmod(minutes, 60)
+    return f"{heures:02d}:{minutes:02d}:{secondes:02d}.{millisecondes:03d}"
 
 
 @dataclass(frozen=True)
@@ -332,9 +343,11 @@ class AnalysisService:
 
     def _enregistrer_echec(self, job: AnalysisJob, exc: Exception) -> None:
         """Persiste l'échec d'un essai qui détient encore le job, sans masquer ``exc``."""
+        # PostgreSQL refuse le caractère NUL ; un message d'outil tiers peut en contenir.
+        message = str(exc).replace("\x00", "")[:200]
         try:
             ecrit = self._transition(job, replace(
-                job, state="failed", error=str(exc)[:200] or type(exc).__name__,
+                job, state="failed", error=message or type(exc).__name__,
                 updated_at=self._clock()))
         except Exception as erreur:  # le job reste `running` jusqu'à la fin du délai
             _LOG.exception("job %s : échec de l'essai %d non enregistré", job.id, job.attempts)
@@ -406,15 +419,16 @@ class AnalysisService:
 
     def segments_for(self, asset_id: str, *, workspace_id: str,
                      analyzer_version: Optional[str] = None) -> list[Segment]:
-        """Index de segments de l'asset (dernière analyse réussie), trié par début."""
-        job = self._latest_job(asset_id, workspace_id=workspace_id,
-                               analyzer_version=analyzer_version)
-        if job is None:
-            return []
-        rows = self._store.list("analysis_segments", analysis_id=job.id,
-                                workspace_id=workspace_id)
-        return sorted((_row_to(Segment, row) for row in rows),
-                      key=lambda segment: (segment.start_ms, segment.end_ms, segment.id))
+        """Index de segments de l'asset, trié par début.
+
+        Sans ``analyzer_version``, réunit la dernière analyse réussie de chaque
+        analyseur (``scenes``, ``whisperx``…) : aucun ne masque les autres.
+        """
+        # Triés du plus ancien au plus récent : le dernier de chaque analyseur l'emporte.
+        derniers = {job.analyzer_version.partition("/")[0]: job
+                    for job in self._succeeded_jobs(asset_id, workspace_id=workspace_id,
+                                                    analyzer_version=analyzer_version)}
+        return self._segments(*derniers.values())
 
     def segments_between(self, asset_id: str, *, workspace_id: str, start_ms: int,
                          end_ms: int, analyzer_version: Optional[str] = None) -> list[Segment]:
@@ -424,19 +438,55 @@ class AnalysisService:
                                                          analyzer_version=analyzer_version)
                 if segment.start_ms < end_ms and segment.end_ms > start_ms]
 
+    def export_timecodes(self, asset_id: str, *, workspace_id: str,
+                         analyzer_version: str) -> dict[str, Any]:
+        """Timecodes de la dernière analyse réussie, au format ``timecodes/v1``.
+
+        ``NotFound`` si l'asset n'a pas d'analyse réussie de cette version : une
+        liste vide signifie donc toujours « analysé, aucun segment ».
+        """
+        job = self._latest_job(asset_id, workspace_id=workspace_id,
+                               analyzer_version=analyzer_version)
+        if job is None:
+            raise NotFound(f"asset {asset_id} : aucune analyse {analyzer_version!r} réussie")
+        document = {
+            "schema_version": TIMECODES_VERSION, "workspace_id": job.workspace_id,
+            "original_asset_id": job.original_asset_id, "asset_id": job.asset_id,
+            "analysis_id": job.id, "analyzer_version": job.analyzer_version,
+            "segments": [{"index": index, "segment_id": segment.id, "source": segment.source,
+                          "start_ms": segment.start_ms, "end_ms": segment.end_ms,
+                          "start": format_timecode(segment.start_ms),
+                          "end": format_timecode(segment.end_ms)}
+                         for index, segment in enumerate(self._segments(job), start=1)]}
+        _assert_conforme("TimecodeExport", document)
+        return document
+
     # -- Internes -----------------------------------------------------------
+
+    def _segments(self, *jobs: AnalysisJob) -> list[Segment]:
+        """Segments publiés par ces jobs, triés par début."""
+        rows = (row for job in jobs for row in self._store.list(
+            "analysis_segments", analysis_id=job.id, workspace_id=job.workspace_id))
+        return sorted((_row_to(Segment, row) for row in rows),
+                      key=lambda segment: (segment.start_ms, segment.end_ms, segment.id))
 
     def _latest_job(self, asset_id: str, *, workspace_id: str,
                     analyzer_version: Optional[str] = None) -> Optional[AnalysisJob]:
+        jobs = self._succeeded_jobs(asset_id, workspace_id=workspace_id,
+                                    analyzer_version=analyzer_version)
+        return jobs[-1] if jobs else None
+
+    def _succeeded_jobs(self, asset_id: str, *, workspace_id: str,
+                        analyzer_version: Optional[str] = None) -> list[AnalysisJob]:
+        """Jobs réussis de l'asset, du plus ancien au plus récent."""
         self._asset(asset_id, workspace_id=workspace_id)
         filtres: dict[str, Any] = {"workspace_id": workspace_id, "asset_id": asset_id,
                                    "state": "succeeded"}
         if analyzer_version is not None:
             filtres["analyzer_version"] = analyzer_version
-        jobs = sorted((_row_to(AnalysisJob, row)
+        return sorted((_row_to(AnalysisJob, row)
                        for row in self._store.list("analysis_jobs", **filtres)),
                       key=lambda job: (job.updated_at, job.created_at, job.id))
-        return jobs[-1] if jobs else None
 
     def _asset(self, asset_id: str, *, workspace_id: str) -> Asset:
         """Asset du workspace courant ; tout autre workspace est refusé."""
