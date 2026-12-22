@@ -1,0 +1,59 @@
+# Atelier local persistant (PRD-212)
+
+`content_factory/atelier.py` est le service commun au serveur MCP et au serveur
+web. `content_factory/persistance.py` garde l'état du `CommandBus` dans SQLite.
+
+## Utiliser
+
+```python
+from content_factory.atelier import Atelier, creer_espace
+from content_factory.identity import HumanPrincipal
+from content_factory.moteurs import MakeMyClip
+
+creer_espace(racine, "Alice", "alice")                      # une fois
+atelier = Atelier(racine, MakeMyClip(), HumanPrincipal("alice"), depot=depot)
+prod = atelier.creer_production("Démo", ratio="16:9")["production_id"]
+atelier.importer(prod, "rush.mp4")                          # depuis `depot` seulement
+atelier.monter(prod)                                        # version 1
+atelier.corriger(prod, operations, "message d'origine", 1)  # version 2
+atelier.exporter(prod, "9:16")
+atelier.demander_approbation(prod)
+atelier.approuver(prod, 2)                                  # humain seulement
+```
+
+L'agent reçoit un `AgentPrincipal(nom, scopes=PERMISSIONS_AGENT, delegation_id=…)` ;
+un humain crée la délégation avec `atelier.deleguer(nom, expire_le=…)`.
+Une instance porte un principal et un workspace (déduit, ou `workspace_id=`).
+
+## Sur disque
+
+```text
+<racine>/atelier.sqlite3                entités, audit, refus, clés d'idempotence
+<racine>/<workspace>/<production>/
+    originaux/<sha256>.<ext>            0444, empreinte vérifiée avant chaque rendu
+    transcriptions/<sha256>.json        empreinte gardée en `rendition.register`
+    rendus/v<version>-<ratio>.mp4       écrit d'un coup, réutilisé
+```
+
+## Règles
+
+- Toute écriture du domaine passe par `CommandBus.execute`. `creer_espace` fait
+  exception : aucune commande ne crée un workspace ni un membre.
+- Une commande = une transaction `BEGIN IMMEDIATE` (WAL). Une opération à
+  plusieurs commandes (version + note) est d'un seul tenant.
+- `cle=` rend une opération rejouable : même clé, même résultat, aucun doublon.
+- `corriger` exige la version lue (`version_attendue`) ; sinon `ConflictError`.
+- La note d'une version (message, résumé) est un `review.comment.add` avec
+  `anchor.type = "version"`.
+- Un rendu est une tâche `render` (`task.enqueue`, `task.complete`).
+- Un verrou de fichier sur la racine laisse passer une seule transcription ou un
+  seul rendu à la fois.
+
+## Limites
+
+- Le moteur n'a pas de qualité réduite : `previsualiser` rend au format de la
+  production, et `exporter` au même format réutilise ce fichier.
+- Un processus tué pendant un rendu laisse sa tâche en `pending` (et parfois un
+  fichier `.tmp-…`) ; le rendu suivant repart normalement.
+- Après le premier montage, on ne peut plus importer de média.
+- Les chemins des rendus sont locaux ; rien n'est servi par réseau.
