@@ -66,6 +66,36 @@ Il faut Node ≥ 22, FFmpeg et Chromium ; `PRODUCER_HEADLESS_SHELL_PATH` et
 * il refuse les médias d'un hôte non public : un stockage interne passe par
   `HyperFramesRenderer(media_files={url: fichier})`.
 
+### Preuve sur macOS (23/12/2026)
+
+MacBook Air M1, 8 Go, macOS, Python 3.12, Node 24, ffmpeg-full 9.1 (Homebrew),
+`chrome-headless-shell` 158 désigné par `HYPERFRAMES_BROWSER_PATH` et
+`PRODUCER_HEADLESS_SHELL_PATH`, télémétrie coupée.
+
+* `tests/test_rendu_reel.py` : 5 tests OK avec la version épinglée 0.10.22
+  (33 s), et aussi avec 0.10.60 (35 s).
+* Job `RenderService` sur une mire avec voix de synthèse : deux extraits
+  (0-6 s et 12-18 s d'une source 1280×720), deux sous-titres, un bandeau,
+  un titre. État `succeeded`.
+
+| Mesure | 16:9 | 9:16 |
+|---|---|---|
+| Sortie (H.264 + AAC, 30 i/s, 12,000 s) | 1920×1080 | 1080×1920 |
+| Temps de rendu | 24,9 s | 25,1 s |
+| CPU | 67,2 s | 67,1 s |
+| Plus gros processus (`ram_peak_mb`) | 482 Mo | 486 Mo |
+| Son (moyen / crête) | -16,9 / -1,0 dB | -16,9 / -1,0 dB |
+
+Job complet : 50,6 s (`/usr/bin/time -l`), 1 413 Mo de RSS cumulé au maximum
+sur l'arbre des processus (échantillon toutes les 0,5 s, pages partagées
+comptées plusieurs fois).
+
+Images extraites à 2 s et 8 s, regardées pour les deux ratios : à 8 s la mire
+affiche 14,000 s de la source (la coupe est juste), titre, sous-titres
+accentués et bandeau sont lisibles, le bandeau disparaît après sa plage. Les
+silences de la sortie tombent aux mêmes instants que ceux de la source. Un
+média introuvable fait échouer le rendu (`VIDEO_EXTRACTION_FAILED`).
+
 ## Guney Motion Kit : exclu
 
 Guney Motion Kit (recettes d'animation) est **exclu** du POC : sa licence
@@ -203,8 +233,11 @@ de vente.
 ## Limites connues
 
 * **Le rendu réel n'est pas exercé par la CI** : `tests/test_rendu_reel.py`
-  est ignoré sans `HYPERFRAMES_BIN`. Il a été exécuté sur un média synthétique
-  de 4 s, pas encore dans le worker conteneurisé ni sur une vidéo longue.
+  est ignoré sans `HYPERFRAMES_BIN`. Il a été exécuté sur des médias
+  synthétiques de quelques secondes, pas encore dans le worker conteneurisé,
+  ni sur une vidéo longue ou tournée.
+* **Le recadrage 9:16 est centré** (`object-fit: cover`) : les bords d'une
+  source 16:9 sont coupés, sans suivi du sujet.
 * **Les transitions n'ont pas d'effet visible** : leur marqueur est un élément
   vide ; `dissolve`, `wipe` et les autres se lisent comme une coupe franche.
 * **`ram_peak_mb` sous-estime la mémoire** : c'est le plus gros processus, pas
