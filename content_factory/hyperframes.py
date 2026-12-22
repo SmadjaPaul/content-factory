@@ -42,6 +42,9 @@ from .schema import load_schema, validate_instance
 #: Ratios sociaux gérés par le POC (large et vertical).
 RATIOS: dict[str, tuple[int, int]] = {"16:9": (1920, 1080), "9:16": (1080, 1920)}
 
+#: Identifiant de la composition racine lue par HyperFrames.
+COMPOSITION_ID = "main"
+
 #: Types d'overlays du contrat `edit-document/v1` traduits en classes CSS.
 #: Le contrat n'autorise que ces cinq types ; les graphiques demanderont une
 #: évolution du contrat (PRD-208).
@@ -242,6 +245,31 @@ def _media_urls(document: Mapping[str, Any], media_urls: Mapping[str, str]) -> d
     return resolues
 
 
+def _secondes(ms: float) -> str:
+    """Durée en secondes, unité des attributs de temps d'HyperFrames."""
+    return f"{ms / 1000:.6f}".rstrip("0").rstrip(".")
+
+
+def _engine_media(start_ms: int, in_ms: int, duree_ms: int, *, speed: float = 1.0,
+                  gain_db: Optional[float] = None, fade_in_ms: int = 0, fade_out_ms: int = 0) -> str:
+    """Attributs lus par HyperFrames : c'est lui qui cale et mixe les médias.
+
+    Sans ``data-start``, le moteur ne pilote pas le média. ``data-volume``
+    est un gain linéaire, plafonné par le moteur à +12 dB.
+    """
+    attributs = (f" data-start=\"{_secondes(start_ms)}\" data-duration=\"{_secondes(duree_ms)}\""
+                 f" data-media-start=\"{_secondes(in_ms)}\"")
+    if speed != 1.0:
+        attributs += f" data-playback-rate=\"{speed}\""
+    if gain_db is not None:
+        attributs += f" data-volume=\"{round(min(3.98, 10 ** (gain_db / 20)), 6)}\""
+    if fade_in_ms:
+        attributs += f" data-fade-in=\"{_secondes(fade_in_ms)}\""
+    if fade_out_ms:
+        attributs += f" data-fade-out=\"{_secondes(fade_out_ms)}\""
+    return attributs
+
+
 def _build_video_elements(document: Mapping[str, Any], urls: Mapping[str, str]) -> list[str]:
     """Éléments `<video>` de la piste vidéo (un par clip)."""
     elements: list[str] = []
@@ -255,16 +283,19 @@ def _build_video_elements(document: Mapping[str, Any], urls: Mapping[str, str]) 
             url = urls.get(source_id)
             if not url:
                 raise InvalidRequest(f"source {source_id!r} : URL de média absente pour le rendu")
+            vitesse = _number(clip.get("speed"), "clip.speed", 1.0) or 1.0
+            moteur = _engine_media(_int(clip.get("start_ms"), "clip.start_ms"),
+                                   _int(clip.get("in_ms"), "clip.in_ms"), _clip_length(clip), speed=vitesse)
             elements.append(
-                "      <video class=\"clip\" data-clip-id=\"{clip}\" data-source-id=\"{source}\""
+                "      <video id=\"video-{clip}\" class=\"clip\" data-clip-id=\"{clip}\" data-source-id=\"{source}\""
                 " data-start-ms=\"{start}\" data-in-ms=\"{in_ms}\" data-out-ms=\"{out_ms}\""
-                " data-duration-ms=\"{duration}\" data-speed=\"{speed}\""
+                " data-duration-ms=\"{duration}\" data-speed=\"{speed}\"{moteur}"
                 " src=\"{url}\" muted playsinline preload=\"auto\"></video>".format(
                     clip=_escape(clip.get("id")), source=_escape(source_id),
                     start=_int(clip.get("start_ms"), "clip.start_ms"),
                     in_ms=_int(clip.get("in_ms"), "clip.in_ms"),
                     out_ms=_int(clip.get("out_ms"), "clip.out_ms"), duration=_clip_length(clip),
-                    speed=_number(clip.get("speed"), "clip.speed", 1.0) or 1.0, url=_escape(url)))
+                    speed=vitesse, moteur=moteur, url=_escape(url)))
     return elements
 
 
@@ -285,30 +316,34 @@ def _build_audio_elements(document: Mapping[str, Any], urls: Mapping[str, str]) 
                 raise InvalidRequest(f"source {source_id!r} : URL de média absente pour le rendu")
             entree = gains.get(clip.get("id")) or {}
             gain_db = _number(entree.get("gain_db"), "mix.gain_db")
+            entree_ms, sortie_ms = _int(clip.get("in_ms"), "clip.in_ms"), _int(clip.get("out_ms"), "clip.out_ms")
+            fondus = (_int(entree.get("fade_in_ms"), "mix.fade_in_ms"),
+                      _int(entree.get("fade_out_ms"), "mix.fade_out_ms"))
+            vitesse = _number(clip.get("speed"), "clip.speed", 1.0) or 1.0
+            moteur = _engine_media(_int(clip.get("start_ms"), "clip.start_ms"), entree_ms, _clip_length(clip),
+                                   speed=vitesse, gain_db=gain_db, fade_in_ms=fondus[0], fade_out_ms=fondus[1])
             elements.append(
-                "      <audio class=\"mix\" data-clip-id=\"{clip}\" data-source-id=\"{source}\""
+                "      <audio id=\"audio-{clip}\" class=\"mix\" data-clip-id=\"{clip}\" data-source-id=\"{source}\""
                 " data-start-ms=\"{start}\" data-in-ms=\"{in_ms}\" data-out-ms=\"{out_ms}\""
-                " data-gain-db=\"{gain}\" data-fade-in-ms=\"{fade_in}\" data-fade-out-ms=\"{fade_out}\""
+                " data-gain-db=\"{gain}\" data-fade-in-ms=\"{fade_in}\" data-fade-out-ms=\"{fade_out}\"{moteur}"
                 " src=\"{url}\" preload=\"auto\"></audio>".format(
                     clip=_escape(clip.get("id")), source=_escape(source_id),
                     start=_int(clip.get("start_ms"), "clip.start_ms"),
-                    in_ms=_int(clip.get("in_ms"), "clip.in_ms"),
-                    out_ms=_int(clip.get("out_ms"), "clip.out_ms"), gain=gain_db,
-                    fade_in=_int(entree.get("fade_in_ms"), "mix.fade_in_ms"),
-                    fade_out=_int(entree.get("fade_out_ms"), "mix.fade_out_ms"),
-                    url=_escape(url)))
+                    in_ms=entree_ms, out_ms=sortie_ms, gain=gain_db,
+                    fade_in=fondus[0], fade_out=fondus[1], moteur=moteur, url=_escape(url)))
     bed = mixage.get("music_bed") or {}
     if bed.get("source_id"):
         bed_url = urls.get(str(bed["source_id"]))
         if bed_url:
+            fin = _int(document.get("duration_ms"), "duration_ms")
+            gain_bed = _number(bed.get("gain_db"), "music_bed.gain_db")
             elements.append(
-                "      <audio class=\"music-bed\" data-source-id=\"{source}\""
+                "      <audio id=\"music-bed\" class=\"music-bed\" data-source-id=\"{source}\""
                 " data-start-ms=\"0\" data-in-ms=\"0\" data-out-ms=\"{fin}\""
-                " data-gain-db=\"{gain}\" data-ducking=\"{ducking}\""
+                " data-gain-db=\"{gain}\" data-ducking=\"{ducking}\"{moteur}"
                 " src=\"{url}\" preload=\"auto\"></audio>".format(
                     source=_escape(bed["source_id"]),
-                    fin=_int(document.get("duration_ms"), "duration_ms"),
-                    gain=_number(bed.get("gain_db"), "music_bed.gain_db"),
+                    fin=fin, gain=gain_bed, moteur=_engine_media(0, 0, fin, gain_db=gain_bed),
                     ducking="true" if bed.get("ducking") else "false", url=_escape(bed_url)))
     return elements
 
@@ -536,6 +571,9 @@ def _build_js(document: Mapping[str, Any], fps: float) -> str:
     seek: seek,
     render: function (timeMs) {{ seek(timeMs); }}
   }};
+  // Horloge du moteur : ``detail.time`` est en secondes ; HyperFrames attend
+  // la fin de cet appel avant de capturer l'image.
+  window.addEventListener("hf-seek", function (event) {{ seek(event.detail.time * 1000); }});
   seek(0);
 }})();
 """
@@ -613,7 +651,9 @@ def build_composition(
         "  </style>",
         "</head>",
         "<body>",
-        "  <div id=\"stage\">",
+        f"  <div id=\"stage\" data-composition-id=\"{COMPOSITION_ID}\" data-no-timeline data-start=\"0\""
+        f" data-duration=\"{_secondes(config['duration_ms'])}\""
+        f" data-width=\"{largeur}\" data-height=\"{hauteur}\">",
         *corps,
         "  </div>",
         "  <script>",

@@ -1,0 +1,9 @@
+{
+  "name": "content-factory-moteur-rendu",
+  "private": true,
+  "description": "CLI HyperFrames épinglé du worker de rendu (PLT-872)",
+  "license": "UNLICENSED",
+  "dependencies": {
+    "hyperframes": "0.10.22"
+  }
+}
