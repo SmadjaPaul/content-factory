@@ -17,6 +17,7 @@ from unittest import mock
 
 from content_factory import benchmark
 from content_factory.errors import DependencyMissing, InvalidRequest
+from content_factory.retention import RetentionService
 from content_factory.transcription import (
     MODELE_DIARISATION, MODELE_PAROLE, MODELES_ALIGNEMENT, WHISPERX_VERSION, WhisperXAnalyzer,
 )
@@ -39,7 +40,8 @@ class WhisperXSimule:
     """Modules ``whisperx``, ``huggingface_hub`` et ``nltk`` simulés, installés par ``with``."""
 
     def __init__(self, segments=ALIGNES, *, langue="fr", version=WHISPERX_VERSION, absents=(),
-                 punkt=True, erreur_audio=None, erreur_modele=None):
+                 punkt=True, ffmpeg=True, erreur_audio=None, erreur_modele=None,
+                 erreur_alignement=None):
         def snapshot_download(depot, *, revision, local_files_only):
             assert local_files_only, "aucun téléchargement n'est permis"
             if depot in absents:
@@ -58,7 +60,9 @@ class WhisperXSimule:
         self.parole = mock.Mock()
         self.parole.transcribe.return_value = {"segments": segments, "language": langue}
         self.module.load_model = mock.Mock(return_value=self.parole, side_effect=erreur_modele)
-        self.module.load_align_model = mock.Mock(return_value=("modele", "donnees"))
+        self.module.load_align_model = mock.Mock(
+            side_effect=erreur_alignement or (lambda langue, *_, **__: (f"modele-{langue}",
+                                                                        "donnees")))
         self.module.align = mock.Mock(return_value={"segments": segments})
         self.module.assign_word_speakers = mock.Mock(side_effect=lambda tours, resultat: {
             "segments": [{**segment, "speaker": tours} for segment in resultat["segments"]]})
@@ -72,6 +76,7 @@ class WhisperXSimule:
                 "huggingface_hub": SimpleNamespace(snapshot_download=snapshot_download),
                 "nltk": SimpleNamespace(data=SimpleNamespace(find=find))}),
             mock.patch.object(metadata, "version", version_installee),
+            mock.patch("shutil.which", return_value="/bin/ffmpeg" if ffmpeg else None),
             mock.patch.dict(os.environ))
 
     def __enter__(self):
@@ -91,10 +96,13 @@ class TestPrerequis(unittest.TestCase):
         for simulation, message in (
                 ({"version": None}, "extra « whisperx ».*absent"),
                 ({"version": "3.7.0"}, "version 3.7.0 installée"),
+                ({"ffmpeg": False}, "« ffmpeg » introuvable"),
                 ({"punkt": False}, "punkt_tab"),
                 ({"absents": [MODELE_PAROLE.depot]}, "faster-whisper-small.*absent du cache"),
                 ({"absents": [MODELES_ALIGNEMENT["fr"].depot]}, "french.*absent du cache"),
-                ({"erreur_modele": ImportError("torch")}, "chargement impossible")):
+                ({"erreur_modele": ImportError("torch")}, "chargement impossible"),
+                # Téléchargement partiel : le dossier existe, le modèle ne se charge pas.
+                ({"erreur_alignement": ValueError("align_model")}, "chargement impossible")):
             with self.subTest(message=message), WhisperXSimule(**simulation), \
                     self.assertRaisesRegex(DependencyMissing, message):
                 WhisperXAnalyzer()
@@ -141,10 +149,11 @@ class TestSortieSimulee(AnalysisCase):
             {"text": "à", "start_ms": 950, "end_ms": 1_000, "score": None}], list(premier.words))
         self.assertEqual((2_000, "Au revoir."), (second.start_ms, second.text))
         # L'alignement suit la langue détectée ; la diarisation reste éteinte.
-        francais = MODELES_ALIGNEMENT["fr"]
-        simule.module.load_align_model.assert_called_once_with(
-            "fr", "cpu", model_name=f"/cache/{francais.depot}/{francais.revision}",
-            model_cache_only=True)
+        self.assertEqual("modele-fr", simule.module.align.call_args.args[1])
+        self.assertEqual([
+            mock.call(langue, "cpu", model_name=f"/cache/{modele.depot}/{modele.revision}",
+                      model_cache_only=True) for langue, modele in MODELES_ALIGNEMENT.items()],
+            simule.module.load_align_model.call_args_list)
         simule.diarize.DiarizationPipeline.assert_not_called()
 
     def test_les_segments_sont_bornes_par_la_duree_du_media(self):
@@ -165,6 +174,26 @@ class TestSortieSimulee(AnalysisCase):
                 self.transcrire(WhisperXSimule(**simulation))
         self.assertEqual(["failed", "failed"],
                          [job.state for job in self.analysis.jobs(workspace_id=WORKSPACE_A)])
+
+    def test_la_purge_efface_la_parole_et_garde_les_timecodes(self):
+        self.transcrire(WhisperXSimule(), diarisation=True)
+        (asset,) = self.store.list("assets", kind="original")
+        self.ingestion.delete_asset(self.alice, asset["id"], reason="retrait")
+        retention = RetentionService(store=self.store, objects=self.objects,
+                                     settings=self.settings, clock=self.clock)
+
+        def parole():
+            return [(s["start_ms"], s["text"], s["speaker"], s["words"])
+                    for s in sorted(self.store.list("analysis_segments"),
+                                    key=lambda s: s["start_ms"])]
+
+        retention.purge_deleted_assets()  # rétention en cours : rien n'est effacé
+        self.assertEqual("Bonjour à 20 h.", parole()[0][1])
+        self.clock.advance(self.settings.deleted_asset_retention_days * 86400 + 1)
+        retention.purge_deleted_assets()
+        self.assertEqual([(500, None, None, []), (2_000, None, None, [])], parole())
+        for segment in self.store.list("analysis_segments"):
+            self.assertEqual([], conforme("Segment", segment))
 
     def test_la_diarisation_est_une_analyse_distincte(self):
         segments = self.transcrire(WhisperXSimule(), diarisation=True)
@@ -194,6 +223,26 @@ class TestBenchmark(unittest.TestCase):
             "load_seconds", "transcription_seconds", "seconds_per_media_minute",
             "cost_per_media_minute", "segment_count")))
         self.assertGreater(mesure["peak_rss_mib"], 1)
+
+    def test_le_chargement_de_l_alignement_n_est_pas_compte(self):
+        horloge = [0.0]
+
+        def durer(secondes, resultat):
+            def appel(*_, **__):
+                horloge[0] += secondes
+                return resultat
+            return appel
+
+        media = FakeMediaToolchain()
+        media.info = replace(media.info, duration_ms=20_000)
+        with WhisperXSimule() as simule:
+            simule.module.load_model.side_effect = durer(5.0, simule.parole)
+            simule.module.load_align_model.side_effect = durer(10.0, ("modele", "donnees"))
+            simule.module.align.side_effect = durer(4.0, {"segments": []})
+            mesure = benchmark.mesurer(Path("audio.wav"), media=media, chrono=lambda: horloge[0],
+                                       construire=WhisperXAnalyzer)
+        self.assertEqual((25.0, 4.0, 12.0), tuple(mesure[champ] for champ in (
+            "load_seconds", "transcription_seconds", "seconds_per_media_minute")))
 
     def test_sans_tarif_ni_duree_rien_n_est_invente(self):
         self.assertIsNone(self.mesurer()["cost_per_media_minute"])

@@ -93,7 +93,11 @@ service.analyze(asset_id, workspace_id=…, analyzer=WhisperXAnalyzer())
   autre langue est un échec visible, sans texte publié.
 - **Dépendance optionnelle** : `pip install '.[whisperx]'` et le binaire `ffmpeg`. Si
   la dépendance, un modèle ou les données NLTK manquent, `WhisperXAnalyzer()` lève
-  `DependencyMissing` avant tout job.
+  `DependencyMissing` avant tout job. Un modèle téléchargé en partie ou un binaire
+  `ffmpeg` absent donne la même erreur.
+- **Chargement** : tous les modèles, les deux langues d'alignement comprises, sont
+  chargés par `WhisperXAnalyzer()`. Construire l'analyseur une fois par processus et le
+  réutiliser. La mémoire tient donc les deux modèles d'alignement (occupation : NOT_TESTED).
 - **Aucun téléchargement ni mesure d'usage** : les modèles sont lus dans le cache
   local, et la télémétrie de `pyannote.audio`, active par défaut, est coupée.
 - **Changer une version, un modèle ou un réglage** (PR Renovate comprise) : passer à
@@ -149,7 +153,7 @@ say -v Thomas -o synthese.aiff "Texte de test…"   # ou espeak-ng ; jamais un r
 python3 -m content_factory.benchmark synthese.aiff --cout-horaire 0.05
 ```
 
-Le résultat JSON donne la durée de chargement, la durée de transcription (au total et
+Le résultat JSON donne la durée de chargement (tous les modèles), la durée de transcription (au total et
 par minute de média), le pic de mémoire et le coût par minute (`null` sans tarif).
 
 Mesures : **NOT_TESTED**. Ni WhisperX ni ses modèles n'ont été installés pour cette
@@ -224,6 +228,22 @@ Les identifiants produits par l'analyse (`analysis_<hex>`, `report_<hex>`,
 donc `text`, comme `report_id` et `analysis_id`. Seules des métadonnées sont
 stockées, jamais d'octets média.
 
+**Changement du contrat avec la parole (PLT-999)** : `text`, `speaker` et `words`
+deviennent obligatoires dans `Segment` (`analysis/v1`). Un document `Segment` produit
+avant ce changement n'est plus conforme. `schema.sql` ne crée que des bases neuves et
+aucune migration n'est fournie. Une base déjà créée demande, avant la mise à jour du code :
+
+```sql
+ALTER TABLE analysis_segments
+    ADD COLUMN text text, ADD COLUMN speaker text,
+    ADD COLUMN words jsonb NOT NULL DEFAULT '[]';
+ALTER TABLE analysis_segments ALTER COLUMN words DROP DEFAULT;
+```
+
+**Rétention** : `purge_deleted_assets()` vide `text`, `speaker` et `words` des segments
+de l'asset purgé et de ses dérivés directs ; les timecodes restent. Une analyse encore en cours pendant
+la purge peut publier son texte après elle : ce cas n'est pas couvert.
+
 ## Concurrence
 
 Un seul essai détient un job à la fois.
@@ -232,7 +252,8 @@ Un seul essai détient un job à la fois.
   lancement utilise `insert_if_absent`, une reprise utilise `update_if` (mise à
   jour conditionnelle). Le perdant reçoit `ConflictError`, ou le job déjà réussi.
 - **Jeton** : `attempts` ne fait que croître. Un essai écrit seulement si le job
-  est encore `running` avec son numéro d'essai.
+  est encore `running` avec son numéro d'essai. Une reprise exige aussi que `updated_at`
+  n'ait pas changé depuis sa lecture : elle ne prend pas un job renouvelé entre-temps.
 - **Publication tout ou rien** : rapport, segments et état `succeeded` sont
   écrits dans une seule transaction. Un essai en échec ou dépossédé ne publie
   rien ; il n'y a donc rien à compenser ni à effacer.

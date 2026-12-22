@@ -109,8 +109,8 @@ vérification. La clé de signature (`CF_SIGNING_SECRET`) doit faire au moins 32
 - `purge_temporaries()` : supprime les objets `tmp/` plus vieux que
   `CF_TEMP_RETENTION_HOURS` (24 h) et passe en `aborted` les sessions d'upload mortes ;
 - `purge_deleted_assets()` : supprime les octets des assets `deleted` plus vieux que
-  `CF_DELETED_ASSET_RETENTION_DAYS` (30 jours), marque les enfants `purged`, et **conserve**
-  SHA-256 et provenance.
+  `CF_DELETED_ASSET_RETENTION_DAYS` (30 jours), marque les enfants `purged`, efface
+  la parole transcrite de leurs segments d'analyse, et **conserve** SHA-256 et provenance.
 
 ## Import Immich
 

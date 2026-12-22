@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import shutil
 from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
@@ -87,6 +88,12 @@ def _modele_local(modele: Modele, *, aide: str = "") -> str:
             f"{aide}voir docs/pipeline-analyse.md") from exc
 
 
+def _exiger_ffmpeg() -> None:
+    """WhisperX décode l'audio avec le binaire ``ffmpeg`` du ``PATH``."""
+    if shutil.which("ffmpeg") is None:
+        raise DependencyMissing("binaire « ffmpeg » introuvable dans le PATH")
+
+
 def _exiger_punkt() -> None:
     """Sans ces données, WhisperX les téléchargerait pendant l'alignement."""
     try:
@@ -99,24 +106,29 @@ def _exiger_punkt() -> None:
 class WhisperXAnalyzer:
     """Transcrit la parole et aligne les mots ; désigne les locuteurs sur demande.
 
-    Dépendance, modèles et données sont vérifiés dès la construction : s'il en
-    manque un, aucun job n'est créé et aucune tentative n'est consommée.
+    Tout est vérifié et chargé dès la construction, modèles d'alignement de toutes
+    les langues compris : s'il manque un élément ou si un modèle est incomplet, aucun
+    job n'est créé et aucune tentative n'est consommée. ``analyze`` ne charge rien.
     """
 
     def __init__(self, *, diarisation: bool = False, threads: int = 4) -> None:
         self.version = "whisperx/v2" if diarisation else "whisperx/v1"
         self._whisperx = _charger_whisperx()
+        _exiger_ffmpeg()
         _exiger_punkt()
         parole = _modele_local(MODELE_PAROLE)
-        self._chemins_alignement = {langue: _modele_local(modele)
-                                    for langue, modele in MODELES_ALIGNEMENT.items()}
-        self._alignement: dict[str, tuple[Any, Any]] = {}
+        alignement = {langue: _modele_local(modele)
+                      for langue, modele in MODELES_ALIGNEMENT.items()}
         locuteurs = _modele_local(
             MODELE_DIARISATION, aide="diarisation non activée : ce modèle demande un compte "
             "Hugging Face, l'accord de son titulaire et un jeton ; ") if diarisation else None
         try:
             self._parole = self._whisperx.load_model(
                 parole, APPAREIL, compute_type=PRECISION, threads=threads, local_files_only=True)
+            self._alignement: dict[str, tuple[Any, Any]] = {
+                langue: self._whisperx.load_align_model(langue, APPAREIL, model_name=chemin,
+                                                        model_cache_only=True)
+                for langue, chemin in alignement.items()}
             self._diariser = importlib.import_module("whisperx.diarize").DiarizationPipeline(
                 model_name=locuteurs, device=APPAREIL) if locuteurs else None
         except (ImportError, OSError, RuntimeError, ValueError) as exc:
@@ -139,14 +151,10 @@ class WhisperXAnalyzer:
         return tuple(brouillon for brouillon in brouillons if brouillon is not None)
 
     def _modele_alignement(self, langue: str) -> tuple[Any, Any]:
-        """Modèle d'alignement de la langue détectée, chargé une seule fois."""
-        if langue not in self._chemins_alignement:
-            raise InvalidRequest(f"transcription : langue {langue!r} non prise en charge "
-                                 f"({', '.join(sorted(self._chemins_alignement))})")
+        """Modèle d'alignement de la langue détectée."""
         if langue not in self._alignement:
-            self._alignement[langue] = self._whisperx.load_align_model(
-                langue, APPAREIL, model_name=self._chemins_alignement[langue],
-                model_cache_only=True)
+            raise InvalidRequest(f"transcription : langue {langue!r} non prise en charge "
+                                 f"({', '.join(sorted(self._alignement))})")
         return self._alignement[langue]
 
 

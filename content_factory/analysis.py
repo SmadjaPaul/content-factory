@@ -332,27 +332,33 @@ class AnalysisService:
             if existant.state == "running":  # dernier essai interrompu (processus mort)
                 self._transition(existant, replace(
                     existant, state="failed", updated_at=maintenant,
-                    error=f"essai {existant.attempts} interrompu : délai dépassé"))
+                    error=f"essai {existant.attempts} interrompu : délai dépassé"),
+                    inchange=True)
             raise ConflictError(f"job {job_id} : nombre maximal de tentatives atteint "
                                 f"({existant.attempts}/{existant.max_attempts})")
         reserve = replace(existant, state="running", attempts=existant.attempts + 1, error=None,
                           updated_at=maintenant)
-        if not self._transition(existant, reserve):
+        if not self._transition(existant, reserve, inchange=True):
             raise ConflictError(f"job {job_id} : réservé par une autre exécution")
         return reserve, True
 
     def _transition(self, attendu: AnalysisJob, suivant: AnalysisJob, *,
-                    inserts: Iterable[tuple[str, Mapping[str, Any]]] = ()) -> bool:
+                    inserts: Iterable[tuple[str, Mapping[str, Any]]] = (),
+                    inchange: bool = False) -> bool:
         """Change le job s'il est encore dans l'état et à l'essai attendus (atomique).
 
         ``attempts`` ne fait que croître : le couple (état, essai) ne revient
         jamais à une valeur passée, une copie périmée est donc toujours refusée.
+        ``inchange`` exige aussi que la réservation n'ait pas été renouvelée depuis
+        la lecture : une reprise ne prend pas un job redevenu actif.
         """
+        exige = {"state": attendu.state, "attempts": attendu.attempts}
+        if inchange:
+            exige["updated_at"] = attendu.updated_at
         ligne = suivant.to_row()
         _assert_conforme("AnalysisJob", ligne)
         return self._store.update_if(
-            "analysis_jobs", attendu.id, values=ligne, inserts=tuple(inserts),
-            expected={"state": attendu.state, "attempts": attendu.attempts})
+            "analysis_jobs", attendu.id, values=ligne, inserts=tuple(inserts), expected=exige)
 
     @contextmanager
     def _bail_renouvele(self, job: AnalysisJob) -> Iterator[None]:

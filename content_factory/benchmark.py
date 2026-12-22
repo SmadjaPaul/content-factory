@@ -34,7 +34,11 @@ def pic_memoire_mio() -> float:
 def mesurer(audio: Path, *, media: Any, construire: Callable[[], Any],
             cout_horaire: Optional[float] = None,
             chrono: Callable[[], float] = time.perf_counter) -> dict[str, Any]:
-    """Transcrit ``audio`` une fois ; le coût exclut le chargement initial des modèles."""
+    """Transcrit ``audio`` une fois ; le coût exclut le chargement initial des modèles.
+
+    ``construire`` doit rendre un analyseur prêt : tout chargement différé jusqu'à
+    ``analyze`` serait compté dans la transcription.
+    """
     info = media.probe(audio)
     if info.duration_ms <= 0:
         raise InvalidRequest("benchmark : durée du média inconnue")

@@ -535,6 +535,28 @@ class TestConcurrence(AnalysisCase):
         self.assertEqual(0, perdant.calls)
         self.exiger_publie(essais=2)
 
+    def test_une_reprise_ne_prend_pas_un_job_renouvele_depuis_sa_lecture(self):
+        def verifier(version: str, max_attempts: int) -> None:
+            options = {"max_attempts": max_attempts}
+
+            def tenter_de_reprendre():
+                (job,) = self.store.list("analysis_jobs", analyzer_version=version)
+                self.clock.advance(60.0)
+                # Le détenteur renouvelle entre la lecture de la reprise et son écriture.
+                magasin = MagasinIntercale(self.store, "update_if", lambda: self.store.update(
+                    "analysis_jobs", job["id"], {"updated_at": self.clock()}))
+                concurrent = FakeSceneAnalyzer(self.PLANS, version=version)
+                with self.assertRaises(ConflictError):
+                    self.lancer(concurrent, self.service(magasin, **options))
+                self.assertEqual(0, concurrent.calls)
+
+            job = self.lancer(AnalyseurIntercale(self.PLANS, pendant=tenter_de_reprendre,
+                                                 version=version), self.service(**options))
+            self.assertEqual(("succeeded", 1), (job.state, job.attempts))
+
+        verifier("scenes/v1", 3)  # reprise
+        verifier("scenes/v2", 1)  # constat d'interruption du dernier essai
+
     def test_un_dernier_essai_interrompu_devient_un_echec_visible(self):
         class Arret(BaseException):
             """Mort du processus : aucun état d'échec n'est écrit."""
