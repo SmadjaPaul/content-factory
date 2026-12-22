@@ -3,7 +3,14 @@
 Essai du 22 décembre 2026, en conteneur Linux (4 cœurs, sans GPU). Médias synthétiques seulement.
 Protocole pour l'essai réel : [essai-editeurs-protocole-mac.md](essai-editeurs-protocole-mac.md).
 
-## Verdict
+> **Décision de Paul du 22/12/2026** (PRD-207, le soir, après cet essai) : **MakeMyClip est retenu**,
+> derrière un adaptateur remplaçable, avec **correction par messages**. HyperFrames fait l'habillage.
+> Pourquoi : cet essai conseillait OpenChatCut pour la correction à la souris, qui n'est plus le besoin ;
+> et OpenChatCut exige un onglet ouvert et 11 Go au rendu.
+> Le verdict ci-dessous et le protocole Mac (ordre des outils) sont donc dépassés. Les mesures restent valables.
+> L'isolation des utilisateurs par la plateforme reste une hypothèse NOT_TESTED.
+
+## Verdict (dépassé, voir la décision ci-dessus)
 
 **Aucun des deux pour un service partagé de 50 personnes.** Les deux sont des outils locaux, pour une
 personne, sans compte ni séparation des projets.
@@ -125,6 +132,21 @@ Le son de l'export 16:9 d'OpenChatCut correspond au montage voulu sur les 32 seg
 - L'agent était piloté par des scripts. La qualité des choix d'un agent autonome n'est pas mesurée.
 - Transcription d'OpenChatCut sans GPU. Un Mac, ou l'application de bureau, devrait être plus rapide.
 
+## Écarts constatés sur Mac (23/12/2026)
+
+Mac M1 à 8 Go. Relevés à l'installation des outils pour la V1 locale, hors de cet essai. MakeMyClip est au
+même commit (`c1873ff7`), HyperFrames à la même version (0.10.60).
+
+- **Horodatages Whisper** (whisper.cpp 1.9.6, modèle « small ») : sans détection de voix (VAD), jusqu'à
+  environ 2 s d'erreur après une pause. La VAD Silero corrige l'essentiel. Le premier mot après une pause
+  peut encore être daté avant elle, et un mot peut « avaler » la pause. Contrôler les coupes à l'écoute.
+- Whisper supprime les hésitations (« euh ») : on ne peut pas les couper par les mots.
+- `timeline check` n'a signalé aucune coupe sur les essais : il ne suffit pas à valider un montage.
+- **FFmpeg Homebrew** : la formule `ffmpeg` n'a ni `drawtext` ni `subtitles`. Installer `ffmpeg-full`
+  (keg-only) et vérifier que le `ffmpeg` du `PATH` est celui-là. `fabrique_jeu_essai.py` en a besoin.
+- Annulation : utiliser `clip timeline undo`. `clip undo` (journal de session) a retiré l'import d'un média.
+- `clip timeline remove` laisse aussi un trou, comme `trim`. `cut-words` et `silence` referment.
+
 ## Licence, sécurité et exploitation
 
 | Point | OpenChatCut | MakeMyClip |
@@ -191,7 +213,12 @@ ONNXRUNTIME_NODE_INSTALL=skip npm ci --registry=https://registry.npmjs.org/ --re
 pnpm install --frozen-lockfile && pnpm build
 ```
 
-## Décisions pour Paul
+## Décisions pour Paul (tranchées ou sans objet)
+
+Liste gardée telle qu'au moment de l'essai. Depuis la décision du 22/12 au soir :
+1 sans objet (MakeMyClip est retenu) ; 2 tranchée (plateforme à 3 personnes, puis 10 à 20, qui sépare
+les utilisateurs) ; 3 et 4 sans objet tant qu'OpenChatCut n'est pas utilisé. L'interface en anglais de
+MakeMyClip n'est pas jugée : la correction se fait par messages.
 
 1. Lancer l'essai réel sur Mac avec OpenChatCut ? Recommandation : oui, avec un seul créateur.
 2. Abandonner pour l'instant l'idée d'un service partagé à 50 ? Recommandation : oui. Il faudrait une

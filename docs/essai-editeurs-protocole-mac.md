@@ -3,6 +3,9 @@
 But : savoir si une personne non technicienne peut finir seule un vlog préparé par un agent.
 Les résultats de l'essai en conteneur sont dans [essai-editeurs.md](essai-editeurs.md).
 
+> Depuis la décision de Paul du 22/12/2026 (MakeMyClip, correction par messages), ce protocole de correction
+> à la souris et l'ordre « OpenChatCut d'abord » sont dépassés. Il n'a pas été déroulé.
+
 ## Avant la séance (opérateur technique, sans le créateur)
 
 1. Prendre 6 à 10 plans réels du téléphone, 5 minutes au total. Demander l'accord des personnes filmées.
