@@ -7,7 +7,10 @@ original et cloisonnés par workspace. Aucun WhisperX ni PySceneDetect ici.
 """
 
 import json
+import re
 import unittest
+from pathlib import Path
+from typing import Any
 
 from content_factory.analysis import (
     ANALYSIS_VERSION,
@@ -29,11 +32,63 @@ from .helpers import (
 
 PAYLOAD = b"rush-video-bytes" * 32
 
+SCHEMA = Path(__file__).resolve().parents[1] / "content_factory" / "schema.sql"
+CREATE_TABLE = re.compile(r"CREATE TABLE (\w+) \((.*?)\);", re.S)
+CONTRAINTES = ("UNIQUE", "PRIMARY", "FOREIGN", "CHECK", "CONSTRAINT")
+
 
 def conforme(definition: str, payload: dict) -> list[str]:
     """Valide un document contre une définition du schéma d'analyse versionné."""
     schema = load_schema("analysis.schema.json")
     return validate_instance(payload, {"$ref": f"#/$defs/{definition}"}, root=schema)
+
+
+def tables_sql() -> dict[str, dict[str, str]]:
+    """Tables du schéma SQL : nom de colonne et type déclaré."""
+    tables: dict[str, dict[str, str]] = {}
+    for nom, corps in CREATE_TABLE.findall(SCHEMA.read_text(encoding="utf-8")):
+        colonnes: dict[str, str] = {}
+        for partie in _parties(corps):
+            mots = partie.split()
+            if mots[0].upper() in CONTRAINTES:
+                continue
+            colonnes[mots[0]] = mots[1]
+        tables[nom] = colonnes
+    return tables
+
+
+def _parties(corps: str) -> list[str]:
+    """Découpe le corps d'une table sur les virgules de premier niveau."""
+    parties, niveau, courant = [], 0, ""
+    for caractere in corps:
+        if caractere == "(":
+            niveau += 1
+        elif caractere == ")":
+            niveau -= 1
+        if caractere == "," and niveau == 0:
+            parties.append(courant)
+            courant = ""
+        else:
+            courant += caractere
+    parties.append(courant)
+    return [partie.strip() for partie in parties if partie.strip()]
+
+
+def lignes_analyse() -> dict[str, dict[str, Any]]:
+    """Lignes écrites par le pipeline d'analyse, telles qu'elles sont persistées."""
+    rapport = TechnicalReport.from_media(
+        MediaInfo(duration_ms=300_000, codec="h264", width=1920, height=1080,
+                  fps=25.0, container="mov,mp4,m4a"),
+        workspace_id=WORKSPACE_A, asset_id="asset-a", original_asset_id="asset-a",
+        analyzer_version="ffprobe/v1", produced_at=EPOCH)
+    job = AnalysisJob(workspace_id=WORKSPACE_A, asset_id="asset-a",
+                      original_asset_id="asset-a", analyzer_version="ffprobe/v1")
+    segment = Segment(id="segment_" + "0" * 32, workspace_id=WORKSPACE_A,
+                      original_asset_id="asset-a", asset_id="asset-a",
+                      analysis_id="analysis_" + "0" * 32, analyzer_version="ffprobe/v1",
+                      start_ms=0, end_ms=1_000, source="scene")
+    return {"analysis_jobs": job.to_row(), "analysis_reports": rapport.to_row(),
+            "analysis_segments": segment.to_row()}
 
 
 class FakeSceneAnalyzer:
@@ -97,6 +152,36 @@ class TestContratAnalyse(unittest.TestCase):
             with self.subTest(champ=champ, valeur=valeur):
                 with self.assertRaises(InvalidRequest):
                     AnalysisJob(**{**defauts, champ: valeur})
+
+
+class TestSchemaSql(unittest.TestCase):
+    """Le schéma SQL décrit les tables et les colonnes écrites par le pipeline."""
+
+    def test_les_tables_d_analyse_sont_definies_dans_le_schema_sql(self):
+        tables = tables_sql()
+        for nom in ("analysis_jobs", "analysis_reports", "analysis_segments"):
+            with self.subTest(table=nom):
+                self.assertIn(nom, tables)
+
+    def test_les_colonnes_ecrites_sont_declenchees_dans_le_schema_sql(self):
+        tables = tables_sql()
+        for table, row in lignes_analyse().items():
+            with self.subTest(table=table):
+                self.assertEqual(set(row), set(tables[table]))
+
+    def test_les_identifiants_d_analyse_sont_de_type_text(self):
+        tables = tables_sql()
+        for nom in ("analysis_jobs", "analysis_reports", "analysis_segments"):
+            with self.subTest(table=nom):
+                self.assertEqual("text", tables[nom]["id"])
+        # Les identifiants produits par l'analyse ne sont pas des uuid.
+        self.assertEqual("text", tables["analysis_jobs"]["report_id"])
+        self.assertEqual("text", tables["analysis_segments"]["analysis_id"])
+
+    def test_le_job_d_analyse_est_unique_par_asset_et_par_version(self):
+        tables = CREATE_TABLE.findall(SCHEMA.read_text(encoding="utf-8"))
+        jobs = next(corps for nom, corps in tables if nom == "analysis_jobs")
+        self.assertIn("UNIQUE (workspace_id, asset_id, analyzer_version)", jobs)
 
 
 class AnalysisCase(StorageCase):

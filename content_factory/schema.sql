@@ -55,3 +55,39 @@ CREATE TABLE immich_imports (
     requested_by text NOT NULL, confirmed boolean NOT NULL DEFAULT false,
     status text NOT NULL, created_at double precision NOT NULL,
     completed_at double precision, error text);
+
+-- Analyse (PLT-996) : les identifiants produits par le pipeline (`analysis_<hex>`,
+-- `report_<hex>`, `segment_<hex>`) ne sont pas des uuid, d'où le type `text`.
+CREATE TABLE analysis_reports (
+    id text PRIMARY KEY,
+    workspace_id uuid NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
+    asset_id uuid NOT NULL REFERENCES assets (id) ON DELETE CASCADE,
+    original_asset_id uuid REFERENCES assets (id) ON DELETE SET NULL,
+    analyzer_version text NOT NULL,
+    schema_version text NOT NULL,
+    duration_ms bigint NOT NULL, codec text NOT NULL,
+    width integer NOT NULL, height integer NOT NULL,
+    fps double precision NOT NULL, container text NOT NULL,
+    produced_at double precision NOT NULL);
+
+CREATE TABLE analysis_jobs (
+    id text PRIMARY KEY,
+    workspace_id uuid NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
+    asset_id uuid NOT NULL REFERENCES assets (id) ON DELETE CASCADE,
+    original_asset_id uuid REFERENCES assets (id) ON DELETE SET NULL,
+    analyzer_version text NOT NULL,
+    state text NOT NULL CHECK (state IN ('pending', 'running', 'succeeded', 'failed')),
+    attempts integer NOT NULL DEFAULT 0, max_attempts integer NOT NULL DEFAULT 3,
+    error text, report_id text REFERENCES analysis_reports (id) ON DELETE SET NULL,
+    segment_count integer NOT NULL DEFAULT 0,
+    created_at double precision NOT NULL, updated_at double precision NOT NULL,
+    UNIQUE (workspace_id, asset_id, analyzer_version));
+
+CREATE TABLE analysis_segments (
+    id text PRIMARY KEY,
+    workspace_id uuid NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
+    asset_id uuid NOT NULL REFERENCES assets (id) ON DELETE CASCADE,
+    original_asset_id uuid REFERENCES assets (id) ON DELETE SET NULL,
+    analysis_id text NOT NULL REFERENCES analysis_jobs (id) ON DELETE CASCADE,
+    analyzer_version text NOT NULL,
+    start_ms bigint NOT NULL, end_ms bigint NOT NULL, source text NOT NULL);
