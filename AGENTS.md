@@ -19,7 +19,7 @@ Tickets : PRD-207 (POC vertical, coordonne les lots), PRD-208 (modèle de produc
 ## Commandes
 
 - Pile : Python 3.12, bibliothèque standard uniquement (aucune dépendance installée par le dépôt).
-- Tests : `python3 -m unittest discover -s tests -t .` (42 tests, bibliothèque standard uniquement, aucune dépendance à installer ; exécutés par le check `ci`).
+- Tests : `python3 -m unittest discover -s tests -t .` (bibliothèque standard uniquement, aucune dépendance à installer ; exécutés par le check `ci`).
 - Lint : aucun linter n'est disponible dans le pod ; le contrôle disponible est `python3 -m compileall -q content_factory tests`.
 
 ## Carte du dépôt
