@@ -54,8 +54,13 @@ humain (`workspace.settings`). Décision de Paul du 23/12/2026.
 * Dans les deux cas : un agent ne peut pas faire `approval.decide`, et une
   version dont la dernière décision est `rejected` ou `changes_requested` ne
   part pas.
-* Un refus visant une publication la bloque, ainsi que toute copie à
-  l'identique, tant que ce contenu exact n'est pas approuvé ensuite.
+* Un refus visant une publication bloque la même version, le même export, le
+  même compte (`integration_id`) et le même texte (espaces, casse et Unicode
+  NFKC ignorés), quels que soient la date, le mode et les réglages. Seule une
+  approbation ensuite du contenu exact (date et mode compris) lève le refus,
+  pour ce contenu.
+  Limite : un texte réellement réécrit (un mot, une ponctuation), un autre export
+  ou un autre compte est un nouveau contenu.
 
 ### Jamais deux envois
 

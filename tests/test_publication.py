@@ -273,6 +273,27 @@ class TestRelecture(Base):
         self.decision(b, "approved")
         self.publier(b)
 
+    def test_1_le_refus_ignore_date_et_mode_pas_l_approbation(self):
+        b = self.preparer(caption="Texte refusé")
+        self.decision(b, "rejected")
+        self.decision(self.preparer(caption="autre"), "approved")
+        for champs in ({"mode": "now"}, {"date": "2027-01-01T00:00:00Z"},
+                       {"caption": "  texte   REFUSÉ "}, {"caption": "Texte\u00a0refuse\u0301"},
+                       {"target": {"integration_id": "int-1", "settings": {"title": "autre"}}}):
+            with self.subTest(champs=champs):
+                copie = self.preparer(**{"caption": "Texte refusé", **champs})
+                self.refuse("depuis le refus", self.agent(), "publication.publish", self.charge(copie))
+        # Réécrit, ou destiné à un autre compte : nouveau contenu.
+        self.publier(self.preparer(caption="texte entièrement réécrit"))
+        self.publier(self.preparer(caption="Texte refusé", target={"integration_id": "int-2"}))
+        # Approuver une variante ne lève le refus que pour ce contenu exact.
+        now, date = self.preparer(caption="Texte refusé", mode="now"), self.preparer(
+            caption="Texte refusé", date="2027-01-01T00:00:00Z")
+        self.decision(now, "approved")
+        self.publier(now)
+        for publication in (b, date):
+            self.refuse("depuis le refus", "alice", "publication.publish", self.charge(publication))
+
     def test_2_le_rapprochement_n_adopte_que_le_post_de_cet_envoi(self):
         for mode, leurre in (
                 ("draft", post(DEBUT - 3600, publishDate=iso(DEBUT))),

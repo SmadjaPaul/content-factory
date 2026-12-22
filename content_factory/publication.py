@@ -15,6 +15,7 @@ import re
 import socket
 import ssl
 import threading
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -58,6 +59,13 @@ def empreinte_publication(publication: Mapping[str, Any]) -> str:
     return digest({champ: publication.get(champ) for champ in champs})
 
 
+def _cle_refus(publication: Mapping[str, Any]) -> tuple:
+    """Ce qu'un refus vise : version, export, compte et texte, sans date ni mode."""
+    texte = unicodedata.normalize("NFKC", texte_compare(publication.get("caption") or "")).casefold()
+    return (publication["edit_version_id"], publication.get("export_sha256"),
+            publication["target"].get("integration_id"), " ".join(texte.split()))
+
+
 def verifier_publication(state: Store, workspace_id: str, publication: Mapping[str, Any]) -> bool:
     """Refuse une publication interdite ; renvoie ``True`` si elle part sans approbation."""
     version_id = publication["edit_version_id"]
@@ -70,15 +78,17 @@ def verifier_publication(state: Store, workspace_id: str, publication: Mapping[s
                             f"ou à corriger ({decisions[-1]['decision']})")
     empreinte, approuve, refusee = empreinte_publication(publication), False, False
     for decision in decisions:
-        # Vise ce contenu : la publication, ou une copie à l'identique.
-        vise = decision.get("publication_id") == publication["id"] or decision.get("content_digest") == empreinte
-        exacte = decision.get("content_digest") == empreinte
+        visee = decision.get("publication_id")
         if decision["decision"] != "approved":
             approuve = False
-            refusee = refusee or vise
-        elif exacte:
+            # Le refus suit le contenu : une copie avec un autre mode ou une autre date reste refusée.
+            refuse = state.get("Publication", visee) if visee else None
+            refusee = refusee or visee == publication["id"] or (
+                refuse is not None and _cle_refus(refuse) == _cle_refus(publication))
+        elif decision.get("content_digest") == empreinte:
+            # L'approbation, elle, ne couvre que le contenu exact, date et mode compris.
             refusee = False
-            approuve = approuve or decision.get("publication_id") == publication["id"]
+            approuve = approuve or visee == publication["id"]
     if refusee:
         raise InvalidEntity(f"aucune approbation « approved » depuis le refus de la publication {publication['id']}")
     if not approuve and approbation_obligatoire(state, workspace_id):
