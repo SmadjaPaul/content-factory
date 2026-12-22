@@ -10,34 +10,14 @@ import json
 import unittest
 from pathlib import Path
 
-from content_factory.analysis import Segment
 from content_factory.commands import COMMAND_SPECS, REFERENCES, CommandBus
 from content_factory.entities import AuditLog, Store, make_entity, new_id, utcnow_iso
 from content_factory.errors import ConflictError
-from content_factory.proposals import EditorialService
 
 FIXTURES = Path(__file__).parent / "fixtures" / "v1"
 CHARGE = json.loads((FIXTURES / "commandes.json").read_text(encoding="utf-8"))
-BRIEF = json.loads((FIXTURES / "creator-brief-5min.json").read_text(encoding="utf-8"))
 DOCUMENT = json.loads((FIXTURES / "edit-document-5min.json").read_text(encoding="utf-8"))
 SHA = "a" * 64
-
-
-def segments_de(asset_id, *, workspace_id):
-    """Index de segments synthétique : une scène par asset."""
-    return [Segment(id=f"segment_{asset_id}", workspace_id=workspace_id, original_asset_id=asset_id,
-                    asset_id=asset_id, analysis_id="analysis_1", analyzer_version="scenes/v1",
-                    start_ms=0, end_ms=1000, source="scene")]
-
-
-def proposition(production_id, asset_id):
-    """Charge utile minimale de ``edit.proposal.submit``."""
-    return {"production_id": production_id, "brief": BRIEF, "asset_ids": [asset_id], "model": "fige/v1",
-            "plan": {"schema_version": "editorial-plan/v1", "synopsis": "essai", "cta": None,
-                     "excluded": [], "uncertainties": [],
-                     "cuts": [{"id": "cut-1", "role": "hook", "beat": "essai", "asset_id": asset_id,
-                               "segment_ids": [f"segment_{asset_id}"], "in_ms": 0, "out_ms": 1000,
-                               "reason": "seule scène"}]}}
 
 
 class TestIsolation(unittest.TestCase):
@@ -45,7 +25,6 @@ class TestIsolation(unittest.TestCase):
         self.state = Store()
         self.audit = AuditLog()
         self.bus = CommandBus(state=self.state, audit=self.audit)
-        EditorialService(self.bus, segments=segments_de)
         self.compteur = 0
         self.espaces = {nom: new_id("Workspace") for nom in ("a", "b", "c")}
         for nom, espace in self.espaces.items():
@@ -77,15 +56,13 @@ class TestIsolation(unittest.TestCase):
         for etape in ("ingest", "analysis", "edit"):
             self.ok(nom, "production.transition", {"production_id": production, "to_stage": etape})
         depot = self.ok(nom, "edit.version.commit", {"production_id": production, "document": DOCUMENT})
-        proposee = self.ok(nom, "edit.proposal.submit", proposition(production, asset))["proposal_id"]
         self.ok(nom, "production.transition", {"production_id": production, "to_stage": "review"})
         publication = self.ok(nom, "publication.enqueue", {
             **CHARGE["publication"], "production_id": production,
             "edit_version_id": depot["edit_version_id"]})["publication_id"]
         return {"production_id": production, "media_asset_id": asset, "task_id": tache,
                 "edit_sequence_id": depot["edit_sequence_id"], "edit_version_id": depot["edit_version_id"],
-                "publication_id": publication, "proposal_id": proposee, "parent_proposal_id": proposee,
-                "asset_ids": [asset]}
+                "publication_id": publication}
 
     def charges(self, refs):
         """Une charge utile par commande qui référence une entité existante."""
@@ -98,9 +75,6 @@ class TestIsolation(unittest.TestCase):
             "task.lease": {"task_id": refs["task_id"], "assignee": "agent-x"},
             "task.complete": {"task_id": refs["task_id"]},
             "edit.version.commit": {"production_id": production, "document": DOCUMENT},
-            "edit.proposal.submit": proposition(production, refs["media_asset_id"]),
-            "edit.proposal.decide": {"production_id": production, "proposal_id": refs["proposal_id"],
-                                     "decision": "rejected", "reason": "essai"},
             "review.comment.add": {"production_id": production, "edit_version_id": version, "body": "note"},
             "approval.decide": {"production_id": production, "edit_version_id": version, "decision": "approved"},
             "publication.enqueue": {**CHARGE["publication"], "production_id": production, "edit_version_id": version},
@@ -144,9 +118,6 @@ class TestIsolation(unittest.TestCase):
         chez_a, chez_b = self.refs["a"], self.refs["b"]
         cas = [
             ("edit.version.commit", {"document": DOCUMENT}, "edit_sequence_id"),
-            ("edit.proposal.submit", proposition(chez_a["production_id"], chez_a["media_asset_id"]), "parent_proposal_id"),
-            ("edit.proposal.submit", proposition(chez_a["production_id"], chez_a["media_asset_id"]), "asset_ids"),
-            ("edit.proposal.decide", {"decision": "rejected", "reason": "essai"}, "proposal_id"),
             ("review.comment.add", {"body": "note"}, "edit_version_id"),
             ("approval.decide", {"decision": "approved"}, "edit_version_id"),
             ("publication.enqueue", dict(CHARGE["publication"]), "edit_version_id"),

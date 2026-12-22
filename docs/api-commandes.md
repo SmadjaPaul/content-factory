@@ -42,11 +42,10 @@ inattendu ou un type incorrect est refusé avant toute exécution.
 
 Avant tout gestionnaire, le bus vérifie que chaque référence de la charge utile
 (`production_id`, `media_asset_id`, `task_id`, `edit_sequence_id`,
-`edit_version_id`, `publication_id`, `proposal_id`, `parent_proposal_id`) appartient au `workspace_id` de
+`edit_version_id`, `publication_id`) appartient au `workspace_id` de
 l'enveloppe et, si un `production_id` est fourni, à cette production. Une entité
 d'un autre workspace et une entité absente donnent le même refus. Preuve :
-`tests/test_isolation.py`, trois workspaces croisés deux à deux. Le gestionnaire de
-`edit.proposal.submit` applique la même règle à chaque élément de `asset_ids`.
+`tests/test_isolation.py`, trois workspaces croisés deux à deux.
 
 Hors de ce contrôle : les références **internes** au document de montage
 (`document.production_id`, `sources[].media_asset_id`, `object_ref`).
@@ -94,8 +93,6 @@ prochain numéro de version de la séquence) ; sinon `ConflictError`.
 | `task.lease` | `task_id`, `assignee` | prend la tâche en charge | `assignment_id`, `task_id`, `state` |
 | `task.complete` | `task_id`, `state?`, `output_refs?`, `error?` | termine la tâche | `task_id`, `state` |
 | `edit.version.commit` | `production_id`, `document`, `edit_sequence_id?` | dépose une `EditVersion` immuable (production en étape `edit`) | `edit_version_id`, `edit_sequence_id`, `version`, `digest` |
-| `edit.proposal.submit` | `production_id`, `brief`, `asset_ids`, `model`, `plan`, `parent_proposal_id?` | contrôle un plan éditorial et dépose une proposition, sans créer de version ([agent éditorial](agent-editorial.md)) | `proposal_id`, `status`, `uncertainty_count`, `change_count` |
-| `edit.proposal.decide` | `production_id`, `proposal_id`, `decision`, `reason?`, `instruction?`, `cut_ids?`, `evaluation?` | décision humaine ; `accepted` dépose une nouvelle `EditVersion` | `proposal_id`, `status`, et le résultat de `edit.version.commit` si acceptée |
 | `review.comment.add` | `production_id`, `edit_version_id`, `body`, `anchor?` | ajoute une remarque de revue | `review_comment_id`, `state` |
 | `approval.decide` | `production_id`, `edit_version_id`, `decision`, `reason?` | enregistre la décision humaine | `approval_id`, `decision` |
 | `publication.enqueue` | `production_id`, `edit_version_id`, `target`, `caption?` | prépare la diffusion | `publication_id`, `state` |

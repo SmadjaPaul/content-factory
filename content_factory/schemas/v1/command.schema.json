@@ -1,8 +1,8 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://content-factory.local/schemas/v1/command.schema.json", "title": "Content Factory — enveloppe de commande (v1)", "description": "Enveloppe de commande de l'API idempotente utilisée par Hermes (orchestrateur) et les workers.", "x-schema-version": "1.1.0",
+  "$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://content-factory.local/schemas/v1/command.schema.json", "title": "Content Factory — enveloppe de commande (v1)", "description": "Enveloppe de commande de l'API idempotente utilisée par Hermes (orchestrateur) et les workers.", "x-schema-version": "1.0.0",
   "type": "object", "additionalProperties": false, "required": ["id", "kind", "idempotency_key", "actor", "workspace_id", "payload", "created_at"],
   "properties": {
-    "id": {"type": "string", "pattern": "^cmd_[0-9a-f]{32}$"}, "kind": {"enum": ["production.create", "production.transition", "media.register", "rendition.register", "task.enqueue", "task.lease", "task.complete", "edit.version.commit", "edit.proposal.submit", "edit.proposal.decide", "review.comment.add", "approval.decide", "publication.enqueue", "publication.publish"]},
+    "id": {"type": "string", "pattern": "^cmd_[0-9a-f]{32}$"}, "kind": {"enum": ["production.create", "production.transition", "media.register", "rendition.register", "task.enqueue", "task.lease", "task.complete", "edit.version.commit", "review.comment.add", "approval.decide", "publication.enqueue", "publication.publish"]},
     "idempotency_key": {"type": "string", "minLength": 1}, "actor": {"type": "string", "minLength": 1}, "workspace_id": {"type": "string", "pattern": "^ws_[0-9a-f]{32}$"}, "payload": {"type": "object"}, "expected_version": {"type": "integer", "minimum": 1}, "created_at": {"type": "string", "format": "date-time"}
   }
 }
