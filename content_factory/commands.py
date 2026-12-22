@@ -32,6 +32,13 @@ from .errors import (
 )
 from .identity import AgentPrincipal, HumanPrincipal, Principal
 from .lifecycle import transition_production
+from .publication import (
+    MODES,
+    approbation_obligatoire,
+    empreinte_publication,
+    verifier_publication,
+    verifier_texte,
+)
 from .schema import load_schema, validate_instance
 
 Handler = Callable[["CommandBus", Mapping[str, Any], str], Mapping[str, Any]]
@@ -62,9 +69,12 @@ COMMAND_SPECS: dict[str, CommandSpec] = {
         CommandSpec("task.complete", frozenset({"owner", "editor"}), ("task_id",), ("state", "output_refs", "error")),
         CommandSpec("edit.version.commit", frozenset({"owner", "editor"}), ("production_id", "document"), ("edit_sequence_id",)),
         CommandSpec("review.comment.add", frozenset({"owner", "editor", "reviewer"}), ("production_id", "edit_version_id", "body"), ("anchor",)),
-        CommandSpec("approval.decide", frozenset({"owner", "reviewer"}), ("production_id", "edit_version_id", "decision"), ("reason",), human_only=True),
-        CommandSpec("publication.enqueue", frozenset({"owner", "publisher"}), ("production_id", "edit_version_id", "target"), ("caption",)),
-        CommandSpec("publication.publish", frozenset({"owner", "publisher"}), ("production_id",), ("publication_id", "edit_version_id", "external_post_id"), human_only=True),
+        CommandSpec("approval.decide", frozenset({"owner", "reviewer"}), ("production_id", "edit_version_id", "decision"), ("reason", "publication_id"), human_only=True),
+        CommandSpec("publication.enqueue", frozenset({"owner", "publisher"}), ("production_id", "edit_version_id", "target"), ("caption", "export_sha256", "date", "mode")),
+        # Ouverte à un agent délégué, sauf si le workspace impose l'approbation (_delegated_role).
+        CommandSpec("publication.publish", frozenset({"owner", "publisher"}), ("production_id",), ("publication_id", "edit_version_id")),
+        CommandSpec("publication.debloquer", frozenset({"owner", "publisher"}), ("production_id", "publication_id"), human_only=True),
+        CommandSpec("workspace.settings", frozenset({"owner"}), ("approbation_publication",), human_only=True),
         CommandSpec("delegation.grant", frozenset({"owner", "editor", "reviewer", "publisher"}), ("agent", "permissions", "expires_at"), human_only=True),
         CommandSpec("delegation.revoke", frozenset({"owner", "editor", "reviewer", "publisher"}), ("delegation_id",), human_only=True),
     )
@@ -169,6 +179,8 @@ class CommandBus:
             trace["error"] = erreur
         if isinstance(principal, AgentPrincipal):
             trace["delegation_id"] = principal.delegation_id or None
+        if "sans_approbation" in payload:
+            trace["sans_approbation"] = payload["sans_approbation"]
         journal = self.audit if self._belongs(enveloppe["workspace_id"], principal) else self.denied
         # Charge non validée : un identifiant non textuel ne doit pas faire échouer l'audit.
         production_id = enveloppe["payload"].get("production_id")
@@ -210,7 +222,8 @@ class CommandBus:
         """
         kind = enveloppe["kind"]
         if COMMAND_SPECS[kind].human_only or (
-                kind == "production.transition" and enveloppe["payload"].get("to_stage") in ("approved", "published")):
+                kind == "production.transition" and enveloppe["payload"].get("to_stage") in ("approved", "published")) or (
+                kind == "publication.publish" and approbation_obligatoire(self.state, enveloppe["workspace_id"])):
             raise PermissionDenied(f"{kind!r} est une décision humaine : refusée à un agent")
         delegation = self._delegation(enveloppe["workspace_id"], agent)
         # Même refus pour une délégation absente, d'un autre agent ou d'un autre workspace.
@@ -400,13 +413,6 @@ CREATIONS: dict[str, tuple] = {
         "production_id": "production_id", "edit_version_id": "edit_version_id",
         "author": lambda e: e["actor"], "body": "body", "anchor": "anchor",
         "created_at": _now}, {"state": "open"}),
-    "approval.decide": ("Approval", "approval_id", {
-        "production_id": "production_id", "edit_version_id": "edit_version_id",
-        "subject": lambda e: e["actor"], "decision": "decision", "reason": "reason",
-        "decided_at": _now}, {}),
-    "publication.enqueue": ("Publication", "publication_id", {
-        "production_id": "production_id", "edit_version_id": "edit_version_id",
-        "target": "target", "caption": "caption"}, {"state": "draft"}),
 }
 
 
@@ -417,7 +423,11 @@ def _register_default_handlers(bus: CommandBus) -> None:
     bus.register("task.lease", _handle_task_lease)
     bus.register("task.complete", _handle_task_complete)
     bus.register("edit.version.commit", _handle_edit_version_commit)
+    bus.register("approval.decide", _handle_approval_decide)
+    bus.register("publication.enqueue", _handle_publication_enqueue)
     bus.register("publication.publish", _handle_publication_publish)
+    bus.register("publication.debloquer", _handle_publication_debloquer)
+    bus.register("workspace.settings", _handle_workspace_settings)
     bus.register("delegation.grant", _handle_delegation_grant)
     bus.register("delegation.revoke", _handle_delegation_revoke)
 
@@ -548,37 +558,87 @@ def _default_sequence(bus: CommandBus, production: Mapping[str, Any]) -> dict[st
     return sequence
 
 
+def _handle_approval_decide(bus: CommandBus, enveloppe: Mapping[str, Any], role: str) -> Mapping[str, Any]:
+    """Décision humaine ; avec ``publication_id``, elle couvre son contenu exact."""
+    payload = enveloppe["payload"]
+    _require(COMMAND_SPECS["approval.decide"], payload)
+    champs = {c: payload[c] for c in ("production_id", "edit_version_id", "decision", "reason") if c in payload}
+    if payload.get("publication_id"):
+        publication = bus.state.get("Publication", str(payload["publication_id"]))
+        if publication["edit_version_id"] != payload["edit_version_id"]:
+            raise InvalidEntity(f"la publication {publication['id']} ne porte pas sur la version {payload['edit_version_id']}")
+        champs.update(publication_id=publication["id"], content_digest=empreinte_publication(publication))
+    approval = make_entity("Approval", id=new_id("Approval"), subject=enveloppe["actor"],
+                           decided_at=utcnow_iso(), **champs)
+    bus.state.put("Approval", approval)
+    return {"approval_id": approval["id"]}
+
+
+def _handle_publication_enqueue(bus: CommandBus, enveloppe: Mapping[str, Any], role: str) -> Mapping[str, Any]:
+    payload = enveloppe["payload"]
+    _require(COMMAND_SPECS["publication.enqueue"], payload)
+    mode, date = payload.get("mode", "draft"), payload.get("date")
+    if mode not in MODES:
+        raise InvalidEntity(f"mode invalide: {mode!r}, attendu {list(MODES)}")
+    if date is not None:
+        _timestamp(date)
+    elif mode == "schedule":
+        raise InvalidEntity("publication.enqueue: date obligatoire pour le mode schedule")
+    verifier_texte(str(payload.get("caption") or ""))
+    publication = make_entity("Publication", id=new_id("Publication"), state="draft", mode=mode,
+                              **{c: v for c, v in payload.items() if c != "mode"})
+    bus.state.put("Publication", publication)
+    return {"publication_id": publication["id"]}
+
+
 def _handle_publication_publish(bus: CommandBus, enveloppe: Mapping[str, Any], role: str) -> Mapping[str, Any]:
+    """Met en file ; l'envoi est fait par :class:`~content_factory.publication.Livreur`."""
     payload = enveloppe["payload"]
     _require(COMMAND_SPECS["publication.publish"], payload)
     production = _production(bus, str(payload["production_id"]))
-    if production["stage"] != "approved":
-        raise ConflictError(f"production {production['id']} en étape {production['stage']!r} : "
-                            "la publication exige une production approuvée")
-    version_id = payload.get("edit_version_id")
-    publication = None
-    if payload.get("publication_id"):
-        publication = bus.state.get("Publication", str(payload["publication_id"]))
-        if publication is None:
-            raise InvalidEntity(f"publication inconnue: {payload['publication_id']!r}")
-        if version_id and version_id != publication["edit_version_id"]:
-            raise InvalidEntity(f"la publication {publication['id']} ne porte pas sur la version {version_id}")
-        version_id = publication["edit_version_id"]
-    if not version_id:
-        raise InvalidEntity("publication.publish: edit_version_id ou publication_id obligatoire")
-    courantes = {s.get("current_version_id") for s in bus.state.find("EditSequence", production_id=production["id"])}
-    if str(version_id) not in courantes:
-        raise InvalidEntity(f"aucune approbation utilisable : la version {version_id} n'est plus la version courante")
-    _require_current_approval(bus.state, production)
-    if publication is None:
+    obligatoire = approbation_obligatoire(bus.state, enveloppe["workspace_id"])
+    if production["stage"] not in (("approved",) if obligatoire else ("edit", "review", "approved")):
+        raise ConflictError(f"production {production['id']} en étape {production['stage']!r} : publication impossible"
+                            + (" (production approuvée exigée)" if obligatoire else ""))
+    if not payload.get("publication_id"):
         raise InvalidEntity("publication.publish: publication_id obligatoire")
-    published = dict(publication, state="published", external_post_id=payload.get("external_post_id"),
-                     published_at=utcnow_iso())
-    bus.state.put("Publication", published)
-    # La publication courante clôt le cycle de vie de la production.
-    bus.state.put("Production", transition_production(production, "published", role=role))
-    return {"publication_id": published["id"], "state": published["state"],
-            "external_post_id": published["external_post_id"]}
+    publication = bus.state.get("Publication", str(payload["publication_id"]))
+    if publication is None:
+        raise InvalidEntity(f"publication inconnue: {payload['publication_id']!r}")
+    if payload.get("edit_version_id") not in (None, publication["edit_version_id"]):
+        raise InvalidEntity(f"la publication {publication['id']} ne porte pas sur la version {payload['edit_version_id']}")
+    if publication["state"] not in ("draft", "failed"):
+        raise ConflictError(f"publication {publication['id']} déjà en état {publication['state']!r}")
+    sans_approbation = verifier_publication(bus.state, enveloppe["workspace_id"], publication)
+    if obligatoire:
+        _require_current_approval(bus.state, production)
+    bus.state.put("Publication", dict(publication, state="queued", sans_approbation=sans_approbation,
+                                      attempts=0, error=None))
+    return {"publication_id": publication["id"], "state": "queued", "sans_approbation": sans_approbation}
+
+
+def _handle_publication_debloquer(bus: CommandBus, enveloppe: Mapping[str, Any], role: str) -> Mapping[str, Any]:
+    """Un humain atteste que Postiz n'a rien créé : la publication peut être relancée."""
+    payload = enveloppe["payload"]
+    _require(COMMAND_SPECS["publication.debloquer"], payload)
+    publication = bus.state.get("Publication", str(payload["publication_id"]))
+    if publication["state"] not in ("sending", "uncertain"):
+        raise ConflictError(f"publication {publication['id']} en état {publication['state']!r} : rien à débloquer")
+    bus.state.put("Publication", dict(publication, state="failed", error="débloquée après vérification humaine"))
+    return {"publication_id": publication["id"], "state": "failed"}
+
+
+def _handle_workspace_settings(bus: CommandBus, enveloppe: Mapping[str, Any], role: str) -> Mapping[str, Any]:
+    payload = enveloppe["payload"]
+    _require(COMMAND_SPECS["workspace.settings"], payload)
+    workspace = bus.state.get("Workspace", enveloppe["workspace_id"])
+    if workspace is None:
+        raise InvalidEntity(f"workspace non enregistré: {enveloppe['workspace_id']}")
+    valeur = payload["approbation_publication"]
+    if valeur not in ("facultative", "obligatoire"):
+        raise InvalidEntity("approbation_publication : facultative ou obligatoire")
+    bus.state.put("Workspace", dict(workspace, approbation_publication=valeur))
+    return {"workspace_id": workspace["id"], "approbation_publication": valeur}
 
 
 def _handle_delegation_grant(bus: CommandBus, enveloppe: Mapping[str, Any], role: str) -> Mapping[str, Any]:

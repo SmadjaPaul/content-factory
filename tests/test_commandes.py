@@ -143,6 +143,8 @@ class TestCommandes(unittest.TestCase):
         self.avancer(production_id, "ingest", "analysis", "edit")
         version_id = self.version(production_id)
         self.avancer(production_id, "review")
+        self.state.put("Workspace", make_entity("Workspace", id=WORKSPACE, name="atelier", slug="atelier",
+                                                created_at=utcnow_iso(), approbation_publication="obligatoire"))
         # Étape forcée en base : la publication vérifie elle-même l'approbation.
         self.state.put("Production", dict(self.state.get("Production", production_id), stage="approved"))
         publication = self.executer("publication.enqueue", {**CHARGE["publication"], "production_id": production_id, "edit_version_id": version_id})
@@ -155,9 +157,11 @@ class TestCommandes(unittest.TestCase):
         self.avancer(production_id, "ingest", "analysis", "edit")
         version_id = self.version(production_id)
         self.avancer(production_id, "review")
-        self.executer("approval.decide", {**CHARGE["approval"], "production_id": production_id, "edit_version_id": version_id}, sujet="carol")
-        self.avancer(production_id, "approved")
         publication = self.executer("publication.enqueue", {**CHARGE["publication"], "production_id": production_id, "edit_version_id": version_id})
+        self.executer("approval.decide", {**CHARGE["approval"], "production_id": production_id, "edit_version_id": version_id,
+                                          "publication_id": publication.result["publication_id"]}, sujet="carol")
+        self.avancer(production_id, "approved")
         self.executer("publication.publish", {"production_id": production_id, "publication_id": publication.result["publication_id"]}, sujet="dave")
-        self.assertEqual("published", self.state.get("Production", production_id)["stage"])
-        self.assertEqual("published", self.state.get("Publication", publication.result["publication_id"])["state"])
+        # La commande met en file ; seul le livreur publie (test_publication.py).
+        self.assertEqual("approved", self.state.get("Production", production_id)["stage"])
+        self.assertEqual("queued", self.state.get("Publication", publication.result["publication_id"])["state"])

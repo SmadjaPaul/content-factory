@@ -116,8 +116,10 @@ Pour `production.transition`, la matrice ci-dessus autorise l'appel ; le rôle
 
 **Séparation des pouvoirs.** L'agent éditorial (`editor`) peut fabriquer un
 montage et le soumettre en revue, mais il ne peut ni l'approuver ni le
-publier : une approbation humaine explicite (`Approval.decision = approved`
-sur la version concernée) est exigée par le code avant toute publication.
+l'approuver. Il ne peut le publier que sous une délégation portant
+`publication.publish`, et seulement si le workspace n'impose pas
+l'approbation (`approbation_publication`, décision de Paul du 23/12/2026 ;
+[publication Postiz](publication-postiz.md)).
 
 ---
 
