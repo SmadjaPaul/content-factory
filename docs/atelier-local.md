@@ -55,5 +55,6 @@ Une instance porte un principal et un workspace (déduit, ou `workspace_id=`).
   production, et `exporter` au même format réutilise ce fichier.
 - Un processus tué pendant un rendu laisse sa tâche en `pending` (et parfois un
   fichier `.tmp-…`) ; le rendu suivant repart normalement.
+- `exporter` ne transmet pas de cadrage au moteur : le 9:16 est recadré au centre.
 - Après le premier montage, on ne peut plus importer de média.
 - Les chemins des rendus sont locaux ; rien n'est servi par réseau.
