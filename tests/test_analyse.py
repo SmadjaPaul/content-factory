@@ -236,6 +236,21 @@ class TestSchemaSql(unittest.TestCase):
         jobs = next(corps for nom, corps in tables if nom == "analysis_jobs")
         self.assertIn("UNIQUE (workspace_id, asset_id, analyzer_version)", jobs)
 
+    def test_la_migration_garde_le_defaut_de_words_jusqu_au_deploiement(self):
+        doc = (SCHEMA.parents[1] / "docs" / "pipeline-analyse.md").read_text(encoding="utf-8")
+        etapes = re.findall(r"\*\*(Avant|Après)\*\* le déploiement.*?```sql\n(.*?)```", doc, re.S)
+        self.assertEqual(["Avant", "Après"], [moment for moment, _ in etapes])
+        self.assertEqual(2, doc.count("```sql"))
+        (_, avant), (_, apres) = etapes
+        # L'ancien code insère sans `words` : le défaut doit exister tant qu'il tourne.
+        self.assertRegex(avant, r"ADD COLUMN words jsonb NOT NULL DEFAULT '\[\]'")
+        self.assertNotIn("DROP", avant)
+        self.assertRegex(apres, r"ALTER COLUMN words DROP DEFAULT;")
+        # Colonnes et types ajoutés : ceux que `schema.sql` déclare pour la parole.
+        ajoutees = dict(re.findall(r"ADD COLUMN (\w+) (\w+)", avant))
+        self.assertEqual({"text": "text", "speaker": "text", "words": "jsonb"}, ajoutees)
+        self.assertLessEqual(ajoutees.items(), tables_sql()["analysis_segments"].items())
+
 
 class AnalysisCase(StorageCase):
     """Base des tests d'analyse : ingestion réelle sur magasin mémoire."""
