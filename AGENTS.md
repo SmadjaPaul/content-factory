@@ -26,7 +26,7 @@ Tickets : PRD-207 (POC vertical, coordonne les lots), PRD-208 (modèle de produc
 
 - `content_factory/` : domaine métier (ports et adaptateurs : stockage objet, métadonnées, média, Immich, rétention) et contrats (entités, cycle de vie, contrat de montage, commandes idempotentes) ; schémas versionnés dans `content_factory/schemas/v1/`.
 - `tests/` : tests `unittest` (ingestion, fondation, import Immich) et fixtures de référence (vidéo de 5 minutes).
-- `docs/` : contrat d'ingestion média (PLT-870), modèle de production, contrat de montage (décision JSON vs OTIO, mapping MakeMyClip et HyperFrames), API de commandes, fixtures.
+- `docs/` : contrat d'ingestion média (PLT-870), modèle de production, contrat de montage (décision JSON vs OTIO, mapping MakeMyClip et HyperFrames), API de commandes, correction par messages (PRD-209), fixtures.
 
 ## Règles propres au dépôt
 
