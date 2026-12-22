@@ -1,5 +1,7 @@
 """Fakes et fabriques partagés par les tests."""
 
+import hashlib
+import json
 import tempfile
 import unittest
 import uuid
@@ -123,6 +125,23 @@ def make_ingestion(store: MemoryMetadataStore, objects: LocalObjectStore,
     return IngestionService(store=store, objects=objects, media=media,
                             authz=authz or AccessControl(store), settings=settings,
                             clock=clock or Clock())
+
+
+def montage(state: Any, workspace_id: str, production_id: str, document: Mapping[str, Any]) -> dict[str, Any]:
+    """Copie d'un document de montage rattachée à une production, sources enregistrées.
+
+    Les identifiants d'assets dérivent du workspace : deux appels donnent le
+    même document, et deux workspaces n'ont aucun asset commun.
+    """
+    copie = json.loads(json.dumps(document))
+    copie["production_id"] = production_id
+    for source in copie["sources"]:
+        origine = f"{workspace_id}/{source['media_asset_id']}"
+        source["media_asset_id"] = "asset_" + hashlib.sha256(origine.encode()).hexdigest()[:32]
+        source["object_ref"]["key"] = f"originals/{workspace_id}/{source['id']}"
+        state.put("MediaAsset", {"id": source["media_asset_id"], "workspace_id": workspace_id,
+                                 "object_ref": dict(source["object_ref"])})
+    return copie
 
 
 def chunks(payload: bytes, size: int) -> list[bytes]:

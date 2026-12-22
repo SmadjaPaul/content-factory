@@ -8,11 +8,14 @@ et mesure le temps de rendu, le CPU/RAM et le coût par minute.
 
 import hashlib
 import json
+import signal
+import subprocess
 import sys
 import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 from content_factory.canonical import digest
 from content_factory.errors import ConflictError, InvalidRequest, NotFound
@@ -27,6 +30,7 @@ from content_factory.render import (
     RenderMetrics,
     RenderService,
     RenderWorker,
+    _cli_fps,
 )
 from content_factory.storage import LocalObjectStore
 
@@ -472,6 +476,106 @@ class TestWorkerDeRendu(unittest.TestCase):
             lent.chmod(0o755)
             with self.assertRaises(InvalidRequest):
                 HyperFramesRenderer(binary=str(lent), timeout_seconds=0.3)(composition, "9:16")
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX seulement")
+    def test_le_renderer_appelle_le_cli_avec_ses_vraies_options(self):
+        with TemporaryDirectory() as dossier:
+            racine = Path(dossier)
+            binaire = racine / "faux-hyperframes"
+            binaire.write_text(
+                "#!/bin/sh\n"
+                f"printf '%s\\n' \"$@\" > {dossier}/args\n"
+                f"printf '%s' \"$HYPERFRAMES_NO_TELEMETRY$DO_NOT_TRACK$HYPERFRAMES_NO_UPDATE_CHECK"
+                f"$HYPERFRAMES_NO_AUTO_INSTALL$HYPERFRAMES_SKIP_SKILLS\" > {dossier}/telemetrie\n"
+                f"printf '%s' \"$TMPDIR\" > {dossier}/tmpdir\n"
+                f"cp -r \"$2\" {dossier}/projet\n"
+                "printf mp4 > \"$4\"\n", encoding="utf-8")
+            binaire.chmod(0o755)
+            (racine / "original.mov").write_bytes(b"rush")
+            (racine / "rush.mov").symlink_to("original.mov")
+            url = URLS["src-cam-a"] + "?a=1&b=2"
+            composition = build_composition(self.document, style_par_defaut(), ratio="16:9",
+                                            media_urls={**URLS, "src-cam-a": url})
+            octets = HyperFramesRenderer(binary=str(binaire),
+                                         media_files={url: racine / "rush.mov"})(composition, "16:9")
+            self.assertEqual(b"mp4", octets)
+            args = (racine / "args").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(["render", "--output", "--fps", "30", "--workers", "1", "--quiet"],
+                             args[:1] + args[2:3] + args[4:])
+            self.assertEqual("11111", (racine / "telemetrie").read_text(encoding="utf-8"))
+            temporaire = Path((racine / "tmpdir").read_text(encoding="utf-8"))
+            self.assertIn("hyperframes-", str(temporaire))
+            self.assertFalse(temporaire.exists())
+            page = (racine / "projet" / "index.html").read_text(encoding="utf-8")
+            self.assertIn(' src="media-0.mov"', page)
+            self.assertNotIn("src-cam-a.mov", page)
+            self.assertEqual(b"rush", (racine / "projet" / "media-0.mov").read_bytes())
+            self.assertEqual(1, (racine / "original.mov").stat().st_nlink)
+            # Chaque police nommée a son @font-face local : le CLI ne cherche rien en ligne.
+            for nom in ("Inter", "Helvetica Neue", "Arial"):
+                self.assertIn(f'@font-face {{ font-family: "{nom}"; src: local("{nom}")', page)
+            self.assertNotIn('font-family: "sans-serif"', page)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX seulement")
+    def test_le_delai_arrete_aussi_les_processus_enfants(self):
+        with TemporaryDirectory() as dossier:
+            temoin = Path(dossier) / "enfant-vivant"
+            binaire = Path(dossier) / "lent"
+            binaire.write_text(f"#!/bin/sh\n(sleep 1; touch {temoin}) &\nwait\n", encoding="utf-8")
+            binaire.chmod(0o755)
+            composition = build_composition(self.document, style_par_defaut(), media_urls=URLS)
+            with self.assertRaisesRegex(InvalidRequest, "dépassé"):
+                HyperFramesRenderer(binary=str(binaire), timeout_seconds=0.3)(composition, "9:16")
+            time.sleep(1.2)
+            self.assertFalse(temoin.exists())
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX seulement")
+    def test_une_interruption_arrete_aussi_le_moteur(self):
+        with TemporaryDirectory() as dossier:
+            temoin = Path(dossier) / "enfant-vivant"
+            binaire = Path(dossier) / "lent"
+            binaire.write_text(f"#!/bin/sh\n(sleep 1; touch {temoin}) &\nwait\n", encoding="utf-8")
+            binaire.chmod(0o755)
+            composition = build_composition(self.document, style_par_defaut(), media_urls=URLS)
+            attendre = time.sleep
+
+            def interrompre(_):
+                attendre(0.2)  # laisser le CLI lancer son enfant
+                raise KeyboardInterrupt
+
+            with mock.patch("content_factory.render.time.sleep", interrompre):
+                with self.assertRaises(KeyboardInterrupt):
+                    HyperFramesRenderer(binary=str(binaire))(composition, "9:16")
+            time.sleep(1.2)
+            self.assertFalse(temoin.exists())
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX seulement")
+    def test_sigterm_arrete_aussi_le_moteur(self):
+        with TemporaryDirectory() as dossier:
+            temoin, pret = Path(dossier) / "enfant-vivant", Path(dossier) / "pret"
+            binaire = Path(dossier) / "lent"
+            binaire.write_text(f"#!/bin/sh\n(sleep 2; touch {temoin}) &\ntouch {pret}\nwait\n",
+                               encoding="utf-8")
+            binaire.chmod(0o755)
+            worker = subprocess.Popen([sys.executable, "-c", (
+                "from tests.test_render import *\n"
+                f"c = build_composition(fixture('edit-document'), style_par_defaut(), media_urls=URLS)\n"
+                f"HyperFramesRenderer(binary={str(binaire)!r})(c, '9:16')\n")],
+                cwd=Path(__file__).parent.parent)
+            limite = time.monotonic() + 20
+            while not pret.exists() and time.monotonic() < limite:
+                time.sleep(0.05)
+            worker.terminate()
+            self.assertEqual(128 + signal.SIGTERM, worker.wait(10))
+            time.sleep(2.2)
+            self.assertFalse(temoin.exists())
+
+    def test_la_cadence_est_au_format_du_cli(self):
+        for fps, attendu in ((30.0, "30"), (29.97, "30000/1001"), (23.976, "24000/1001"), (59.94, "60000/1001")):
+            with self.subTest(fps=fps):
+                self.assertEqual(attendu, _cli_fps(fps))
+        with self.assertRaises(InvalidRequest):
+            _cli_fps(27.3)
 
     def test_un_job_termine_n_est_ni_annule_ni_echoue(self):
         job = self._job()

@@ -326,5 +326,29 @@ class TestScene(unittest.TestCase):
                                   "config": scène.config}), scène.digest)
 
 
+class TestContratDuMoteur(unittest.TestCase):
+    """Attributs sans lesquels HyperFrames ignore le cadre, les médias ou l'horloge."""
+
+    def composition(self, ratio):
+        document = json.loads((FIXTURES / "edit-document-5min.json").read_text(encoding="utf-8"))
+        return build_composition(document, style_par_defaut(), media_urls=URLS, ratio=ratio)
+
+    def test_la_racine_declare_resolution_et_duree(self):
+        for ratio, largeur, hauteur in (("16:9", 1920, 1080), ("9:16", 1080, 1920)):
+            with self.subTest(ratio=ratio):
+                self.assertIn(f'data-composition-id="main" data-no-timeline data-start="0" data-duration="300"'
+                              f' data-width="{largeur}" data-height="{hauteur}"', self.composition(ratio).html)
+
+    def test_les_medias_sont_cales_en_secondes(self):
+        page = self.composition("9:16").html
+        self.assertRegex(page, r'<video id="video-clip-2"[^>]* data-start="128" data-duration="124.4" data-media-start="1.2"')
+        # -1,5 dB et -18 dB, en gain linéaire.
+        self.assertRegex(page, r'<audio id="audio-clip-a2"[^>]* data-volume="0.841395" data-fade-in="0.1" data-fade-out="0.2"')
+        self.assertRegex(page, r'<audio id="music-bed"[^>]* data-volume="0.125893"')
+
+    def test_l_horloge_du_moteur_pilote_la_composition(self):
+        self.assertIn('addEventListener("hf-seek"', self.composition("9:16").js)
+
+
 if __name__ == "__main__":
     unittest.main()
