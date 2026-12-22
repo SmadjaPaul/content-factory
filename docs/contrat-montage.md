@@ -40,6 +40,9 @@ sous-titres, overlays, mixage, ratio et provenance. Aucun moteur n'est requis
 pour écrire ou lire le document ; c'est ce qui permet à l'agent éditorial, à
 l'API et au worker de rendu de parler le même langage.
 
+Champ facultatif `correction` : réglages et textes corrigés de
+[la correction par messages](correction-par-messages.md). Les moteurs l'ignorent.
+
 **Règle de versionnage.** `schema_version` vaut `edit-document/v1`. Toute
 évolution incompatible crée `edit-document/v2` : les deux versions coexistent,
 chaque `EditVersion` retient la version de schéma de son document, et le

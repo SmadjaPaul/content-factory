@@ -11,6 +11,7 @@
     }, "transitions": {
       "type": "array", "items": {"$ref": "#/$defs/Transition"}
     }, "audio": {"$ref": "#/$defs/Audio"},
+    "correction": {"type": "object", "description": "Réglages et textes corrigés de content_factory.correction."},
     "subtitles": {"$ref": "#/$defs/Subtitles"}, "provenance": {"$ref": "#/$defs/Provenance"}, "output": {"$ref": "#/$defs/Output"}, "title": {"type": "string", "minLength": 1}
   },
   "$defs": {

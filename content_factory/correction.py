@@ -1,0 +1,596 @@
+"""Correction d'un montage par opérations typées (PRD-209). Pur, sans E/S.
+
+Le document `edit-document/v1` est le seul état : un mot est visible si le
+milieu du mot tombe dans un plan de sa source. Les plans sont recollés et les
+sous-titres recalculés depuis les mots visibles. Voir
+`docs/correction-par-messages.md`.
+
+Transcription : liste, dans l'ordre du montage initial, de
+``{"id": int, "source_id": str, "texte": str, "debut_ms": int, "fin_ms": int}``.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+from difflib import SequenceMatcher
+from typing import Any, Mapping, Optional, Sequence
+
+from .edit import assert_valid_edit_document
+from .errors import InvalidRequest
+from .hyperframes import RATIOS
+from .schema import validate_instance
+
+LIGNE_MAX = 42
+SOUS_TITRE_MAX_MS = 6000
+SOUS_TITRE_PAUSE_MS = 700
+GAIN_MIN_DB, GAIN_MAX_DB = -60, 20
+
+
+def _operation(nom: str, **champs: Mapping[str, Any]) -> dict[str, Any]:
+    return {"type": "object", "additionalProperties": False, "required": ["op", *champs],
+            "properties": {"op": {"type": "string", "enum": [nom]}, **champs}}
+
+
+_MOT = {"type": "integer", "minimum": 0, "description": "identifiant d'un mot"}
+_PLAN = {"type": "string", "minLength": 1, "description": "identifiant d'un plan"}
+_BORD = {"type": "string", "enum": ["debut", "fin"]}
+_MS = {"type": "integer", "minimum": 1, "description": "durée en millisecondes"}
+
+_OPERATIONS = {
+    "supprimer_mots": _operation("supprimer_mots", premier_mot=_MOT, dernier_mot=_MOT),
+    "retablir_mots": _operation("retablir_mots", premier_mot=_MOT, dernier_mot=_MOT),
+    "rallonger": _operation("rallonger", clip_id=_PLAN, bord=_BORD, ms=_MS),
+    "raccourcir": _operation("raccourcir", clip_id=_PLAN, bord=_BORD, ms=_MS),
+    "supprimer_plan": _operation("supprimer_plan", clip_id=_PLAN),
+    "deplacer_plan": _operation("deplacer_plan", clip_id=_PLAN, position={
+        "type": "integer", "minimum": 1, "description": "nouvelle place, 1 = début"}),
+    "corriger_sous_titre": _operation("corriger_sous_titre", sous_titre_id={
+        "type": "integer", "minimum": 0, "description": "identifiant d'un mot du sous-titre"},
+        texte={"type": "string", "minLength": 1}),
+    "activer_sous_titres": _operation("activer_sous_titres", actif={"type": "boolean"}),
+    "volume": _operation("volume", clip_id={"type": ["string", "null"], "description": "null = tous les plans"},
+                         gain_db={"type": "number", "minimum": GAIN_MIN_DB, "maximum": GAIN_MAX_DB}),
+}
+
+#: Schéma JSON des arguments d'un outil « corriger le montage » (MCP).
+schema: dict[str, Any] = {
+    "type": "object", "additionalProperties": False, "required": ["operations"],
+    "properties": {"operations": {"type": "array", "minItems": 1,
+                                  "items": {"oneOf": list(_OPERATIONS.values())}}},
+}
+
+
+class _Montage:
+    """État de travail : transcription, plans dans l'ordre du montage, réglages."""
+
+    def __init__(self, mots: Sequence[Mapping[str, Any]], sources: Sequence[Mapping[str, Any]],
+                 fps: int, reglages: dict[str, Any]) -> None:
+        if not isinstance(fps, int) or isinstance(fps, bool) or fps < 1:
+            raise InvalidRequest(f"fps entier attendu, reçu {fps!r}")
+        self.fps, self.pas = fps, 1000 // math.gcd(fps, 1000)  # plus petit pas aligné sur une image
+        self.durees = {s["id"]: s["duration_ms"] for s in sources}
+        self.mots = list(mots)
+        self.rang: dict[int, int] = {}
+        vues: set[str] = set()
+        for i, mot in enumerate(self.mots):
+            ident, source = mot.get("id"), mot.get("source_id")
+            debut, fin = mot.get("debut_ms"), mot.get("fin_ms")
+            if not isinstance(ident, int) or ident < 0 or ident in self.rang:
+                raise InvalidRequest(f"mot {ident!r} : identifiant entier unique attendu")
+            if source not in self.durees:
+                raise InvalidRequest(f"mot {ident} : source inconnue {source!r}")
+            if not (isinstance(debut, int) and isinstance(fin, int) and 0 <= debut < fin
+                    and debut < self.durees[source] and str(mot.get("texte", "")).strip()):
+                raise InvalidRequest(f"mot {ident} : texte ou horodatage invalide")
+            precedent = self.mots[i - 1] if i else None
+            if precedent and precedent["source_id"] == source:
+                if debut < precedent["debut_ms"] or fin < precedent["fin_ms"]:
+                    raise InvalidRequest(f"mot {ident} : mots non triés dans le temps")
+            elif source in vues:
+                raise InvalidRequest(f"mot {ident} : mots d'une même source non contigus")
+            vues.add(source)
+            self.rang[ident] = i
+        if not self.mots:
+            raise InvalidRequest("transcription vide")
+        self.reglages = reglages
+        self.plans: list[dict[str, Any]] = []
+        self.groupes = self._grouper()
+
+    # --- Bornes ------------------------------------------------------------
+
+    def _bas(self, ms: float) -> int:
+        return int(ms // self.pas) * self.pas
+
+    def _haut(self, ms: float) -> int:
+        return -self._bas(-ms)
+
+    def _voisin(self, i: int, sens: int) -> Optional[Mapping[str, Any]]:
+        j = i + sens
+        if 0 <= j < len(self.mots) and self.mots[j]["source_id"] == self.mots[i]["source_id"]:
+            return self.mots[j]
+        return None
+
+    def _caler(self, bas: int, haut: int, voulu: float, source: str) -> int:
+        """Image dans la pause [bas, haut] la plus proche de `voulu`.
+
+        Pause plus courte qu'une image : image la plus proche de son milieu.
+        """
+        a, b = self._haut(bas), self._bas(haut)
+        point = min(max(self._bas(voulu), a), b) if a <= b else self._bas((bas + haut) / 2 + self.pas / 2)
+        return min(max(point, 0), self._bas(self.durees[source]))
+
+    def avant(self, i: int, voulu: Optional[float] = None) -> int:
+        """Point d'entrée d'un plan qui commence au mot de rang `i`."""
+        mot, p = self.mots[i], self._voisin(i, -1)
+        if voulu is None:
+            voulu = mot["debut_ms"] - self.reglages["marge_ms"]
+        return self._caler(p["fin_ms"] if p else 0, mot["debut_ms"], voulu, mot["source_id"])
+
+    def apres(self, i: int, voulu: Optional[float] = None) -> int:
+        """Point de sortie d'un plan qui finit au mot de rang `i`."""
+        mot, n = self.mots[i], self._voisin(i, 1)
+        if voulu is None:
+            voulu = mot["fin_ms"] + self.reglages["marge_ms"]
+        haut = n["debut_ms"] if n else self.durees[mot["source_id"]]
+        return self._caler(mot["fin_ms"], haut, self._haut(voulu), mot["source_id"])
+
+    def mots_du_plan(self, plan: Mapping[str, Any]) -> list[int]:
+        return [i for i, m in enumerate(self.mots) if m["source_id"] == plan["source_id"]
+                and 2 * plan["in_ms"] <= m["debut_ms"] + m["fin_ms"] < 2 * plan["out_ms"]]
+
+    def visibles(self) -> set[int]:
+        return {i for plan in self.plans for i in self.mots_du_plan(plan)}
+
+    def pause_longue(self, i: int, j: int, seuil: int) -> bool:
+        a, b = self.mots[i], self.mots[j]
+        return a["source_id"] != b["source_id"] or b["debut_ms"] - a["fin_ms"] >= seuil
+
+    # --- Plans -------------------------------------------------------------
+
+    def nouveau_plan(self, source: str, entree: int, sortie: int, gain: Optional[float] = None) -> dict[str, Any]:
+        numero = self.reglages["prochain_plan"]
+        self.reglages["prochain_plan"] += 1
+        return {"id": f"plan-{numero}", "source_id": source, "in_ms": entree, "out_ms": sortie,
+                "mix": {"gain_db": self.reglages["gain_db"] if gain is None else gain}}
+
+    def rang_plan(self, clip_id: str) -> int:
+        for k, plan in enumerate(self.plans):
+            if plan["id"] == clip_id:
+                return k
+        raise InvalidRequest(f"plan {clip_id!r} inconnu (plans : {', '.join(p['id'] for p in self.plans)})")
+
+    def rang_mot(self, ident: int) -> int:
+        if ident not in self.rang:
+            raise InvalidRequest(f"mot {ident} inconnu")
+        return self.rang[ident]
+
+    def plage(self, premier: int, dernier: int) -> range:
+        a, b = self.rang_mot(premier), self.rang_mot(dernier)
+        if a > b:
+            raise InvalidRequest(f"le mot {premier} vient après le mot {dernier}")
+        return range(a, b + 1)
+
+    # --- Sous-titres -------------------------------------------------------
+
+    def _grouper(self) -> list[int]:
+        """Groupe de sous-titre de chaque mot, calculé sur la transcription entière.
+
+        Il ne dépend pas des coupes : une correction ailleurs ne déplace donc
+        aucune limite de sous-titre.
+        """
+        groupes, debut, longueur = [], 0, 0
+        for i, mot in enumerate(self.mots):
+            texte = mot["texte"].strip()
+            if i and (self.pause_longue(i - 1, i, SOUS_TITRE_PAUSE_MS)
+                      or longueur + 1 + len(texte) > LIGNE_MAX
+                      or mot["fin_ms"] - self.mots[debut]["debut_ms"] > SOUS_TITRE_MAX_MS - 2 * self.pas
+                      or self.mots[i - 1]["texte"].strip().endswith((".", "!", "?", "…"))):
+                debut, longueur = i, len(texte)
+            else:
+                longueur += len(texte) + (1 if i else 0)
+            groupes.append(debut)
+        return groupes
+
+    def texte(self, i: int) -> str:
+        mot = self.mots[i]
+        return self.reglages["texte"].get(str(mot["id"]), mot["texte"].strip())
+
+    def cues(self) -> list[dict[str, Any]]:
+        blocs: list[list[tuple[int, int, int]]] = []  # (rang, début et fin sur la timeline)
+        depart = 0
+        for plan in self.plans:
+            longueur = plan["out_ms"] - plan["in_ms"]
+            for i in self.mots_du_plan(plan):
+                mot = self.mots[i]
+                element = (i, depart + max(0, mot["debut_ms"] - plan["in_ms"]),
+                           depart + min(longueur, mot["fin_ms"] - plan["in_ms"]))
+                if blocs and self.groupes[blocs[-1][-1][0]] == self.groupes[i]:
+                    blocs[-1].append(element)
+                else:
+                    blocs.append([element])
+            depart += longueur
+        cues: list[dict[str, Any]] = []
+        for bloc in blocs:
+            texte = " ".join(t for t in (self.texte(i) for i, _, _ in bloc) if t)
+            if not texte:
+                continue
+            fin_precedente = cues[-1]["out_ms"] if cues else 0
+            entree = max(self._bas(bloc[0][1]), fin_precedente)
+            sortie = min(max(self._haut(bloc[-1][2]), entree + self.pas), depart)
+            mots = [{"id": self.mots[i]["id"], "text": self.texte(i), "start_ms": a, "end_ms": b}
+                    for i, a, b in bloc]
+            if sortie <= entree:  # plus de place : rattaché au sous-titre précédent
+                cues[-1]["text"] += " " + texte
+                cues[-1]["words"] += mots
+                continue
+            cues.append({"index": len(cues) + 1, "in_ms": entree, "out_ms": sortie, "text": texte, "words": mots})
+        return cues
+
+    # --- Opérations --------------------------------------------------------
+
+    def supprimer_mots(self, premier_mot: int, dernier_mot: int) -> str:
+        cibles = set(self.plage(premier_mot, dernier_mot))
+        avant = self.visibles()
+        if not cibles & avant:
+            raise InvalidRequest("ces mots sont déjà retirés")
+        plans: list[dict[str, Any]] = []
+        for plan in self.plans:
+            dedans = self.mots_du_plan(plan)
+            if not cibles & set(dedans):
+                plans.append(plan)
+                continue
+            morceaux: list[list[int]] = [[]]
+            for i in dedans:
+                if i in cibles:
+                    morceaux.append([])
+                else:
+                    morceaux[-1].append(i)
+            premier = True
+            for morceau in filter(None, morceaux):
+                a, b = morceau[0], morceau[-1]
+                entree = plan["in_ms"] if a == dedans[0] else max(plan["in_ms"], self.avant(a))
+                sortie = plan["out_ms"] if b == dedans[-1] else min(plan["out_ms"], self.apres(b))
+                if premier:
+                    plans.append({**plan, "in_ms": entree, "out_ms": sortie})
+                else:
+                    nouveau = self.nouveau_plan(plan["source_id"], entree, sortie)
+                    plans.append({**nouveau, "mix": dict(plan["mix"])})
+                premier = False
+        self.plans = plans
+        self._verifier(avant - cibles)
+        return f"Mots {premier_mot} à {dernier_mot} retirés."
+
+    def retablir_mots(self, premier_mot: int, dernier_mot: int) -> str:
+        avant = self.visibles()
+        caches = [i for i in self.plage(premier_mot, dernier_mot) if i not in avant]
+        if not caches:
+            raise InvalidRequest("ces mots sont déjà présents")
+        seuil = self.reglages["couper_ms"]
+        passages: list[list[int]] = []
+        for i in caches:
+            if passages and passages[-1][-1] == i - 1 and not self.pause_longue(i - 1, i, seuil):
+                passages[-1].append(i)
+            else:
+                passages.append([i])
+        for passage in passages:
+            self._retablir(passage[0], passage[-1], seuil)
+        self._verifier(avant | set(caches))
+        return f"Mots {premier_mot} à {dernier_mot} rétablis."
+
+    def _retablir(self, a: int, b: int, seuil: int) -> None:
+        """Rend visible le passage caché [a, b], en prolongeant les plans voisins."""
+        contenus = [self.mots_du_plan(p) for p in self.plans]
+        gauche = droite = None
+        for k, dedans in enumerate(contenus):
+            if dedans and self._voisin(a, -1) and dedans[-1] == a - 1 and not self.pause_longue(a - 1, a, seuil):
+                gauche = k
+            if dedans and self._voisin(b, 1) and dedans[0] == b + 1 and not self.pause_longue(b, b + 1, seuil):
+                droite = k
+        if gauche is not None and droite == gauche + 1:
+            self.plans[gauche]["out_ms"] = self.plans[droite]["out_ms"]
+            del self.plans[droite]
+        elif gauche is not None:
+            self.plans[gauche]["out_ms"] = max(self.plans[gauche]["out_ms"], self.apres(b))
+        elif droite is not None:
+            self.plans[droite]["in_ms"] = min(self.plans[droite]["in_ms"], self.avant(a))
+        else:
+            source = self.mots[a]["source_id"]
+            # Place : après le plan du mot visible qui précède, sinon avant celui qui suit.
+            precedents = [(i, k) for k, d in enumerate(contenus) for i in d
+                          if i < a and self.mots[i]["source_id"] == source]
+            suivants = [(i, k) for k, d in enumerate(contenus) for i in d
+                        if i > b and self.mots[i]["source_id"] == source]
+            place = max(precedents)[1] + 1 if precedents else min(suivants)[1] if suivants else len(self.plans)
+            self.plans.insert(place, self.nouveau_plan(source, self.avant(a), self.apres(b)))
+
+    def raccourcir(self, clip_id: str, bord: str, ms: int) -> str:
+        plan = self.plans[self.rang_plan(clip_id)]
+        dedans = self.mots_du_plan(plan)
+        avant = self.visibles()
+        if bord == "debut":
+            cible = plan["in_ms"] + ms
+            retires = [i for i in dedans if self.mots[i]["debut_ms"] < cible]
+        else:
+            cible = plan["out_ms"] - ms
+            retires = [i for i in dedans if self.mots[i]["fin_ms"] > cible]
+        gardes = [i for i in dedans if i not in retires]
+        if not gardes:
+            raise InvalidRequest(f"plus aucun mot dans {clip_id} : utiliser supprimer_plan")
+        marge = self.reglages["marge_ms"]
+        if bord == "debut":
+            i = gardes[0]
+            voulu = max(cible, self.mots[i]["debut_ms"] - marge) if retires else self._haut(cible)
+            point = self.avant(i, self._haut(voulu))
+            valide = plan["in_ms"] < point < plan["out_ms"]
+            plan["in_ms"] = point if valide else plan["in_ms"]
+        else:
+            i = gardes[-1]
+            voulu = min(cible, self.mots[i]["fin_ms"] + marge) if retires else self._bas(cible)
+            point = self.apres(i, self._bas(voulu))
+            valide = plan["in_ms"] < point < plan["out_ms"]
+            plan["out_ms"] = point if valide else plan["out_ms"]
+        if not valide:
+            raise InvalidRequest(f"{clip_id} ne peut pas être raccourci ({bord}) sans couper un mot")
+        self._verifier(avant - set(retires))
+        return f"{clip_id} raccourci ({bord}), {len(retires)} mot(s) retiré(s)."
+
+    def rallonger(self, clip_id: str, bord: str, ms: int) -> str:
+        plan = self.plans[self.rang_plan(clip_id)]
+        dedans = self.mots_du_plan(plan)
+        if not dedans:
+            raise InvalidRequest(f"{clip_id} ne contient aucun mot")
+        avant = self.visibles()
+        ajoutes: list[int] = []
+        sens = -1 if bord == "debut" else 1
+        i = dedans[0 if bord == "debut" else -1]
+        cible = plan["in_ms"] - ms if bord == "debut" else plan["out_ms"] + ms
+        # Un mot entamé par la cible est repris en entier ; un mot déjà monté arrête l'extension.
+        while self._voisin(i, sens) and i + sens not in avant:
+            mot = self.mots[i + sens]
+            if (mot["fin_ms"] <= cible) if sens < 0 else (mot["debut_ms"] >= cible):
+                break
+            i += sens
+            ajoutes.append(i)
+        marge = self.reglages["marge_ms"]
+        if bord == "debut":
+            voulu = min(cible, self.mots[i]["debut_ms"] - marge) if ajoutes else cible
+            point = self.avant(i, voulu)
+            if point >= plan["in_ms"]:
+                raise InvalidRequest(f"{clip_id} ne peut pas être rallongé au début")
+            plan["in_ms"] = point
+        else:
+            voulu = max(cible, self.mots[i]["fin_ms"] + marge) if ajoutes else cible
+            point = self.apres(i, voulu)
+            if point <= plan["out_ms"]:
+                raise InvalidRequest(f"{clip_id} ne peut pas être rallongé à la fin")
+            plan["out_ms"] = point
+        self._verifier(avant | set(ajoutes))
+        return f"{clip_id} rallongé ({bord}), {len(ajoutes)} mot(s) ajouté(s)."
+
+    def supprimer_plan(self, clip_id: str) -> str:
+        k = self.rang_plan(clip_id)
+        if len(self.plans) == 1:
+            raise InvalidRequest("le montage serait vide")
+        del self.plans[k]
+        return f"{clip_id} supprimé."
+
+    def deplacer_plan(self, clip_id: str, position: int) -> str:
+        k = self.rang_plan(clip_id)
+        if position > len(self.plans):
+            raise InvalidRequest(f"position {position} hors du montage ({len(self.plans)} plans)")
+        if position == k + 1:
+            raise InvalidRequest(f"{clip_id} est déjà à la position {position}")
+        self.plans.insert(position - 1, self.plans.pop(k))
+        return f"{clip_id} placé en position {position}."
+
+    def corriger_sous_titre(self, sous_titre_id: int, texte: str) -> str:
+        if not self.reglages["actifs"]:
+            raise InvalidRequest("les sous-titres sont désactivés")
+        cue = next((c for c in self.cues() if any(w["id"] == sous_titre_id for w in c["words"])), None)
+        if cue is None:
+            raise InvalidRequest(f"aucun sous-titre affiché pour le mot {sous_titre_id}")
+        nouveaux = texte.split()
+        if not nouveaux:
+            raise InvalidRequest("texte de sous-titre vide")
+        if nouveaux == cue["text"].split():
+            raise InvalidRequest("le sous-titre a déjà ce texte")
+        # Le texte corrigé est réparti mot par mot : retirer un mot retire sa part.
+        rangs = [self.rang[w["id"]] for w in cue["words"]]
+        anciens = [(t, i) for i in rangs for t in self.texte(i).split()]
+        parts: dict[int, list[str]] = {i: [] for i in rangs}
+        codes = SequenceMatcher(None, [t for t, _ in anciens], nouveaux, autojunk=False).get_opcodes()
+        for code, a, b, c, d in codes:
+            for k in range(d - c):
+                if code == "insert":
+                    proprietaire = anciens[a - 1 if a else 0][1]
+                else:
+                    proprietaire = anciens[a + k * (b - a) // (d - c)][1]
+                parts[proprietaire].append(nouveaux[c + k])
+        for i, part in parts.items():
+            mot, valeur = self.mots[i], " ".join(part)
+            if valeur == mot["texte"].strip():
+                self.reglages["texte"].pop(str(mot["id"]), None)
+            else:
+                self.reglages["texte"][str(mot["id"])] = valeur
+        return f"Sous-titre du mot {sous_titre_id} corrigé."
+
+    def activer_sous_titres(self, actif: bool) -> str:
+        if actif == self.reglages["actifs"]:
+            raise InvalidRequest("les sous-titres sont déjà " + ("activés" if actif else "désactivés"))
+        self.reglages["actifs"] = actif
+        return "Sous-titres " + ("activés." if actif else "désactivés.")
+
+    def volume(self, clip_id: Optional[str], gain_db: float) -> str:
+        if not GAIN_MIN_DB <= gain_db <= GAIN_MAX_DB:
+            raise InvalidRequest(f"gain_db entre {GAIN_MIN_DB} et {GAIN_MAX_DB} attendu")
+        cibles = self.plans if clip_id is None else [self.plans[self.rang_plan(clip_id)]]
+        if clip_id is None:
+            self.reglages["gain_db"] = gain_db
+        for plan in cibles:
+            plan["mix"] = {**plan["mix"], "gain_db": gain_db}
+        return f"Volume de {clip_id or 'tous les plans'} réglé à {gain_db} dB."
+
+    def _verifier(self, attendus: set[int]) -> None:
+        """Refuse une coupe qui, arrondie à l'image, ne donne pas les mots voulus."""
+        if not self.plans:
+            raise InvalidRequest("le montage serait vide")
+        if self.visibles() != attendus:
+            raise InvalidRequest("mots trop rapprochés pour couper à cet endroit")
+
+    # --- Document ----------------------------------------------------------
+
+    def ecrire(self, document: dict[str, Any]) -> dict[str, Any]:
+        """Reporte plans, mixage et sous-titres dans `document`, puis le valide."""
+
+        def timecode(ms: int) -> str:
+            secondes, images = divmod(ms * self.fps // 1000, self.fps)
+            return f"{secondes // 3600:02d}:{secondes // 60 % 60:02d}:{secondes % 60:02d}:{images:02d}"
+
+        video, audio, mixage, depart = [], [], [], 0
+        for plan in self.plans:
+            clip = {"id": plan["id"], "source_id": plan["source_id"], "in_ms": plan["in_ms"],
+                    "out_ms": plan["out_ms"], "in_timecode": timecode(plan["in_ms"]),
+                    "out_timecode": timecode(plan["out_ms"]), "start_ms": depart}
+            son = "son-" + plan["id"].removeprefix("plan-")
+            video.append(clip)
+            audio.append({**clip, "id": son})
+            mixage.append({**plan["mix"], "clip_id": son})
+            depart += plan["out_ms"] - plan["in_ms"]
+        actifs = self.reglages["actifs"]
+        for piste in document["tracks"]:
+            if piste["kind"] == "video":
+                piste["clips"] = video
+            elif piste["kind"] == "audio":
+                piste["clips"] = audio
+            elif piste["kind"] == "subtitle":
+                piste["cues"] = self.cues() if actifs else []
+        document["duration_ms"] = document["output"]["duration_ms"] = depart
+        document["audio"]["mix"] = mixage
+        document["subtitles"].update(burn_in=actifs, sidecar=actifs)
+        document["correction"] = {k: v for k, v in self.reglages.items() if k != "actifs"}
+        assert_valid_edit_document(document)
+        return document
+
+
+def _lire(document: Mapping[str, Any], mots: Sequence[Mapping[str, Any]]) -> _Montage:
+    assert_valid_edit_document(document)
+    pistes = {p["kind"]: p for p in document["tracks"]}
+    if ("correction" not in document or document.get("transitions")
+            or sorted(p["kind"] for p in document["tracks"]) != ["audio", "subtitle", "video"]):
+        raise InvalidRequest("montage non corrigeable : il ne vient pas de document_initial")
+    reglages = copy.deepcopy(dict(document["correction"]))
+    reglages["actifs"] = bool(document["subtitles"]["burn_in"])
+    montage = _Montage(mots, document["sources"], document["timebase"]["fps"], reglages)
+    mixage = {e["clip_id"]: {k: v for k, v in e.items() if k != "clip_id"} for e in document["audio"]["mix"]}
+    for clip, son in zip(pistes["video"]["clips"], pistes["audio"]["clips"]):
+        montage.plans.append({"id": clip["id"], "source_id": clip["source_id"], "in_ms": clip["in_ms"],
+                              "out_ms": clip["out_ms"], "mix": mixage[son["id"]]})
+    return montage
+
+
+def document_initial(
+    mots: Sequence[Mapping[str, Any]],
+    sources: Sequence[Mapping[str, Any]],
+    pauses: Optional[Sequence[Mapping[str, Any]]] = None,
+    *,
+    production_id: str,
+    ratio: str = "16:9",
+    fps: int = 25,
+    couper_ms: int = 700,
+    marge_ms: int = 160,
+    titre: Optional[str] = None,
+) -> dict[str, Any]:
+    """Premier montage : tous les mots, sans les silences d'au moins `couper_ms`.
+
+    `sources` : sources du contrat de montage. `pauses` : silences mesurés
+    ``{"source_id", "debut_ms", "fin_ms"}`` (`source_id` facultatif s'il n'y a
+    qu'une source) ; sans eux, l'écart entre deux mots fait foi.
+    """
+    if ratio not in RATIOS:
+        raise InvalidRequest(f"ratio {ratio!r} inconnu (attendus : {', '.join(RATIOS)})")
+    if marge_ms < 0 or couper_ms < 2 * marge_ms:
+        raise InvalidRequest("couper_ms doit valoir au moins deux fois marge_ms")
+    reglages = {"couper_ms": couper_ms, "marge_ms": marge_ms, "gain_db": 0.0,
+                "prochain_plan": 1, "texte": {}, "actifs": True}
+    montage = _Montage(mots, sources, fps, reglages)
+
+    def silence(i: int) -> bool:
+        a, b = montage.mots[i - 1], montage.mots[i]
+        if pauses is None or a["source_id"] != b["source_id"]:
+            return montage.pause_longue(i - 1, i, couper_ms)
+        return any(min(p["fin_ms"], b["debut_ms"]) - max(p["debut_ms"], a["fin_ms"]) >= couper_ms
+                   for p in pauses if p.get("source_id", a["source_id"]) == a["source_id"])
+
+    debut = 0
+    for i in range(1, len(montage.mots) + 1):
+        if i == len(montage.mots) or silence(i):
+            montage.plans.append(montage.nouveau_plan(
+                montage.mots[debut]["source_id"], montage.avant(debut), montage.apres(i - 1)))
+            debut = i
+    montage._verifier(set(range(len(montage.mots))))
+
+    largeur, hauteur = RATIOS[ratio]
+    document: dict[str, Any] = {
+        "schema_version": "edit-document/v1", "production_id": production_id,
+        "timebase": {"fps": fps, "unit": "ms"}, "ratio": {"name": ratio, "width": largeur, "height": hauteur},
+        "sources": copy.deepcopy(list(sources)),
+        "tracks": [{"id": "v", "kind": "video"}, {"id": "a", "kind": "audio"},
+                   {"id": "s", "kind": "subtitle", "language": "fr-FR"}],
+        "audio": {}, "subtitles": {"primary": "fr-FR", "languages": ["fr-FR"]},
+        "provenance": {"sources_sha256": {s["id"]: s["sha256"] for s in sources},
+                       "tool": "content_factory.correction"},
+        "output": {"container": "mp4", "video_codec": "h264", "audio_codec": "aac",
+                   "resolution": {"width": largeur, "height": hauteur}, "fps": fps},
+    }
+    if titre:
+        document["title"] = titre
+    return montage.ecrire(document)
+
+
+def appliquer(
+    document: Mapping[str, Any],
+    mots: Sequence[Mapping[str, Any]],
+    operations: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, Any], list[str]]:
+    """Applique les opérations, dans l'ordre, et retourne (nouveau document, résumé).
+
+    Tout ou rien : la première opération impossible lève
+    :class:`InvalidRequest` et `document` n'est jamais modifié.
+    """
+    if not operations:
+        raise InvalidRequest("aucune opération demandée")
+    montage = _lire(document, mots)
+    resume = []
+    for numero, operation in enumerate(operations, 1):
+        nom = operation.get("op") if isinstance(operation, Mapping) else None
+        if nom not in _OPERATIONS:
+            raise InvalidRequest(f"opération {numero} inconnue : {nom!r}")
+        erreurs = validate_instance(operation, _OPERATIONS[nom])
+        if erreurs:
+            raise InvalidRequest(f"opération {numero} ({nom}) : {'; '.join(erreurs)}")
+        try:
+            resume.append(getattr(montage, nom)(**{k: v for k, v in operation.items() if k != "op"}))
+        except InvalidRequest as erreur:
+            raise InvalidRequest(f"opération {numero} ({nom}) : {erreur}") from None
+    return montage.ecrire(copy.deepcopy(dict(document))), resume
+
+
+def lire_montage(document: Mapping[str, Any], mots: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Plans, mots et sous-titres avec leurs identifiants, pour savoir quoi corriger."""
+    montage = _lire(document, mots)
+    visibles = montage.visibles()
+    depart, plans = 0, []
+    for plan in montage.plans:
+        plans.append({"id": plan["id"], "source_id": plan["source_id"], "start_ms": depart,
+                      "in_ms": plan["in_ms"], "out_ms": plan["out_ms"], "gain_db": plan["mix"]["gain_db"],
+                      "mots": [montage.mots[i]["id"] for i in montage.mots_du_plan(plan)]})
+        depart += plan["out_ms"] - plan["in_ms"]
+    return {
+        "duree_ms": depart,
+        "plans": plans,
+        "mots": [{"id": m["id"], "texte": m["texte"], "visible": i in visibles}
+                 for i, m in enumerate(montage.mots)],
+        "sous_titres": [{"id": c["words"][0]["id"], "in_ms": c["in_ms"], "out_ms": c["out_ms"], "texte": c["text"]}
+                        for c in montage.cues()] if montage.reglages["actifs"] else [],
+    }
