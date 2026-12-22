@@ -1,10 +1,14 @@
 import json
 import multiprocessing
+import os
+import shutil
+import sqlite3
 import stat
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from content_factory.atelier import Atelier, CommandeRefusee, creer_espace
 from content_factory.errors import (
@@ -289,6 +293,122 @@ class Interruption(Cas):
         self.assertEqual(list((self.tmp / "racine").glob("travail-*")), [])
 
 
+class Relecture(Cas):
+    def test_import_pendant_monter(self):
+        production = self.alice.creer_production("x")["production_id"]
+        self.alice.importer(production, "rush.mp4")
+        (self.tmp / "depot" / "deux.mp4").write_bytes(b"second rush")
+        cas = self
+
+        class Moteur(FauxMoteur):
+            def transcrire(self, *args, **kwargs):
+                cas.atelier(humain("alice")).importer(production, "deux.mp4")
+                return super().transcrire(*args, **kwargs)
+
+        self.alice.moteur = Moteur(self.tmp / "appels.txt")
+        with self.assertRaisesRegex(ConflictError, "pendant le montage"):
+            self.alice.monter(production)
+        self.assertEqual(self.alice.bus.state.all("EditVersion"), [])
+        self.alice.moteur = FauxMoteur(self.tmp / "appels.txt")
+        self.assertEqual(self.alice.monter(production)["version"], 1)
+        self.assertEqual(len(self.alice._version(production)["document"]["sources"]), 2)
+
+    def test_lien_substitue_au_moment_de_l_ouverture(self):
+        production = self.alice.creer_production("x")["production_id"]
+        (self.tmp / "secret").write_bytes(b"SECRET")
+        ouvrir_vrai = os.open
+
+        def substituer(chemin, *args, **kwargs):
+            if chemin == "rush.mp4":
+                (self.tmp / "depot" / "rush.mp4").unlink()
+                (self.tmp / "depot" / "rush.mp4").symlink_to(self.tmp / "secret")
+            return ouvrir_vrai(chemin, *args, **kwargs)
+
+        with mock.patch("content_factory.atelier.os.open", substituer), self.assertRaises(InvalidRequest):
+            self.alice.importer(production, "rush.mp4")
+        self.assertEqual(self.alice.bus.state.all("MediaAsset"), [])
+        os.mkfifo(self.tmp / "depot" / "tube.mp4")
+        with self.assertRaises(InvalidRequest):
+            self.alice.importer(production, "tube.mp4")
+
+    def test_rendu_d_une_autre_version_non_reutilise(self):
+        production = self.monte()
+        premier = self.alice.exporter(production, "16:9")
+        self.alice.corriger(production, supprimer(0, 0), "coupe", 1)
+
+        class Moteur(FauxMoteur):
+            def rendre(self, document, medias, ratio, sortie, dossier):
+                Path(sortie).write_bytes(b"version 2")
+
+        self.alice.moteur = Moteur(self.tmp / "appels.txt")
+        second = self.alice.exporter(production, "16:9")
+        shutil.copyfile(premier["chemin"], second["chemin"])
+        refait = self.alice.exporter(production, "16:9")
+        self.assertFalse(refait["reutilise"])
+        self.assertEqual(Path(refait["chemin"]).read_bytes(), b"version 2")
+
+    def test_original_modifie_pendant_le_rendu(self):
+        production = self.monte()
+
+        class Moteur(FauxMoteur):
+            def rendre(self, document, medias, ratio, sortie, dossier):
+                original = next(iter(medias.values()))
+                os.chmod(original, 0o600)
+                Path(original).write_bytes(b"ALTERE")
+                Path(sortie).write_bytes(b"rendu")
+
+        self.alice.moteur = Moteur(self.tmp / "appels.txt")
+        with self.assertRaises(IntegrityError):
+            self.alice.exporter(production, "16:9")
+        self.assertEqual([t["state"] for t in self.alice.bus.state.all("Task")], ["failed"])
+        self.assertEqual(list((self.tmp / "racine" / self.ws / production / "rendus").iterdir()), [])
+
+    def test_aucun_acces_pour_les_autres_comptes(self):
+        ancien = os.umask(0o022)
+        self.addCleanup(os.umask, ancien)
+        production = self.monte()
+        self.alice.exporter(production, "16:9")
+        racine = self.tmp / "racine"
+        ouverts = [str(f) for f in [racine, *racine.rglob("*")] if stat.S_IMODE(f.stat().st_mode) & 0o077]
+        self.assertEqual(ouverts, [])
+
+    def test_message_borne(self):
+        production = self.monte()
+        with self.assertRaisesRegex(InvalidRequest, "trop long"):
+            self.alice.corriger(production, supprimer(0, 0), "x" * 2001, 1)
+        self.assertEqual(self.alice.corriger(production, supprimer(0, 0), "x" * 2000, 1)["version"], 2)
+
+    def test_erreurs_metier_claires(self):
+        production = self.monte()
+        for appel in (lambda: self.alice.corriger(production, supprimer(0, 0), "a\udcff", 1),
+                      lambda: self.alice.corriger(production, supprimer(0, 0), None, 1),
+                      lambda: self.alice.corriger(production, supprimer(0, 0), 12, 1),
+                      lambda: self.alice.corriger(production, supprimer(float("nan"), 1), "m", 1, cle="n"),
+                      lambda: self.alice.corriger(production, supprimer(0, 0), "m", "1"),
+                      lambda: self.alice.corriger(production, 3, "m", 1),
+                      lambda: self.alice.revenir_a(production, "1"),
+                      lambda: self.alice.importer(production, "a\0b"),
+                      lambda: self.alice.creer_production("t\0")):
+            with self.assertRaises(InvalidRequest):
+                appel()
+        # Un antislash suivi de « u0000 » est un texte ordinaire.
+        self.alice.creer_production("\\u0000")
+        self.alice.bus.base._connexion.execute("pragma busy_timeout=100")
+        autre = sqlite3.connect(self.tmp / "racine" / "atelier.sqlite3", isolation_level=None)
+        self.addCleanup(autre.close)
+        autre.execute("begin immediate")
+        with self.assertRaisesRegex(ConflictError, "base occupée"):
+            self.alice.corriger(production, supprimer(0, 0), "m", 1)
+        autre.execute("rollback")
+        self.assertEqual(self.alice.corriger(production, supprimer(0, 0), "m", 1)["version"], 2)
+
+    def test_depot_et_racine_imbriques_refuses(self):
+        racine = self.tmp / "racine"
+        for depot in (self.tmp, racine, racine / self.ws):
+            with self.assertRaisesRegex(InvalidRequest, "imbriqués"):
+                Atelier(racine, FauxMoteur(self.tmp / "t"), humain("alice"), depot=depot, sonde=sonde)
+
+
 class Droits(Cas):
     def test_agent_n_approuve_pas(self):
         agent = self.agent()
@@ -336,7 +456,7 @@ class Fichiers(Cas):
         self.alice.corriger(production, supprimer(0, 0), "coupe", 1)
         self.alice.exporter(production, "16:9")
         self.assertEqual(original.read_bytes(), b"video originale")
-        self.assertEqual(stat.S_IMODE(original.stat().st_mode), 0o444)
+        self.assertEqual(stat.S_IMODE(original.stat().st_mode), 0o400)
         self.assertEqual((self.tmp / "depot" / "rush.mp4").read_bytes(), b"video originale")
         original.chmod(0o644)
         original.write_bytes(b"alteree")

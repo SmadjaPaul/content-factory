@@ -44,7 +44,7 @@ puis le contenu exact : `approuver(prod, 2, publication_id=…)`.
 ```text
 <racine>/atelier.sqlite3                entités, audit, refus, clés d'idempotence
 <racine>/<workspace>/<production>/
-    originaux/<sha256>.<ext>            0444, empreinte vérifiée avant chaque rendu
+    originaux/<sha256>.<ext>            0400, empreinte vérifiée avant et après chaque rendu
     transcriptions/<sha256>.json        empreinte gardée en `rendition.register`
     rendus/v<version>-<ratio>.mp4       écrit d'un coup, réutilisé
 ```
@@ -63,8 +63,11 @@ puis le contenu exact : `approuver(prod, 2, publication_id=…)`.
 - Un verrou de fichier sur la racine laisse passer une seule transcription ou un
   seul rendu à la fois.
 - Un rendu n'est réutilisé que si une tâche `render` réussie porte son
-  SHA-256 ; sinon il est refait.
+  SHA-256, la version et le format ; sinon il est refait.
 - Une correction passe pendant un rendu : le rendu garde sa version.
+- La racine est en 0700 et ses fichiers sans accès pour les autres comptes. Le
+  dépôt et la racine ne sont jamais imbriqués.
+- Un message fait 2 000 caractères au plus.
 
 ## Processus tué pendant un rendu
 

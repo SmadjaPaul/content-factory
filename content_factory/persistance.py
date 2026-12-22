@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import os
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -40,11 +41,20 @@ def _json(valeur: Any) -> str:
     return json.dumps(valeur, ensure_ascii=False, allow_nan=False)
 
 
+def creer_prive(chemin: Path | str) -> None:
+    """Crée le fichier s'il manque, lisible et modifiable par son seul propriétaire."""
+    os.close(os.open(chemin, os.O_WRONLY | os.O_CREAT, 0o600))
+    os.chmod(chemin, 0o600)
+
+
 class Base:
     """Une connexion SQLite, partagée par les fils d'un processus sous verrou."""
 
     def __init__(self, chemin: Path) -> None:
-        chemin.parent.mkdir(parents=True, exist_ok=True)
+        chemin.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # SQLite donne aux fichiers WAL les droits de la base.
+        creer_prive(chemin)
+        creer_prive(f"{chemin}.init")
         self._verrou = threading.RLock()
         self._profondeur = 0
         self._connexion = sqlite3.connect(chemin, timeout=60, isolation_level=None, check_same_thread=False)
