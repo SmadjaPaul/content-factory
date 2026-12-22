@@ -129,7 +129,8 @@ La commande finit par `PASS` ou par une erreur.
 | Rendu des retours à la ligne et des caractères `&`, `>` sur chaque réseau | NOT_PROVEN |
 | Export lié à un rendu de la version | testé. Limite : un agent qui a `task.enqueue` et `task.complete` peut déclarer un faux rendu ; en `obligatoire`, l'humain approuve l'empreinte |
 | Deux livreurs simultanés sur SQLite | NOT_TESTED |
-| Branchement du livreur à l'atelier local ou au serveur web | non fait |
+| Livreur branché à l'atelier local (`livrer_publications`) | testé (transport injecté ; essai local sans clé : en attente) |
+| Branchement au serveur web | non fait |
 
 Limites : un seul média par publication (MP4, PNG, JPEG), lu en mémoire ; une
 publication non brouillon clôt la production, donc les autres réseaux doivent

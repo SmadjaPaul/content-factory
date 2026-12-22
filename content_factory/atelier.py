@@ -34,18 +34,23 @@ from .hyperframes import RATIOS
 from .identity import AgentPrincipal, HumanPrincipal, Principal
 from .media import FfmpegToolchain
 from .persistance import BusPersistant
+from .publication import MODES, Livreur, client_depuis_env, verifier_texte
 
 BASE = "atelier.sqlite3"
 EXTENSIONS = frozenset({".mp4", ".mov", ".m4v", ".mkv", ".webm"})
 #: Commandes qu'un humain peut déléguer à l'agent de l'atelier (aucune décision humaine).
 PERMISSIONS_AGENT = tuple(sorted(
     ("production.create", "production.transition", "media.register", "rendition.register",
-     "task.enqueue", "task.complete", "edit.version.commit", "review.comment.add")))
+     "task.enqueue", "task.complete", "edit.version.commit", "review.comment.add",
+     # ``publication.publish`` reste refusée si le workspace exige l'approbation.
+     "publication.enqueue", "publication.publish")))
 #: Étape suivante sur le chemin vers ``edit``.
 _VERS_MONTAGE = {"draft": "ingest", "ingest": "analysis", "analysis": "edit",
                  "review": "edit", "approved": "edit", "failed": "ingest"}
 _PRODUCTION = re.compile(r"prod_[0-9a-f]{32}")
 _ORIGINAL = re.compile(r"[0-9a-f]{64}\.[a-z0-9]{3,4}")
+_RENDU = re.compile(r"v[0-9]+-[0-9]+x[0-9]+\.mp4")
+_PUBLICATION = re.compile(r"pub_[0-9a-f]{32}")
 
 
 class CommandeRefusee(ContentFactoryError):
@@ -393,7 +398,7 @@ class Atelier:
 
         document = self.correction.document_initial(
             transcriptions, sources, pauses, production_id=production_id, ratio=production["target_ratio"],
-            fps=round(assets[0]["media"]["fps"]), titre=production["title"])
+            fps=50 if assets[0]["media"]["fps"] >= 49 else 25, titre=production["title"])
 
         def deposer() -> dict[str, Any]:
             if self._versions(production_id):
@@ -469,8 +474,30 @@ class Atelier:
         self._production(production_id)
         return self._rendre(production_id, version, ratio)
 
+    def _rendus(self, production_id: str) -> Iterator[Mapping[str, Any]]:
+        """Fichiers produits par les tâches ``render`` réussies de la production."""
+        for tache in self.bus.state.find("Task", production_id=production_id, state="succeeded"):
+            if tache["kind"] == "render":
+                yield from tache.get("output_refs") or []
+
+    def _solder_interrompus(self) -> None:
+        """Sous le verrou lourd, aucun rendu n'est en cours : ce qui reste vient d'un processus tué."""
+        for reste in self.racine.glob("travail-*"):
+            shutil.rmtree(reste, ignore_errors=True)
+        for production in self.bus.state.find("Production", workspace_id=self.workspace_id):
+            for reste in (self._dossier(production["id"]) / "rendus").glob(".tmp-*"):
+                reste.unlink(missing_ok=True)
+            for tache in self.bus.state.find("Task", production_id=production["id"], state="pending"):
+                if tache["kind"] == "render":
+                    self._commande("task.complete", task_id=tache["id"], state="failed",
+                                   error="rendu interrompu (processus arrêté)")
+
     def _rendre(self, production_id: str, version: Optional[int], ratio: str) -> dict[str, Any]:
-        """Un seul rendu par (version, format), écrit d'un coup, puis réutilisé."""
+        """Un seul rendu par (version, format), écrit d'un coup, puis réutilisé.
+
+        Il n'est réutilisé que si une tâche ``render`` réussie porte son empreinte :
+        c'est la preuve qu'exige la publication.
+        """
         if ratio not in RATIOS:
             raise InvalidRequest(f"ratio {ratio!r} inconnu (attendus : {', '.join(RATIOS)})")
         entite = self._version(production_id, version)
@@ -479,8 +506,11 @@ class Atelier:
         resultat = {"chemin": str(sortie), "version": entite["version"], "ratio": ratio}
         with self._verrou_lourd():
             if sortie.is_file():
-                return {**resultat, "reutilise": True}
+                empreinte = _sha256(sortie)
+                if any(r["sha256"] == empreinte for r in self._rendus(production_id)):
+                    return {**resultat, "sha256": empreinte, "reutilise": True}
             self._exiger("task.enqueue", production_id=production_id, kind="render")
+            self._solder_interrompus()
             document = entite["document"]
             assets = {a["id"]: a for a in self._assets(production_id)}
             medias = {s["id"]: self._original(production_id, assets[s["media_asset_id"]])
@@ -488,7 +518,7 @@ class Atelier:
             tache = self._commande("task.enqueue", production_id=production_id, kind="render")["task_id"]
             try:
                 with self._provisoire(sortie.parent, ".mp4") as copie, \
-                        tempfile.TemporaryDirectory(dir=self.racine) as travail:
+                        tempfile.TemporaryDirectory(dir=self.racine, prefix="travail-") as travail:
                     self.moteur.rendre(document, medias, ratio, copie, Path(travail))
                     if not copie.is_file() or not copie.stat().st_size:
                         raise InvalidRequest("le moteur n'a produit aucun fichier")
@@ -500,7 +530,7 @@ class Atelier:
             self._commande("task.complete", task_id=tache, output_refs=[{
                 **self._cle_objet("exports", production_id, nom), "sha256": empreinte,
                 "edit_version_id": entite["id"], "ratio": ratio}])
-        return {**resultat, "reutilise": False}
+        return {**resultat, "sha256": empreinte, "reutilise": False}
 
     def demander_approbation(self, production_id: str, *, cle: Optional[str] = None) -> dict[str, Any]:
         """Passe la version courante en revue humaine."""
@@ -514,26 +544,134 @@ class Atelier:
         demande = ["demander_approbation", production_id]
         return self._une_fois(cle, demande, demander)
 
-    def approuver(self, production_id: str, version: int, *, motif: Optional[str] = None,
-                  cle: Optional[str] = None) -> dict[str, Any]:
-        """Décision humaine sur la version que la personne a vue (la courante)."""
+    def approuver(self, production_id: str, version: int, *, publication_id: Optional[str] = None,
+                  motif: Optional[str] = None, cle: Optional[str] = None) -> dict[str, Any]:
+        """Décision humaine sur la version que la personne a vue (la courante).
+
+        Avec ``publication_id``, elle couvre aussi le contenu exact de cette publication
+        (exigé quand le workspace impose l'approbation).
+        """
         self._production(production_id)
+        if publication_id is not None and self._publication(publication_id)["production_id"] != production_id:
+            raise InvalidRequest("publication inconnue")
         self._exiger("approval.decide", production_id=production_id)
 
         def approuver() -> dict[str, Any]:
             courante = self._attendre(production_id, version)
             etape = self.bus.state.get("Production", production_id)["stage"]
-            if etape != "review":
+            if etape != "review" and not (etape == "approved" and publication_id):
                 raise InvalidRequest(f"production {etape!r} : l'approbation suit une demande d'approbation")
             decision = {"production_id": production_id, "edit_version_id": courante["id"], "decision": "approved"}
             if motif:
                 decision["reason"] = motif
+            if publication_id:
+                decision["publication_id"] = publication_id
             approbation = self._commande("approval.decide", **decision)["approval_id"]
-            self._commande("production.transition", production_id=production_id, to_stage="approved")
+            if etape == "review":
+                self._commande("production.transition", production_id=production_id, to_stage="approved")
             return {"production_id": production_id, "version": version, "approval_id": approbation,
                     "etape": "approved"}
 
-        return self._une_fois(cle, ["approuver", production_id, version, motif], approuver)
+        return self._une_fois(cle, ["approuver", production_id, version, publication_id, motif], approuver)
+
+    # -- Publication -----------------------------------------------------------
+
+    def _publication(self, publication_id: str) -> dict[str, Any]:
+        publication = None
+        if isinstance(publication_id, str) and _PUBLICATION.fullmatch(publication_id):
+            publication = self.bus.state.get("Publication", publication_id)
+        try:
+            self._production(publication["production_id"] if publication else "")
+        except InvalidRequest:
+            raise InvalidRequest("publication inconnue") from None
+        return publication
+
+    def preparer_publication(self, production_id: str, version: int, integration: str | Mapping[str, Any],
+                             texte: str, date: Optional[str] = None, mode: str = "draft", *,
+                             ratio: Optional[str] = None, cle: Optional[str] = None) -> dict[str, Any]:
+        """Exporte la version courante et prépare sa publication (rien n'est envoyé).
+
+        ``integration`` : identifiant Postiz, ou ``{"integration_id", "network", "settings"}``.
+        """
+        production = self._production(production_id)
+        cible = {"integration_id": integration} if isinstance(integration, str) else dict(integration)
+        if not isinstance(cible.get("integration_id"), str) or not cible["integration_id"]:
+            raise InvalidRequest("integration_id obligatoire")
+        ratio = ratio or production["target_ratio"]
+        demande = ["preparer_publication", production_id, version, cible, texte, date, mode, ratio]
+        fait = self._deja_fait(cle, demande)
+        if fait is not None:
+            return fait
+        self._exiger("publication.enqueue", production_id=production_id)
+        if mode not in MODES or (mode == "schedule" and not date):
+            raise InvalidRequest(f"mode attendu : {', '.join(MODES)} (schedule exige une date)")
+        verifier_texte(texte)
+        export = self._rendre(production_id, self._attendre(production_id, version)["version"], ratio)
+
+        def preparer() -> dict[str, Any]:
+            champs = {"production_id": production_id, "target": cible, "caption": texte, "mode": mode,
+                      "edit_version_id": self._attendre(production_id, version)["id"],
+                      "export_sha256": export["sha256"]}
+            if date:
+                champs["date"] = date
+            identifiant = self._commande("publication.enqueue", **champs)["publication_id"]
+            return {"publication_id": identifiant, "version": version, "export_sha256": export["sha256"],
+                    "etat": "draft"}
+
+        return self._une_fois(cle, demande, preparer)
+
+    def publier(self, publication_id: str, *, cle: Optional[str] = None) -> dict[str, Any]:
+        """Met en file ; l'envoi est fait par :meth:`livrer_publications`."""
+        production_id = self._publication(publication_id)["production_id"]
+
+        def publier() -> dict[str, Any]:
+            resultat = self._commande("publication.publish", production_id=production_id,
+                                      publication_id=publication_id)
+            return {"publication_id": publication_id, "etat": resultat["state"],
+                    "sans_approbation": resultat["sans_approbation"]}
+
+        return self._une_fois(cle, ["publier", publication_id], publier)
+
+    def etat_publication(self, publication_id: str) -> dict[str, Any]:
+        publication = self._publication(publication_id)
+        version = self.bus.state.get("EditVersion", publication["edit_version_id"])["version"]
+        return {"publication_id": publication_id, "production_id": publication["production_id"],
+                "version": version, "etat": publication["state"], "mode": publication.get("mode") or "draft",
+                "date": publication.get("date"), "texte": publication.get("caption"),
+                "integration": publication["target"], "erreur": publication.get("error"),
+                "sans_approbation": publication.get("sans_approbation"),
+                "external_post_id": publication.get("external_post_id")}
+
+    def _export_de(self, publication: Mapping[str, Any]) -> Path:
+        production_id = publication["production_id"]
+        for rendu in self._rendus(production_id):
+            nom = rendu["key"].rsplit("/", 1)[-1]
+            if rendu["sha256"] == publication.get("export_sha256") and _RENDU.fullmatch(nom):
+                return self._dossier(production_id) / "rendus" / nom
+        raise IntegrityError("export introuvable pour cette publication")
+
+    def livrer_publications(self, client_pour: Callable[[str], Any] = client_depuis_env) -> list[dict[str, Any]]:
+        """Envoie à Postiz les publications en file du workspace. Jamais un outil d'agent.
+
+        Sans ``POSTIZ_URL`` et ``POSTIZ_API_KEY_<workspace>``, elles restent ``queued`` avec
+        l'erreur « en attente de configuration Postiz ».
+        """
+        if isinstance(self.principal, AgentPrincipal):
+            raise PermissionDenied("la livraison n'est pas ouverte à un agent")
+        self._acces()
+        livreur = Livreur(self.bus, self._export_de, client_pour)
+        miennes = {p["id"] for p in self.bus.state.find("Production", workspace_id=self.workspace_id)}
+        resultats = []
+        for publication in self.bus.state.all("Publication"):
+            if publication["production_id"] in miennes and publication["state"] in ("queued", "sending", "uncertain"):
+                try:
+                    livreur.livrer(publication["id"])
+                except Exception as erreur:  # une publication fautive n'arrête pas la file
+                    resultats.append({**self.etat_publication(publication["id"]),
+                                      "erreur": f"livraison impossible ({type(erreur).__name__})"})
+                    continue
+                resultats.append(self.etat_publication(publication["id"]))
+        return resultats
 
     # -- Délégation ------------------------------------------------------------
 

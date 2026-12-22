@@ -16,6 +16,7 @@ from content_factory.errors import (
 )
 from content_factory.identity import AgentPrincipal, HumanPrincipal
 from content_factory.media import MediaInfo
+from content_factory.publication import PostizClient
 
 FUTUR = "2999-01-01T00:00:00.000Z"
 TEXTES = "bonjour à tous voici la démonstration du montage".split()
@@ -207,6 +208,87 @@ class Isolation(Cas):
             ouvrir(self.tmp, agent.principal, workspace_id=ateliers["bruno"].workspace_id)
 
 
+class FauxPostiz:
+    """Transport seul simulé : le client Postiz est le vrai."""
+
+    def __init__(self):
+        self.appels = []
+
+    def __call__(self, methode, url, entetes, corps, delai):
+        self.appels.append((methode, url.rsplit("/", 1)[-1], corps))
+        reponse = {"id": "m1", "path": "/m1.mp4"} if url.endswith("/upload") else [{"postId": "post-1"}]
+        return 201, json.dumps(reponse).encode()
+
+
+class Publication(Cas):
+    def test_de_bout_en_bout(self):
+        agent = self.agent()
+        production = self.monte(agent)
+        prete = agent.preparer_publication(production, 1, "integ-1", "Ma vidéo", cle="p1")
+        self.assertEqual(agent.preparer_publication(production, 1, "integ-1", "Ma vidéo", cle="p1"), prete)
+        identifiant = prete["publication_id"]
+        self.assertEqual(agent.publier(identifiant), {"publication_id": identifiant, "etat": "queued",
+                                                      "sans_approbation": True})
+        with self.assertRaises(PermissionDenied):
+            agent.livrer_publications()
+        [en_attente] = self.alice.livrer_publications(lambda ws: None)
+        self.assertEqual((en_attente["etat"], en_attente["erreur"]), ("queued", "en attente de configuration Postiz"))
+        postiz = FauxPostiz()
+        client = PostizClient("http://127.0.0.1:1/public/v1", "cle", transport=postiz)
+        [envoyee] = self.alice.livrer_publications(lambda ws: client)
+        self.assertEqual((envoyee["etat"], envoyee["external_post_id"]), ("sent_draft", "post-1"))
+        self.assertIn(b"MP4 16:9", postiz.appels[0][2])
+        self.assertEqual(self.alice.livrer_publications(lambda ws: client), [])
+        self.assertEqual(self.appels("rendre"), 1)
+
+    def test_approbation_obligatoire(self):
+        agent = self.agent()
+        production = self.monte(agent)
+        self.alice._commande("workspace.settings", approbation_publication="obligatoire")
+        identifiant = agent.preparer_publication(production, 1, "integ-1", "Texte")["publication_id"]
+        with self.assertRaisesRegex(CommandeRefusee, "décision humaine"):
+            agent.publier(identifiant)
+        agent.demander_approbation(production)
+        self.alice.approuver(production, 1)
+        with self.assertRaisesRegex(CommandeRefusee, "contenu exact"):
+            self.alice.publier(identifiant)
+        self.alice.approuver(production, 1, publication_id=identifiant)
+        self.assertFalse(self.alice.publier(identifiant)["sans_approbation"])
+
+    def test_publication_d_un_autre_workspace_invisible(self):
+        production = self.monte()
+        identifiant = self.alice.preparer_publication(production, 1, "integ-1", "Texte")["publication_id"]
+        creer_espace(self.tmp / "racine", "bruno", "bruno")
+        bruno = self.atelier(humain("bruno"))
+        for tentative in (lambda: bruno.publier(identifiant), lambda: bruno.etat_publication(identifiant),
+                          lambda: bruno.etat_publication("pub_" + "0" * 32)):
+            with self.assertRaisesRegex(InvalidRequest, "publication inconnue"):
+                tentative()
+        self.assertEqual(bruno.livrer_publications(lambda ws: None), [])
+
+
+class Interruption(Cas):
+    def test_processus_tue_pendant_un_rendu(self):
+        production = self.monte()
+        contexte = multiprocessing.get_context("spawn")
+        processus = contexte.Process(target=_rendu_sans_fin, args=(str(self.tmp), production))
+        processus.start()
+        for _ in range(600):
+            if self.appels("rendre"):
+                break
+            time.sleep(0.05)
+        # Une correction passe pendant le rendu.
+        self.assertEqual(self.alice.corriger(production, supprimer(0, 0), "pendant", 1)["version"], 2)
+        processus.kill()
+        processus.join(30)
+        self.assertEqual([t["state"] for t in self.alice.bus.state.all("Task")], ["pending"])
+        self.assertFalse(self.alice.exporter(production, "16:9", version=1)["reutilise"])
+        self.assertEqual([t["state"] for t in self.alice.bus.state.all("Task")], ["failed", "succeeded"])
+        rendus = self.tmp / "racine" / self.ws / production / "rendus"
+        self.assertEqual([f.name for f in rendus.iterdir()], ["v1-16x9.mp4"])
+        self.assertEqual(list((self.tmp / "racine").glob("travail-*")), [])
+
+
 class Droits(Cas):
     def test_agent_n_approuve_pas(self):
         agent = self.agent()
@@ -272,6 +354,17 @@ class Fichiers(Cas):
         self.assertEqual([t["state"] for t in self.alice.bus.state.all("Task")], ["failed"])
         self.assertFalse(self.alice.exporter(production, "16:9")["reutilise"])
         self.assertEqual(len(self.alice.lister_versions(production)), 1)
+
+
+class MoteurSansFin(FauxMoteur):
+    def rendre(self, document, medias, ratio, sortie, dossier):
+        Path(sortie).write_bytes(b"partiel")
+        self._noter("rendre")
+        time.sleep(120)
+
+
+def _rendu_sans_fin(tmp, production):
+    ouvrir(tmp, humain("alice"), moteur=MoteurSansFin(Path(tmp) / "appels.txt")).exporter(production, "16:9")
 
 
 def _processus(tmp, action, production, numero, barriere, file):
