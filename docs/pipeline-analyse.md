@@ -1,13 +1,14 @@
-# Pipeline d'analyse — socle (PLT-996)
+# Pipeline d'analyse — socle (PLT-996) et scènes (PLT-998)
 
-Première tranche de PLT-871 : un rush **déjà ingéré** produit un rapport
-technique et un index de segments persistés, sans WhisperX ni PySceneDetect
-(tranches 2 et 3).
+Tranches 1 et 2 de PLT-871 : un rush **déjà ingéré** produit un rapport
+technique et un index de segments persistés, dont les scènes détectées par
+PySceneDetect. WhisperX viendra en tranche 3 (PLT-999).
 
 | Module | Rôle |
 |---|---|
 | `content_factory/analysis.py` | Contrat d'analyse versionné, port `Analyzer`, service, index de segments. |
-| `content_factory/schemas/v1/analysis.schema.json` | Schéma `analysis/v1` : `TechnicalReport`, `Segment`, `AnalysisJob`. |
+| `content_factory/scenes.py` | Analyseur `scenes/v1` : détection de scènes avec PySceneDetect (optionnel). |
+| `content_factory/schemas/v1/analysis.schema.json` | Schéma `analysis/v1` : `TechnicalReport`, `Segment`, `AnalysisJob`, et export `TimecodeExport`. |
 | `content_factory/media.py` | `FfmpegToolchain.probe` : seule source du rapport technique. |
 
 ## Contrat versionné (`analysis/v1`)
@@ -42,8 +43,59 @@ Un analyseur ne produit que des `SegmentDraft` (`start_ms`, `end_ms`,
 `source`) : le service attribue l'identité, l'`analysis_id` et rattache chaque
 segment à l'**asset original** (remontée de `parent_asset_id`, donc un proxy
 analyse le rush d'origine). `TechnicalAnalyzer` (`ffprobe/v1`) est l'analyseur
-de cette tranche : rapport seul, aucun segment. Les tranches 2 et 3
-implémenteront `whisperx/v1` (parole) et `scenes/v1` (plans PySceneDetect).
+par défaut : rapport seul, aucun segment. `SceneAnalyzer` (`scenes/v1`) détecte
+les scènes. La tranche 3 implémentera `whisperx/v1` (parole).
+
+## Détection de scènes (`scenes/v1`)
+
+```python
+service.analyze(asset_id, workspace_id=…, analyzer=SceneAnalyzer())
+```
+
+- **Résultat** : des segments `scene` contigus, bornés par la durée du rapport.
+  Un média sans coupe donne une seule scène. Une vidéo illisible est un échec visible.
+- **Réglages fixes** : `ContentDetector`, seuil 27, scène de 0,6 s au moins.
+- **Dépendance optionnelle** : `pip install '.[scenes]'`. Si elle est absente ou à
+  une autre version, `SceneAnalyzer()` lève `DependencyMissing` avant tout job :
+  aucune tentative n'est consommée.
+- **Changer une version ou un réglage** (PR Renovate comprise) : changer aussi
+  `PYSCENEDETECT_VERSION` si besoin, et passer à `scenes/v2`. Sinon les anciens
+  résultats sont renvoyés comme s'ils étaient à jour.
+
+Limites : seules les coupes franches sont détectées, pas les fondus. Un fichier
+tronqué peut être décodé en partie sans erreur ; la dernière scène finit alors
+avant `duration_ms`.
+
+Licences, vérifiées le 22/12/2026 dans les paquets installés :
+
+| Paquet | Licence |
+|---|---|
+| `scenedetect-headless` 0.7.4 (variante officielle sans interface graphique) | BSD-3-Clause |
+| `opencv-python-headless` 5.1.0.95 | Apache-2.0 ; le binaire embarque FFmpeg (voir `LICENSE-3RD-PARTY.txt`) |
+
+Une distribution du produit avec ces binaires demande de joindre leurs avis de licence.
+
+## Export des timecodes (`timecodes/v1`)
+
+`export_timecodes(asset_id, workspace_id=…, analyzer_version="scenes/v1")` renvoie
+un document JSON, validé contre `TimecodeExport` :
+
+```json
+{
+  "schema_version": "timecodes/v1",
+  "workspace_id": "…", "original_asset_id": "…", "asset_id": "…",
+  "analysis_id": "analysis_…", "analyzer_version": "scenes/v1",
+  "segments": [
+    {"index": 1, "segment_id": "segment_…", "source": "scene",
+     "start_ms": 0, "end_ms": 1000, "start": "00:00:00.000", "end": "00:00:01.000"}
+  ]
+}
+```
+
+- `start` et `end` sont au format `HH:MM:SS.mmm` : temps écoulé depuis le début du
+  média, pas un timecode SMPTE (aucun numéro d'image, aucune cadence).
+- `start_ms` et `end_ms` font foi. `end` est exclu.
+- Un asset sans analyse réussie de cette version lève `NotFound`.
 
 ## Jobs idempotents et reprises bornées
 
@@ -65,7 +117,9 @@ porte d'entrée :
 
 - `report_for(asset_id, workspace_id=…)` : rapport de la dernière analyse
   réussie (filtrable par `analyzer_version`).
-- `segments_for(asset_id, workspace_id=…)` : segments triés par début.
+- `segments_for(asset_id, workspace_id=…)` : segments triés par début. Sans
+  `analyzer_version`, réunit la dernière analyse réussie de chaque analyseur
+  (`scenes`, `whisperx`…) : un analyseur ne masque pas les autres.
 - `segments_between(asset_id, workspace_id=…, start_ms, end_ms)` : segments qui
   recouvrent `[start_ms, end_ms[`.
 - `job(job_id, workspace_id=…)` et `jobs(workspace_id=…, asset_id=…)`.
@@ -111,4 +165,4 @@ Un seul essai détient un job à la fois.
 
 ## Hors périmètre
 
-Transcription, détection de scènes, benchmark, déploiement.
+Transcription, benchmark, déploiement.

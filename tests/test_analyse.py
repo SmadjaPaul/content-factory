@@ -339,12 +339,25 @@ class TestIdempotence(AnalysisCase):
         self.analysis.analyze(asset.id, workspace_id=WORKSPACE_A, analyzer=parole)
         self.assertEqual(2, len(self.store.list("analysis_jobs", asset_id=asset.id)))
         self.assertEqual(2, len(self.store.list("analysis_reports", asset_id=asset.id)))
-        # L'index par défaut suit l'analyse la plus récente, filtrable par version.
-        self.assertEqual(["speech"], [s.source for s in
+        # L'index par défaut réunit les analyseurs, et reste filtrable par version.
+        self.assertEqual(["speech", "scene"], [s.source for s in
                                       self.analysis.segments_for(asset.id,
                                                                  workspace_id=WORKSPACE_A)])
         self.assertEqual(["scene"], [s.source for s in self.analysis.segments_for(
             asset.id, workspace_id=WORKSPACE_A, analyzer_version="scenes/v1")])
+
+    def test_l_index_garde_la_derniere_analyse_de_chaque_analyseur(self):
+        asset = self.ingest()
+        for analyseur in (FakeSceneAnalyzer([SegmentDraft(0, 500, "speech")], version="whisperx/v1"),
+                          FakeSceneAnalyzer([SegmentDraft(0, 1_000)], version="scenes/v1"),
+                          FakeSceneAnalyzer([SegmentDraft(0, 2_000)], version="scenes/v2"),
+                          None):  # rapport technique seul, sans segment
+            self.analysis.analyze(asset.id, workspace_id=WORKSPACE_A, analyzer=analyseur)
+            self.clock.advance(1.0)
+        # scenes/v2 remplace scenes/v1 ; ni lui ni le rapport ne masquent la parole.
+        self.assertEqual([("whisperx/v1", 500), ("scenes/v2", 2_000)], [
+            (s.analyzer_version, s.end_ms)
+            for s in self.analysis.segments_for(asset.id, workspace_id=WORKSPACE_A)])
 
 
 class TestRepriseApresEchec(AnalysisCase):
@@ -370,6 +383,13 @@ class TestRepriseApresEchec(AnalysisCase):
                          (repris.id, repris.state, repris.attempts, repris.error))
         self.assertIsNotNone(self.analysis.report_for(asset.id, workspace_id=WORKSPACE_A))
         self.assertEqual(1, len(self.analysis.segments_for(asset.id, workspace_id=WORKSPACE_A)))
+
+    def test_un_caractere_nul_n_atteint_pas_la_base(self):
+        asset = self.ingest()
+        analyseur = FakeSceneAnalyzer(fail_times=1, error="flux\x00 illisible")
+        with self.assertRaises(InvalidRequest):
+            self.analysis.analyze(asset.id, workspace_id=WORKSPACE_A, analyzer=analyseur)
+        self.assertEqual("flux illisible", self.analysis.jobs(workspace_id=WORKSPACE_A)[0].error)
 
     def test_une_ecriture_partielle_ne_duplique_rien_a_la_reprise(self):
         asset = self.ingest()

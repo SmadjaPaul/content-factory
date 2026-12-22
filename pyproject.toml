@@ -8,6 +8,9 @@ description = "Contrats métier et format intermédiaire de montage de la Conten
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
+[project.optional-dependencies]
+# Détection de scènes (PLT-998). Changer une version : voir docs/pipeline-analyse.md.
+scenes = ["scenedetect-headless==0.7.4", "opencv-python-headless==5.1.0.95"]
 [tool.setuptools]
 packages = ["content_factory"]
 [tool.setuptools.package-data]
