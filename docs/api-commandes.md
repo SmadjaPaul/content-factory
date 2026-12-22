@@ -49,7 +49,9 @@ inattendu ou un type incorrect est refusé avant toute exécution.
   de la délégation, des `scopes` du jeton et du rôle **courant** du délégant.
   Une délégation absente, étrangère, expirée ou révoquée est refusée.
 * **Réservé aux humains**, jamais délégable : `approval.decide`,
-  `delegation.grant`, `delegation.revoke` et la transition vers `approved`.
+  `publication.publish`, `delegation.grant`, `delegation.revoke` et la
+  transition vers `approved` ou `published`. Un agent peut préparer une
+  publication (`publication.enqueue`), pas la diffuser.
 
 Une nouvelle commande de décision doit porter `human_only=True` dans
 `COMMAND_SPECS`.

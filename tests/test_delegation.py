@@ -221,15 +221,25 @@ class TestDecisionHumaine(Base):
         self.refuse("décision humaine", agent, "delegation.grant", {
             "agent": "autre@agent", "permissions": ["task.enqueue"], "expires_at": iso(DEBUT + 60)})
 
-    def test_un_agent_delegue_ne_publie_pas_sans_approbation_humaine(self):
+    def test_un_agent_ne_publie_pas_meme_apres_approbation_humaine(self):
         publication = self.ok("alice", "publication.enqueue", {
             **CHARGE["publication"], "production_id": self.production,
             "edit_version_id": self.version})["publication_id"]
-        # Étape forcée en base : la publication vérifie elle-même l'approbation.
-        self.state.put("Production", dict(self.state.get("Production", self.production), stage="approved"))
-        delegation = self.deleguer("publication.publish", par="alice")
-        self.refuse("aucune approbation", self.hermes(delegation), "publication.publish",
+        self.ok("carol", "approval.decide", self.approbation)
+        self.ok("alice", "production.transition", {"production_id": self.production, "to_stage": "approved"})
+        # Délégation forgée directement en base : la règle ne dépend pas de l'octroi.
+        forgee = make_entity("Delegation", id=new_id("Delegation"), workspace_id=self.espace,
+                             delegator="alice", agent=HERMES,
+                             permissions=["publication.publish", "production.transition"],
+                             expires_at=iso(DEBUT + 3600), created_at=iso(DEBUT))
+        self.state.put("Delegation", forgee)
+        agent = self.hermes(forgee["id"])
+        self.refuse("décision humaine", agent, "publication.publish",
                     {"production_id": self.production, "publication_id": publication})
+        self.refuse("décision humaine", agent, "production.transition",
+                    {"production_id": self.production, "to_stage": "published"})
+        self.assertEqual("approved", self.state.get("Production", self.production)["stage"])
+        self.assertEqual("draft", self.state.get("Publication", publication)["state"])
 
 
 class TestOctroi(Base):
@@ -237,7 +247,7 @@ class TestOctroi(Base):
         return {"agent": HERMES, "permissions": ["task.enqueue"], "expires_at": iso(DEBUT + 60), **champs}
 
     def test_on_ne_delegue_ni_plus_que_ses_droits_ni_une_decision_humaine(self):
-        self.refuse("qu'il n'a pas", "bob", "delegation.grant", self.octroi(permissions=["publication.publish"]))
+        self.refuse("qu'il n'a pas", "bob", "delegation.grant", self.octroi(permissions=["publication.enqueue"]))
         for kind in (k for k, spec in COMMAND_SPECS.items() if spec.human_only):
             with self.subTest(kind=kind):
                 self.refuse("non délégable", "alice", "delegation.grant", self.octroi(permissions=[kind]))

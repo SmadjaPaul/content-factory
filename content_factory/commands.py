@@ -64,7 +64,7 @@ COMMAND_SPECS: dict[str, CommandSpec] = {
         CommandSpec("review.comment.add", frozenset({"owner", "editor", "reviewer"}), ("production_id", "edit_version_id", "body"), ("anchor",)),
         CommandSpec("approval.decide", frozenset({"owner", "reviewer"}), ("production_id", "edit_version_id", "decision"), ("reason",), human_only=True),
         CommandSpec("publication.enqueue", frozenset({"owner", "publisher"}), ("production_id", "edit_version_id", "target"), ("caption",)),
-        CommandSpec("publication.publish", frozenset({"owner", "publisher"}), ("production_id",), ("publication_id", "edit_version_id", "external_post_id")),
+        CommandSpec("publication.publish", frozenset({"owner", "publisher"}), ("production_id",), ("publication_id", "edit_version_id", "external_post_id"), human_only=True),
         CommandSpec("delegation.grant", frozenset({"owner", "editor", "reviewer", "publisher"}), ("agent", "permissions", "expires_at"), human_only=True),
         CommandSpec("delegation.revoke", frozenset({"owner", "editor", "reviewer", "publisher"}), ("delegation_id",), human_only=True),
     )
@@ -207,7 +207,7 @@ class CommandBus:
         """
         kind = enveloppe["kind"]
         if COMMAND_SPECS[kind].human_only or (
-                kind == "production.transition" and enveloppe["payload"].get("to_stage") == "approved"):
+                kind == "production.transition" and enveloppe["payload"].get("to_stage") in ("approved", "published")):
             raise PermissionDenied(f"{kind!r} est une décision humaine : refusée à un agent")
         delegation = self._delegation(enveloppe["workspace_id"], agent)
         # Même refus pour une délégation absente, d'un autre agent ou d'un autre workspace.
