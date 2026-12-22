@@ -38,6 +38,33 @@ inattendu ou un type incorrect est refusé avant toute exécution.
 
 ---
 
+### Principal et délégation
+
+`CommandBus.execute(enveloppe, principal=…)` exige l'identité authentifiée
+(`identity.py`). Un `actor` différent du principal est refusé.
+
+* **Humain** : son rôle dans le workspace fixe ses droits.
+* **Agent** : aucun droit propre, même avec un rôle dans le workspace. Il agit
+  par la délégation que porte son jeton (`delegation_id`), dans l'intersection
+  de la délégation, des `scopes` du jeton et du rôle **courant** du délégant.
+  Une délégation absente, étrangère, expirée ou révoquée est refusée.
+* **Réservé aux humains**, jamais délégable : `approval.decide`,
+  `publication.publish`, `delegation.grant`, `delegation.revoke` et la
+  transition vers `approved` ou `published`. Un agent peut préparer une
+  publication (`publication.enqueue`), pas la diffuser.
+
+Une nouvelle commande de décision doit porter `human_only=True` dans
+`COMMAND_SPECS`.
+
+| `kind` | Payload | Effet |
+|---|---|---|
+| `delegation.grant` | `agent`, `permissions`, `expires_at` (ISO 8601 avec fuseau) | délègue une partie de ses propres droits |
+| `delegation.revoke` | `delegation_id` | révocation immédiate, par le délégant ou un `owner` |
+
+Les droits sont revus à **chaque** appel, rejeu compris. Un refus
+d'autorisation est audité mais pas mémorisé : la même clé peut resservir une
+fois le droit rétabli.
+
 ### Isolation
 
 Avant tout gestionnaire, le bus vérifie que chaque référence de la charge utile
@@ -47,8 +74,30 @@ l'enveloppe et, si un `production_id` est fourni, à cette production. Une entit
 d'un autre workspace et une entité absente donnent le même refus. Preuve :
 `tests/test_isolation.py`, trois workspaces croisés deux à deux.
 
-Hors de ce contrôle : les références **internes** au document de montage
-(`document.production_id`, `sources[].media_asset_id`, `object_ref`).
+Les références d'objets suivent la même règle, avec le même refus :
+
+* une clé déposée (`media.register`, `rendition.register`, `output_refs`,
+  overlay du document) a la forme `<préfixe>/<workspace_id>/…`
+  (`storage.object_key`), sans segment vide, `.` ou `..` ;
+* dans le document de montage, `production_id` est celui de la commande, chaque
+  `media_asset_id` appartient au workspace, et `object_ref` est l'objet de cet
+  asset ou l'une de ses renditions.
+
+Le stockage n'est pas interrogé : un refus ne dit pas si l'objet existe.
+`document.edit_sequence_id` n'est ni contrôlé ni utilisé : la séquence est celle
+du payload.
+
+L'autorisation précède la lecture de la clé d'idempotence. Le refus d'un
+principal étranger au workspace va dans `CommandBus.denied`, pas dans l'audit du
+workspace.
+
+### Approbation
+
+`production.transition` vers `approved` ou `published` exige une approbation
+humaine en vigueur sur la version courante de chaque séquence. La **dernière**
+décision l'emporte : un `rejected` ou un `changes_requested` annule
+l'approbation précédente, y compris pour `publication.publish`. Celle-ci refuse
+aussi une publication dont la version n'est plus la version courante.
 
 ---
 
@@ -62,7 +111,7 @@ Hors de ce contrôle : les références **internes** au document de montage
 | Même clé, payload ou acteur différent | `ConflictError` — la clé est déjà utilisée pour une autre commande |
 | Clé absente | la commande est exécutée, le résultat et l'empreinte de la demande sont mémorisés |
 
-Le résultat mémorisé couvre **les refus métier** aussi : un rejeu renvoie le
+Le résultat mémorisé couvre **les refus métier** aussi (pas les refus d'autorisation, §1) : un rejeu renvoie le
 même refus, avec le même message. Une commande est donc déterministe d'un
 rejeu à l'autre.
 

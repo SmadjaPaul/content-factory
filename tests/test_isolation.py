@@ -13,6 +13,9 @@ from pathlib import Path
 from content_factory.commands import COMMAND_SPECS, REFERENCES, CommandBus
 from content_factory.entities import AuditLog, Store, make_entity, new_id, utcnow_iso
 from content_factory.errors import ConflictError
+from content_factory.identity import HumanPrincipal
+
+from tests.helpers import montage
 
 FIXTURES = Path(__file__).parent / "fixtures" / "v1"
 CHARGE = json.loads((FIXTURES / "commandes.json").read_text(encoding="utf-8"))
@@ -38,12 +41,16 @@ class TestIsolation(unittest.TestCase):
         return self.bus.execute({
             "id": new_id("Command"), "kind": kind, "idempotency_key": cle or f"cle-{self.compteur}",
             "actor": sujet or f"proprio-{nom}", "workspace_id": self.espaces[nom],
-            "payload": payload, "created_at": utcnow_iso()})
+            "payload": payload, "created_at": utcnow_iso()},
+            principal=HumanPrincipal(subject=sujet or f"proprio-{nom}"))
 
     def ok(self, nom, kind, payload):
         resultat = self.envoyer(nom, kind, payload)
         self.assertEqual("ok", resultat.status, resultat.error)
         return resultat.result
+
+    def montage(self, nom, production):
+        return montage(self.state, self.espaces[nom], production, DOCUMENT)
 
     def parcours(self, nom):
         """Une production en revue, avec asset, tâche, version et publication."""
@@ -51,16 +58,20 @@ class TestIsolation(unittest.TestCase):
         asset = self.ok(nom, "media.register", {
             "provenance": {"source": "upload", "sha256": SHA},
             "media": {"duration_ms": 1000, "fps": 25, "width": 1280, "height": 720},
-            "object_ref": {"bucket": "cf-originals", "key": f"{nom}/rush.mp4"}})["media_asset_id"]
+            "object_ref": {"bucket": "cf-originals", "key": f"originals/{self.espaces[nom]}/rush.mp4"}})["media_asset_id"]
         tache = self.ok(nom, "task.enqueue", {"production_id": production, "kind": "transcribe"})["task_id"]
         for etape in ("ingest", "analysis", "edit"):
             self.ok(nom, "production.transition", {"production_id": production, "to_stage": etape})
-        depot = self.ok(nom, "edit.version.commit", {"production_id": production, "document": DOCUMENT})
+        depot = self.ok(nom, "edit.version.commit", {
+            "production_id": production, "document": self.montage(nom, production)})
         self.ok(nom, "production.transition", {"production_id": production, "to_stage": "review"})
         publication = self.ok(nom, "publication.enqueue", {
             **CHARGE["publication"], "production_id": production,
             "edit_version_id": depot["edit_version_id"]})["publication_id"]
-        return {"production_id": production, "media_asset_id": asset, "task_id": tache,
+        delegation = self.ok(nom, "delegation.grant", {
+            "agent": "hermes@agent", "permissions": ["task.enqueue"],
+            "expires_at": "2999-01-01T00:00:00Z"})["delegation_id"]
+        return {"delegation_id": delegation, "production_id": production, "media_asset_id": asset, "task_id": tache,
                 "edit_sequence_id": depot["edit_sequence_id"], "edit_version_id": depot["edit_version_id"],
                 "publication_id": publication}
 
@@ -71,6 +82,7 @@ class TestIsolation(unittest.TestCase):
             "production.transition": {"production_id": production, "to_stage": "approved"},
             "rendition.register": {"media_asset_id": refs["media_asset_id"], "kind": "proxy",
                                    "object_ref": {"bucket": "cf-proxies", "key": "p.mp4"}, "sha256": SHA},
+            "delegation.revoke": {"delegation_id": refs["delegation_id"]},
             "task.enqueue": {"production_id": production, "kind": "transcribe"},
             "task.lease": {"task_id": refs["task_id"], "assignee": "agent-x"},
             "task.complete": {"task_id": refs["task_id"]},
@@ -150,7 +162,8 @@ class TestIsolation(unittest.TestCase):
         refs = self.refs["a"]
         base = {"production_id": refs["production_id"]}
         self.ok("a", "production.transition", {**base, "to_stage": "edit"})
-        seconde = self.ok("a", "edit.version.commit", {**base, "document": DOCUMENT})["edit_version_id"]
+        seconde = self.ok("a", "edit.version.commit", {
+            **base, "document": self.montage("a", refs["production_id"])})["edit_version_id"]
         self.ok("a", "production.transition", {**base, "to_stage": "review"})
         self.ok("a", "approval.decide", {**base, "edit_version_id": seconde, "decision": "approved"})
         self.ok("a", "production.transition", {**base, "to_stage": "approved"})
@@ -169,8 +182,11 @@ class TestIsolation(unittest.TestCase):
 
     def test_le_resultat_d_un_membre_n_est_pas_rejoue_pour_un_autre_sujet(self):
         self.envoyer("a", "production.create", CHARGE["production"], cle="partagee")
+        self.state.put("Membership", make_entity(
+            "Membership", id=new_id("Membership"), workspace_id=self.espaces["a"],
+            subject="editrice-a", role="editor", created_at=utcnow_iso()))
         with self.assertRaises(ConflictError):
-            self.envoyer("a", "production.create", CHARGE["production"], sujet="proprio-b", cle="partagee")
+            self.envoyer("a", "production.create", CHARGE["production"], sujet="editrice-a", cle="partagee")
 
     def test_un_refus_est_audite_dans_le_workspace_de_l_appelant(self):
         resultat = self.envoyer("b", "task.complete", {"task_id": self.refs["a"]["task_id"]})

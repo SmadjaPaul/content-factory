@@ -5,7 +5,9 @@ Deux natures de sujet coexistent dans la Content Factory :
 * l'**humain**, authentifié par un jeton OIDC (Authentik) : c'est le seul
   qui peut approuver une publication (règle AGENTS.md) ;
 * l'**agent** (orchestrateur Hermes, workers), porteur d'un jeton technique
-  borné à des périmètres (*scopes*).
+  borné à des périmètres (*scopes*) et à une **délégation** accordée par un
+  humain. Ses droits sont l'intersection des deux et du rôle courant de cet
+  humain (contrôle dans ``commands.py``).
 
 Un jeton d'agent ne peut jamais se substituer à un jeton humain : la
 conversion d'un principal en « acteur humain » est refusée si le jeton
@@ -100,6 +102,8 @@ class AgentPrincipal:
     subject: str
     scopes: tuple[str, ...] = ()
     display_name: str = ""
+    #: Délégation au nom de laquelle l'agent agit ; sans elle, aucun droit.
+    delegation_id: str = ""
 
     kind = "agent"
 
