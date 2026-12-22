@@ -83,7 +83,7 @@
         "id": {"type": "string", "pattern": "^pub_[0-9a-f]{32}$"}, "production_id": {"type": "string", "pattern": "^prod_[0-9a-f]{32}$"}, "edit_version_id": {"type": "string", "pattern": "^ver_[0-9a-f]{32}$"}, "target": {"type": "object"}, "state": {"enum": ["draft", "queued", "sending", "uncertain", "sent_draft", "scheduled", "published", "failed"]}, "caption": {"type": ["string", "null"]},
         "external_post_id": {"type": ["string", "null"]}, "published_at": {"type": ["string", "null"], "format": "date-time"}, "error": {"type": ["string", "null"]},
         "export_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "date": {"type": "string", "format": "date-time"}, "mode": {"enum": ["draft", "schedule", "now"]},
-        "sans_approbation": {"type": "boolean"}, "attempts": {"type": "integer", "minimum": 0}, "sent_at": {"type": "string", "format": "date-time"}
+        "sans_approbation": {"type": "boolean"}, "attempts": {"type": "integer", "minimum": 0}, "sent_at": {"type": "string", "format": "date-time"}, "delegation_id": {"type": "string", "pattern": "^deleg_[0-9a-f]{32}$"}
       }
     },
     "AuditEvent": {

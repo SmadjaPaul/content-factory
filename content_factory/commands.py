@@ -33,6 +33,7 @@ from .errors import (
 from .identity import AgentPrincipal, HumanPrincipal, Principal
 from .lifecycle import transition_production
 from .publication import (
+    DELAI_BLOCAGE,
     MODES,
     approbation_obligatoire,
     empreinte_publication,
@@ -159,6 +160,10 @@ class CommandBus:
             in_scope = True
             payload = dict(handler(self, enveloppe, role))
             erreur = None
+            if kind == "publication.publish" and isinstance(principal, AgentPrincipal):
+                # Le livreur revérifiera cette délégation avant l'envoi.
+                publication = self.state.get("Publication", payload["publication_id"])
+                self.state.put("Publication", dict(publication, delegation_id=principal.delegation_id))
         except ContentFactoryError as exc:
             payload, erreur = {}, str(exc)
         resultat = self._record(enveloppe, principal, payload, erreur, in_scope=in_scope)
@@ -222,8 +227,7 @@ class CommandBus:
         """
         kind = enveloppe["kind"]
         if COMMAND_SPECS[kind].human_only or (
-                kind == "production.transition" and enveloppe["payload"].get("to_stage") in ("approved", "published")) or (
-                kind == "publication.publish" and approbation_obligatoire(self.state, enveloppe["workspace_id"])):
+                kind == "production.transition" and enveloppe["payload"].get("to_stage") in ("approved", "published")):
             raise PermissionDenied(f"{kind!r} est une décision humaine : refusée à un agent")
         delegation = self._delegation(enveloppe["workspace_id"], agent)
         # Même refus pour une délégation absente, d'un autre agent ou d'un autre workspace.
@@ -237,7 +241,11 @@ class CommandBus:
             raise PermissionDenied(f"{kind!r} hors de la délégation {delegation['id']}")
         if kind not in agent.scopes:
             raise PermissionDenied(f"{kind!r} hors du périmètre du jeton de l'agent")
-        return self._role(enveloppe, delegation["delegator"])
+        role = self._role(enveloppe, delegation["delegator"])
+        # Après la délégation : sans elle, le refus ne révèle pas le réglage.
+        if kind == "publication.publish" and approbation_obligatoire(self.state, enveloppe["workspace_id"]):
+            raise PermissionDenied(f"{kind!r} est une décision humaine : refusée à un agent")
+        return role
 
     def _role(self, enveloppe: Mapping[str, Any], sujet: str) -> str:
         """Rôle de l'humain ``sujet`` dans le workspace, et vérification des droits."""
@@ -612,7 +620,8 @@ def _handle_publication_publish(bus: CommandBus, enveloppe: Mapping[str, Any], r
     sans_approbation = verifier_publication(bus.state, enveloppe["workspace_id"], publication)
     if obligatoire:
         _require_current_approval(bus.state, production)
-    bus.state.put("Publication", dict(publication, state="queued", sans_approbation=sans_approbation,
+    humaine = {c: v for c, v in publication.items() if c != "delegation_id"}
+    bus.state.put("Publication", dict(humaine, state="queued", sans_approbation=sans_approbation,
                                       attempts=0, error=None))
     return {"publication_id": publication["id"], "state": "queued", "sans_approbation": sans_approbation}
 
@@ -622,8 +631,11 @@ def _handle_publication_debloquer(bus: CommandBus, enveloppe: Mapping[str, Any],
     payload = enveloppe["payload"]
     _require(COMMAND_SPECS["publication.debloquer"], payload)
     publication = bus.state.get("Publication", str(payload["publication_id"]))
-    if publication["state"] not in ("sending", "uncertain"):
-        raise ConflictError(f"publication {publication['id']} en état {publication['state']!r} : rien à débloquer")
+    interrompue = (publication["state"] == "sending"
+                   and bus.clock() - _timestamp(publication["sent_at"]) > DELAI_BLOCAGE.total_seconds())
+    if publication["state"] != "uncertain" and not interrompue:
+        raise ConflictError(f"publication {publication['id']} en état {publication['state']!r} : rien à débloquer "
+                            f"(un envoi en cours se débloque après {DELAI_BLOCAGE})")
     bus.state.put("Publication", dict(publication, state="failed", error="débloquée après vérification humaine"))
     return {"publication_id": publication["id"], "state": "failed"}
 

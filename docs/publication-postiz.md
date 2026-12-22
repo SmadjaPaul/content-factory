@@ -12,7 +12,22 @@ réelle : NOT_TESTED** (aucune instance n'existe ; déploiement prévu par kube-
    appel réseau.
 3. `Livreur` (`content_factory/publication.py`), hors agent : relit les règles,
    vérifie que le fichier a le SHA-256 annoncé, envoie le média, relit les
-   règles, crée le post.
+   règles, crée le post. Chaque publication est livrée à part : une erreur sur
+   l'une n'arrête pas la file.
+
+### Export exigé
+
+`export_sha256` doit figurer dans les sorties d'une tâche `render` réussie de la
+production, avec `edit_version_id` égal à la version publiée (format de l'atelier
+local, PR #24 : `output_refs[].sha256` et `.edit_version_id`). Une rendition ne
+porte pas de version : elle ne compte pas.
+
+### Revu avant chaque envoi
+
+Version courante, refus, export, production non `failed`, réglage
+d'approbation actuel et, pour une mise en file par un agent, sa délégation (non
+révoquée, non expirée, droit et rôle du délégant). En `obligatoire`, une mise
+en file par un agent ne part pas.
 
 | État | Sens |
 |---|---|
@@ -39,14 +54,23 @@ humain (`workspace.settings`). Décision de Paul du 23/12/2026.
 * Dans les deux cas : un agent ne peut pas faire `approval.decide`, et une
   version dont la dernière décision est `rejected` ou `changes_requested` ne
   part pas.
+* Un refus visant une publication la bloque, ainsi que toute copie à
+  l'identique, tant que ce contenu exact n'est pas approuvé ensuite.
 
 ### Jamais deux envois
 
 L'API publique ne documente pas de clé d'idempotence (NOT_PROVEN). L'état
 `sending` est écrit avant l'appel. Après une coupure, le livreur cherche le post
-par `GET /posts` (intégration, texte, date). Un seul résultat : il l'adopte.
-Sinon : `uncertain`, et un humain vérifie dans Postiz avant
-`publication.debloquer`.
+par `GET /posts` et ne l'adopte que si tout concorde : intégration, texte, état
+(`DRAFT` ; `QUEUE` ou `PUBLISHED` pour une programmation ; `PUBLISHED` pour
+`now`), date, et création dans les 15 minutes après le début de l'envoi (5 s de
+dérive d'horloge tolérées). Un seul résultat : il l'adopte. Sinon :
+`uncertain`, et un humain vérifie dans Postiz avant `publication.debloquer`
+(aussi permis sur un envoi `sending` de plus de 15 minutes).
+
+`GET /posts` ne renvoie pas de date de création : elle est lue dans
+l'identifiant (`cuid()`, schéma Prisma de la v2.30.1). Ce format n'est pas
+garanti par l'API ; s'il change, le rapprochement répond `uncertain`.
 
 Seules les demandes dont on sait qu'elles n'ont rien créé repassent en file
 (429, connexion refusée, échec du téléversement), 5 fois au plus. Le livreur ne
@@ -59,7 +83,8 @@ temporise pas : l'appelant choisit le rythme.
   les comptes de son organisation Postiz : **deux workspaces = deux
   organisations**, avec chacune sa clé.
 * `POSTIZ_HTTP_HOST` : un seul nom d'hôte interne accepté en http, en plus de
-  `127.0.0.1`. Sinon https.
+  `127.0.0.1`. Sinon https. Hôte et port simples (pas d'IPv6).
+* Réponse lue à 1 Mo au plus.
 * Aucune redirection suivie, proxy d'environnement ignoré, clé absente des
   erreurs, de l'audit et des états.
 
@@ -97,7 +122,7 @@ La commande finit par `PASS` ou par une erreur.
 | Contenu modifié après approbation, export différent, clé absente, 3 workspaces | testé (unitaire) |
 | Toute réponse d'une vraie instance | **NOT_TESTED** |
 | Rendu des retours à la ligne et des caractères `&`, `>` sur chaque réseau | NOT_PROVEN |
-| Que `export_sha256` soit bien un rendu de la version | NOT_PROVEN : la commande reçoit l'empreinte de l'appelant |
+| Export lié à un rendu de la version | testé. Limite : un agent qui a `task.enqueue` et `task.complete` peut déclarer un faux rendu ; en `obligatoire`, l'humain approuve l'empreinte |
 | Deux livreurs simultanés sur SQLite | NOT_TESTED |
 | Branchement du livreur à l'atelier local ou au serveur web | non fait |
 

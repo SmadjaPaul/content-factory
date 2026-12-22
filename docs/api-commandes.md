@@ -155,7 +155,7 @@ prochain numéro de version de la séquence) ; sinon `ConflictError`.
 | `approval.decide` | `production_id`, `edit_version_id`, `decision`, `reason?`, `publication_id?` | enregistre la décision humaine | `approval_id` |
 | `publication.enqueue` | `production_id`, `edit_version_id`, `target`, `caption?`, `export_sha256?`, `date?`, `mode?` (`draft` par défaut) | prépare la diffusion | `publication_id` |
 | `publication.publish` | `production_id`, `publication_id`, `edit_version_id?` | met en file ; l'envoi est fait par le livreur | `publication_id`, `state`, `sans_approbation` |
-| `publication.debloquer` | `production_id`, `publication_id` | un humain atteste qu'un envoi incertain n'a rien créé | `publication_id`, `state` |
+| `publication.debloquer` | `production_id`, `publication_id` | un humain atteste qu'un envoi `uncertain` (ou `sending` depuis plus de 15 min) n'a rien créé | `publication_id`, `state` |
 | `workspace.settings` | `approbation_publication` | règle l'approbation (`owner`) | `workspace_id`, `approbation_publication` |
 
 `edit.version.commit` crée la séquence « séquence principale » de la

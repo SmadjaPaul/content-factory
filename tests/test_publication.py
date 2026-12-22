@@ -13,7 +13,7 @@ from pathlib import Path
 
 from content_factory.entities import make_entity, new_id, utcnow_iso
 from content_factory.errors import InvalidEntity
-from content_factory.publication import Livreur, PostizClient, client_depuis_env
+from content_factory.publication import Livreur, PostizClient, PostizError, client_depuis_env
 from tests.test_delegation import DEBUT, HERMES, iso
 from tests.test_reserves import Parcours
 
@@ -21,6 +21,16 @@ CLE = "cle-secrete-d-essai"
 CONTENU = b"faux export mp4"
 SHA = hashlib.sha256(CONTENU).hexdigest()
 TEXTE = "Épisode 12 & la suite"
+
+
+def post(cree_le, **champs):
+    """Un élément de ``GET /posts``, identifiant ``cuid`` daté."""
+    nombre, texte = int(cree_le * 1000), ""
+    while nombre:
+        nombre, reste = divmod(nombre, 36)
+        texte = "0123456789abcdefghijklmnopqrstuvwxyz"[reste] + texte
+    return {"id": f"c{texte}{'0' * 16}", "integration": {"id": "int-1"}, "state": "DRAFT",
+            "publishDate": iso(cree_le), "content": "<p>Épisode 12 &amp; la suite</p>", **champs}
 
 
 class Transport:
@@ -54,9 +64,17 @@ class Base(Parcours):
         self.export = Path(dossier.name) / "export.mp4"
         self.export.write_bytes(CONTENU)
         self.version = self.deposer()
+        self.rendu(self.version, SHA)
         self.transport = Transport()
         client = PostizClient("https://postiz.example/api/public/v1", CLE, transport=self.transport)
         self.livreur = Livreur(self.bus, lambda _: self.export, lambda _: client)
+
+    def rendu(self, version, sha):
+        """Comme l'atelier : tâche ``render`` terminée, empreinte et version en sortie."""
+        tache = self.ok("alice", "task.enqueue", {"production_id": self.production, "kind": "render"})["task_id"]
+        self.ok("alice", "task.complete", {"task_id": tache, "output_refs": [{
+            "bucket": "exports", "key": f"exports/{self.espace}/{self.production}/v.mp4",
+            "sha256": sha, "edit_version_id": version}]})
 
     def preparer(self, **champs):
         return self.ok("alice", "publication.enqueue", {
@@ -123,6 +141,7 @@ class TestRegles(Base):
         self.ok("carol", "approval.decide", {**charge, "edit_version_id": self.version, "decision": "approved"})
         self.refuse("contenu exact", "alice", "publication.publish", {**charge, "publication_id": autre})
         approuvee = self.lue(publication)
+        self.rendu(self.version, "0" * 64)
         for champ, valeur in (("caption", "autre"), ("target", {"integration_id": "int-2"}),
                               ("export_sha256", "0" * 64), ("date", "2027-01-01T00:00:00Z"), ("mode", "now")):
             with self.subTest(champ=champ):
@@ -183,11 +202,10 @@ class TestEnvoi(Base):
     def test_reponse_perdue_le_post_existe(self):
         publication = self.en_file(date="2027-01-01T09:00:00Z")
         self.transport.reponses["POST", "/posts"] = TimeoutError()
-        self.transport.reponses["GET", "/posts"] = (200, {"posts": [{
-            "id": "post-9", "integration": {"id": "int-1"}, "publishDate": "2027-01-01T09:00:00.000Z",
-            "content": "<p>Épisode 12 &amp; la suite</p>"}]})
+        trouve = post(DEBUT + 1, publishDate="2027-01-01T09:00:00.000Z")
+        self.transport.reponses["GET", "/posts"] = (200, {"posts": [trouve]})
         resultat = self.livreur.livrer(publication)
-        self.assertEqual(("sent_draft", "post-9"), (resultat["state"], resultat["external_post_id"]))
+        self.assertEqual(("sent_draft", trouve["id"]), (resultat["state"], resultat["external_post_id"]))
         self.assertEqual(1, self.transport.nombre())
 
     def test_dans_le_doute_aucun_nouvel_envoi(self):
@@ -207,8 +225,13 @@ class TestEnvoi(Base):
 
     def test_coupure_apres_envoi_avant_enregistrement(self):
         publication = self.en_file()
-        self.state.put("Publication", dict(self.lue(publication), state="sending", sent_at=utcnow_iso()))
-        self.assertIn("envoi incertain", self.livreur.livrer(publication)["error"])
+        self.state.put("Publication", dict(self.lue(publication), state="sending", sent_at=iso(DEBUT)))
+        charge = {"production_id": self.production, "publication_id": publication}
+        self.assertEqual("sending", self.livreur.livrer(publication)["state"])
+        self.refuse("rien à débloquer", "alice", "publication.debloquer", charge)
+        self.maintenant = DEBUT + 16 * 60
+        self.assertEqual("uncertain", self.livreur.livrer(publication)["state"])
+        self.ok("alice", "publication.debloquer", charge)
         self.assertEqual(0, self.transport.nombre())
 
     def test_connexion_refusee_repasse_en_file(self):
@@ -227,6 +250,123 @@ class TestEnvoi(Base):
         self.livreur.client_pour = lambda _: None
         resultat = self.livreur.livrer(publication)
         self.assertEqual(("queued", "en attente de configuration Postiz"), (resultat["state"], resultat["error"]))
+
+
+class TestRelecture(Base):
+    """Les points de la relecture de #25, un test chacun."""
+
+    def charge(self, publication):
+        return {"production_id": self.production, "publication_id": publication}
+
+    def decision(self, publication, valeur):
+        self.ok("carol", "approval.decide", {**self.charge(publication), "edit_version_id": self.version,
+                                             "decision": valeur})
+
+    def test_1_approuver_a_ne_leve_pas_le_refus_de_b(self):
+        a, b = self.preparer(), self.preparer(caption="texte refusé")
+        self.decision(b, "rejected")
+        self.decision(a, "approved")
+        copie = self.preparer(caption="texte refusé")
+        for publication in (b, copie):
+            self.refuse("depuis le refus", self.agent(), "publication.publish", self.charge(publication))
+        self.publier(a)
+        self.decision(b, "approved")
+        self.publier(b)
+
+    def test_2_le_rapprochement_n_adopte_que_le_post_de_cet_envoi(self):
+        for mode, leurre in (
+                ("draft", post(DEBUT - 3600, publishDate=iso(DEBUT))),
+                ("draft", post(DEBUT + 1, state="PUBLISHED")),
+                ("draft", post(DEBUT + 1, publishDate=iso(DEBUT - 3600))),
+                ("draft", post(DEBUT + 1, id="vieux-brouillon")),
+                ("now", post(DEBUT + 1, state="QUEUE")),
+                ("now", post(DEBUT + 1, state="ERROR"))):
+            with self.subTest(mode=mode, leurre=leurre):
+                publication = self.preparer(mode=mode)
+                self.publier(publication)
+                self.transport.reponses["POST", "/posts"] = TimeoutError()
+                self.transport.reponses["GET", "/posts"] = (200, {"posts": [leurre]})
+                self.assertEqual("uncertain", self.livreur.livrer(publication)["state"])
+                self.assertNotEqual("published", self.etape())
+
+    def test_3_debloquer_refuse_un_envoi_en_cours(self):
+        publication, base = self.preparer(), self.transport
+
+        def pendant(methode, url, *reste):
+            if url.endswith("/posts") and methode == "POST":
+                self.refuse("rien à débloquer", "alice", "publication.debloquer", self.charge(publication))
+            return base(methode, url, *reste)
+
+        client = PostizClient("https://postiz.example/public/v1", CLE, transport=pendant)
+        self.livreur.client_pour = lambda _: client
+        self.publier(publication)
+        self.assertEqual("sent_draft", self.livreur.livrer(publication)["state"])
+
+    def test_4_une_publication_fautive_n_arrete_pas_la_file(self):
+        mauvaise, bonne = self.preparer(), self.preparer()
+        self.publier(mauvaise)
+        self.publier(bonne)
+        bon = self.livreur.client_pour(self.espace)
+        clients = iter([lambda: PostizClient("https://postiz.example/public/v1", "cle\n"), lambda: bon])
+        self.livreur.client_pour = lambda _: next(clients)()
+        self.assertEqual(["failed", "sent_draft"], [p["state"] for p in self.livreur.livrer_en_attente()])
+
+    def test_4_reponses_inattendues(self):
+        for route, reponse, etat in (
+                ("/upload", (200, {"id": {"a": 1}, "path": ["x"]}), "queued"),
+                ("/posts", (201, [{"postId": None}]), "uncertain"),
+                ("/posts", RecursionError(), "uncertain")):
+            with self.subTest(route=route, reponse=reponse):
+                self.setUp()
+                publication = self.preparer()
+                self.publier(publication)
+                self.transport.reponses["POST", route] = reponse
+                self.transport.reponses["GET", "/posts"] = (200, {"posts": ["x"]})
+                self.assertIn(self.livreur.livrer(publication)["state"], (etat, "failed"))
+        profond = PostizClient("https://postiz.example/public/v1", CLE, transport=lambda *a: (200, b"[" * 200_000))
+        with self.assertRaises(PostizError):
+            profond.integrations()
+
+    def test_5_l_export_doit_venir_d_un_rendu_de_la_version(self):
+        for sha in ("0" * 64, SHA):
+            if sha == SHA:  # rendu de l'ancienne version seulement
+                self.version = self.deposer()
+            self.refuse("export inconnu", self.agent(), "publication.publish",
+                        self.charge(self.preparer(export_sha256=sha)))
+
+    def test_6_tout_est_revu_avant_l_envoi(self):
+        def revoquer():
+            delegation = self.state.all("Delegation")[-1]["id"]
+            self.ok("alice", "delegation.revoke", {"delegation_id": delegation})
+
+        def echouer():
+            self.ok("alice", "production.transition", {"production_id": self.production, "to_stage": "failed"})
+
+        for changement in (revoquer, echouer, self.imposer_approbation):
+            with self.subTest(changement=changement.__name__):
+                self.setUp()
+                publication = self.preparer()
+                self.publier(publication, self.agent())
+                changement()
+                self.assertEqual("failed", self.livreur.livrer(publication)["state"])
+                self.assertEqual([], self.transport.appels)
+
+    def test_7_reponse_bornee_url_stricte_et_refus_identique(self):
+        for reponse in (b" " * 1_000_001 + b"[]",):
+            client = PostizClient("https://postiz.example/public/v1", CLE, transport=lambda *a: (200, reponse))
+            with self.assertRaises(PostizError):
+                client.integrations()
+        for url in ("https://postiz.example:abc/public/v1", "https://postiz.example:99999/public/v1",
+                    "https://postiz.example:0/", "http://127.0.0.1\\@evil.example/",
+                    "http://127.0.0.1%2f@evil/", "http://127.0.0.1 .evil/x"):
+            with self.subTest(url=url), self.assertRaises(InvalidEntity):
+                PostizClient(url, CLE)
+        publication, erreurs = self.preparer(), []
+        for _ in range(2):
+            erreurs.append(self.refuse("aucune délégation", self.hermes("deleg_" + "0" * 32),
+                                       "publication.publish", self.charge(publication)).error)
+            self.imposer_approbation()
+        self.assertEqual(*erreurs)
 
 
 class TestConfiguration(unittest.TestCase):

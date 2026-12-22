@@ -157,7 +157,12 @@ class TestCommandes(unittest.TestCase):
         self.avancer(production_id, "ingest", "analysis", "edit")
         version_id = self.version(production_id)
         self.avancer(production_id, "review")
-        publication = self.executer("publication.enqueue", {**CHARGE["publication"], "production_id": production_id, "edit_version_id": version_id})
+        tache = self.executer("task.enqueue", {"production_id": production_id, "kind": "render"}).result["task_id"]
+        self.executer("task.complete", {"task_id": tache, "output_refs": [{
+            "bucket": "exports", "key": f"exports/{WORKSPACE}/{production_id}/v1.mp4",
+            "sha256": "a" * 64, "edit_version_id": version_id}]})
+        publication = self.executer("publication.enqueue", {**CHARGE["publication"], "production_id": production_id,
+                                                            "edit_version_id": version_id, "export_sha256": "a" * 64})
         self.executer("approval.decide", {**CHARGE["approval"], "production_id": production_id, "edit_version_id": version_id,
                                           "publication_id": publication.result["publication_id"]}, sujet="carol")
         self.avancer(production_id, "approved")
