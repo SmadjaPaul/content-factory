@@ -13,6 +13,7 @@ import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 from content_factory.canonical import digest
 from content_factory.errors import ConflictError, InvalidRequest, NotFound
@@ -512,6 +513,26 @@ class TestWorkerDeRendu(unittest.TestCase):
             composition = build_composition(self.document, style_par_defaut(), media_urls=URLS)
             with self.assertRaisesRegex(InvalidRequest, "dépassé"):
                 HyperFramesRenderer(binary=str(binaire), timeout_seconds=0.3)(composition, "9:16")
+            time.sleep(1.2)
+            self.assertFalse(temoin.exists())
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX seulement")
+    def test_une_interruption_arrete_aussi_le_moteur(self):
+        with TemporaryDirectory() as dossier:
+            temoin = Path(dossier) / "enfant-vivant"
+            binaire = Path(dossier) / "lent"
+            binaire.write_text(f"#!/bin/sh\n(sleep 1; touch {temoin}) &\nwait\n", encoding="utf-8")
+            binaire.chmod(0o755)
+            composition = build_composition(self.document, style_par_defaut(), media_urls=URLS)
+            attendre = time.sleep
+
+            def interrompre(_):
+                attendre(0.2)  # laisser le CLI lancer son enfant
+                raise KeyboardInterrupt
+
+            with mock.patch("content_factory.render.time.sleep", interrompre):
+                with self.assertRaises(KeyboardInterrupt):
+                    HyperFramesRenderer(binary=str(binaire))(composition, "9:16")
             time.sleep(1.2)
             self.assertFalse(temoin.exists())
 

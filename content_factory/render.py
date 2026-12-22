@@ -601,7 +601,14 @@ class HyperFramesRenderer:
                         preexec_fn=self._preexec if sys.platform.startswith("linux") else None)
             except FileNotFoundError as exc:
                 raise DependencyMissing(f"binaire absent : {self.binary}") from exc
-            statut, usage = self._wait(processus)
+            try:
+                statut, usage = self._wait(processus)
+            finally:
+                # Interruption (Ctrl-C) : le CLI est hors du groupe du worker et
+                # ne reçoit pas le signal ; son groupe est arrêté ici.
+                if processus.returncode is None:
+                    os.killpg(processus.pid, signal.SIGKILL)
+                    processus.wait()
             diviseur = 1024 * 1024 if sys.platform == "darwin" else 1024
             self.last_usage = (usage.ru_utime + usage.ru_stime, int(usage.ru_maxrss / diviseur))
             if os.waitstatus_to_exitcode(statut) != 0:
