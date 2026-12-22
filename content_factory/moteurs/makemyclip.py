@@ -16,6 +16,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import wave
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional
@@ -107,22 +108,35 @@ class MakeMyClip:
 
     def transcrire(self, media: Path, dossier: Path, *, source_id: str = "src-1",
                    langue: str = "fr") -> list[dict[str, Any]]:
-        whisper = self._outil("MAKEMYCLIP_WHISPER_PATH", "whisper-cli")
-        commande = [whisper, "-m", self._fichier("MAKEMYCLIP_WHISPER_MODEL"), "-l", langue,
-                    "-ml", "1", "-sow", "-oj", "-np"]
-        if self.env.get("CF_WHISPER_VAD_MODEL"):
-            commande += ["--vad", "-vm", self._fichier("CF_WHISPER_VAD_MODEL")]
+        # Pas de VAD (donc pas MAKEMYCLIP_WHISPER_PATH, qui l'ajoute) : il décale les dates des mots.
+        whisper = self._outil("CF_WHISPER_PATH", "whisper-cli")
+        modele = self._fichier("MAKEMYCLIP_WHISPER_MODEL")
+        pcm = self._pcm(media, "-", "-f", "s16le")
+        niveaux = audio.energies(pcm)
+        morceaux = audio.troncons(niveaux)
+        if not morceaux:
+            return []
+        par_ms = audio.FREQUENCE // 1000 * 2  # octets
+        mots: list[dict[str, Any]] = []
         with self._jetable(dossier, "transcription-") as travail:
-            son = travail / "son.wav"
-            self._pcm(media, str(son), "-c:a", "pcm_s16le")
-            self._lancer([*commande, "-f", str(son), "-of", str(travail / "mots")], verrou=True)
-            try:
-                brut = json.loads((travail / "mots.json").read_bytes().decode("utf-8", "replace"))
-            except (OSError, ValueError) as erreur:
-                raise ErreurMoteur(f"transcription illisible : {erreur}") from None
-            niveaux = self._energies(son)
-        mots = audio.recaler(mots_de_whisper(brut), niveaux)
-        return [{"id": i, "source_id": source_id, **mot} for i, mot in enumerate(mots)]
+            fichiers = [travail / f"{rang}.wav" for rang in range(len(morceaux))]
+            for fichier, (debut, fin) in zip(fichiers, morceaux):
+                with wave.open(str(fichier), "wb") as son:
+                    son.setparams((1, 2, audio.FREQUENCE, 0, "NONE", ""))
+                    son.writeframes(pcm[debut * par_ms:fin * par_ms])
+            # Un seul processus pour tous les morceaux : le modèle n'est chargé qu'une fois.
+            self._lancer([whisper, "-m", modele, "-l", langue, "-ml", "1", "-sow", "-oj", "-np",
+                          *map(str, fichiers)], verrou=True)
+            for fichier, (debut, fin) in zip(fichiers, morceaux):
+                try:
+                    brut = json.loads(Path(f"{fichier}.json").read_bytes().decode("utf-8", "replace"))
+                except (OSError, ValueError) as erreur:
+                    raise ErreurMoteur(f"transcription illisible : {erreur}") from None
+                for mot in mots_de_whisper(brut):
+                    depart = min(debut + mot["debut_ms"], fin - audio.PAS_MS)
+                    mots.append({"texte": mot["texte"], "debut_ms": depart,
+                                 "fin_ms": max(depart + audio.PAS_MS, min(debut + mot["fin_ms"], fin))})
+        return [{"id": i, "source_id": source_id, **mot} for i, mot in enumerate(audio.recaler(mots, niveaux))]
 
     # --- Rendu -------------------------------------------------------------
 
@@ -169,6 +183,8 @@ def mots_de_whisper(brut: Mapping[str, Any]) -> list[dict[str, Any]]:
         debut, fin = segment["offsets"]["from"], segment["offsets"]["to"]
         if not texte or re.fullmatch(r"\[.*\]|\(.*\)|\*.*\*|♪+", texte):
             continue  # annotations (« [Musique] ») : ce ne sont pas des mots
+        if re.fullmatch(r"[-–—]+", texte):
+            continue  # tiret de changement de locuteur : ne doit pas finir en sous-titre
         if not re.search(r"\w", texte):
             if mots:
                 mots[-1]["texte"] += texte if texte in ".,…" else f" {texte}"
@@ -238,6 +254,7 @@ def traduire(document: Mapping[str, Any], ratio: str,
     if fit not in _FIT or not all(isinstance(v, (int, float)) and 0 <= v <= 1 for v in (x, y)):
         raise InvalidRequest(f"cadrage invalide : fit parmi {_FIT}, x et y entre 0 et 1")
 
+    par_plan = (document.get("correction") or {}).get("cadrage") or {}
     clips = []
     for rang, plan in enumerate(plans, 1):
         element: dict[str, Any] = {
@@ -245,8 +262,11 @@ def traduire(document: Mapping[str, Any], ratio: str,
             "startSec": plan.get("start_ms", 0) / 1000, "sourceInSec": plan["in_ms"] / 1000,
             "sourceOutSec": plan["out_ms"] / 1000, "effects": _effets(par_place[place(plan)]),
         }
-        if (x, y) != (0.5, 0.5):
-            element["transform"] = {"x": x, "y": y}
+        # Le cadrage porté par le document (par plan) prime sur celui de l'appel.
+        choisi = par_plan.get(plan["id"]) or {}
+        px, py = choisi.get("x", x), choisi.get("y", y)
+        if fit == "cover" and (px, py) != (0.5, 0.5):
+            element["transform"] = {"x": px, "y": py}
         clips.append(element)
 
     pistes_rendu = [{"id": "v0", "kind": "video", "muted": False, "transitions": [], "clips": clips}]

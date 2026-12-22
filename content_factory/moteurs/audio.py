@@ -15,7 +15,8 @@ from typing import Any, Mapping, Sequence
 FREQUENCE = 16000
 PAS_MS = 10
 _PAR_FENETRE = FREQUENCE * PAS_MS // 1000
-CREUX_MS = 80          # un silence plus court fait partie du mot
+CREUX_MS = 200         # plus court : occlusive ou liaison, le mot continue
+MOT_MIN_MS = 60
 RACCORD_MS = 150       # un bord aussi près d'un silence est ramené sur ce silence
 JONCTION_MS = 60       # recherche du creux d'énergie entre deux mots collés
 
@@ -40,7 +41,7 @@ def seuil(niveaux: Sequence[float]) -> float:
         return -45.0
     tries = sorted(niveaux)
     bruit, voix = tries[len(tries) // 10], tries[len(tries) * 95 // 100]
-    return min(max(bruit + 8, voix - 30), voix - 10)
+    return max(min(max(bruit + 8, voix - 30), voix - 10), -70.0)  # sous -70 dBFS : silence
 
 
 def silences(niveaux: Sequence[float], minimum_ms: int = CREUX_MS) -> list[tuple[int, int]]:
@@ -56,6 +57,25 @@ def silences(niveaux: Sequence[float], minimum_ms: int = CREUX_MS) -> list[tuple
     return plages
 
 
+def troncons(niveaux: Sequence[float], minimum_ms: int = 10_000,
+             maximum_ms: int = 28_000) -> list[tuple[int, int]]:
+    """Découpe en morceaux de 10 à 28 s, au milieu des pauses.
+
+    Sur un fichier entier, Whisper dérive de plusieurs secondes ; par morceaux,
+    l'erreur reste bornée. Les morceaux sans voix sont écartés.
+    """
+    total, coupes = len(niveaux) * PAS_MS, [0]
+    creux = silences(niveaux)
+    for a, b in [*creux, (total, total)]:
+        milieu = (a + b) // 2
+        while milieu - coupes[-1] > maximum_ms:  # pas de pause : coupe franche
+            coupes.append(coupes[-1] + maximum_ms)
+        if milieu - coupes[-1] >= minimum_ms and total - milieu > 1000:
+            coupes.append(milieu)
+    voix = _voix(creux, total)
+    return [(a, b) for a, b in zip(coupes, [*coupes[1:], total]) if any(c < b and d > a for c, d in voix)]
+
+
 def _voix(creux: Sequence[tuple[int, int]], duree: int) -> list[tuple[int, int]]:
     """Complément des silences sur [0, duree]."""
     bords = [0, *[b for plage in creux for b in plage], duree]
@@ -69,7 +89,7 @@ def recaler(mots: Sequence[Mapping[str, Any]], niveaux: Sequence[float]) -> list
     - un mot daté entièrement dans un silence est déplacé à la reprise de la voix ;
     - un bord proche d'un silence est collé à ce silence ;
     - entre deux mots collés, la jonction va au creux d'énergie le plus proche.
-    Résultat sans chevauchement, chaque mot durant au moins 10 ms.
+    Résultat trié, sans chevauchement.
     """
     duree = len(niveaux) * PAS_MS
     voix = _voix(silences(niveaux), duree)
@@ -94,19 +114,21 @@ def recaler(mots: Sequence[Mapping[str, Any]], niveaux: Sequence[float]) -> list
         ecart = mot["debut_ms"] - precedent["fin_ms"]
         if ecart > 2 * JONCTION_MS:
             continue
-        a = max(precedent["debut_ms"] + PAS_MS, min(precedent["fin_ms"], mot["debut_ms"]) - JONCTION_MS)
-        b = min(mot["fin_ms"] - PAS_MS, max(precedent["fin_ms"], mot["debut_ms"]) + JONCTION_MS)
+        a = max(precedent["debut_ms"] + MOT_MIN_MS, min(precedent["fin_ms"], mot["debut_ms"]) - JONCTION_MS)
+        b = min(mot["fin_ms"] - MOT_MIN_MS, max(precedent["fin_ms"], mot["debut_ms"]) + JONCTION_MS)
         if ecart > 0 and any(niveaux[j] < seuil(niveaux)
                              for j in range(precedent["fin_ms"] // PAS_MS, mot["debut_ms"] // PAS_MS)):
             continue  # un vrai silence les sépare déjà
         if b > a:
             creux = min(range(a // PAS_MS, min(b // PAS_MS + 1, len(niveaux))), key=niveaux.__getitem__)
             precedent["fin_ms"] = mot["debut_ms"] = creux * PAS_MS
-    fin_precedente = 0
-    for mot in resultat:
-        mot["debut_ms"] = max(mot["debut_ms"], fin_precedente)
-        mot["fin_ms"] = max(mot["fin_ms"], mot["debut_ms"] + PAS_MS)
-        fin_precedente = mot["fin_ms"]
+    for precedent, mot in zip(resultat, resultat[1:]):
+        if mot["debut_ms"] >= precedent["fin_ms"]:
+            continue  # chevauchement : on coupe au milieu, en laissant une durée à chacun
+        plancher = precedent["debut_ms"] + MOT_MIN_MS
+        milieu = (precedent["fin_ms"] + mot["debut_ms"]) // 2
+        precedent["fin_ms"] = mot["debut_ms"] = max(plancher, min(milieu, mot["fin_ms"] - MOT_MIN_MS))
+        mot["fin_ms"] = max(mot["fin_ms"], mot["debut_ms"] + MOT_MIN_MS)
     return resultat
 
 
