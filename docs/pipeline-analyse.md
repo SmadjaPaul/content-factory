@@ -231,14 +231,24 @@ stockées, jamais d'octets média.
 **Changement du contrat avec la parole (PLT-999)** : `text`, `speaker` et `words`
 deviennent obligatoires dans `Segment` (`analysis/v1`). Un document `Segment` produit
 avant ce changement n'est plus conforme. `schema.sql` ne crée que des bases neuves et
-aucune migration n'est fournie. Une base déjà créée demande, avant la mise à jour du code :
+aucune migration automatique n'est fournie. Une base déjà créée se migre en deux temps.
 
-```sql
-ALTER TABLE analysis_segments
-    ADD COLUMN text text, ADD COLUMN speaker text,
-    ADD COLUMN words jsonb NOT NULL DEFAULT '[]';
-ALTER TABLE analysis_segments ALTER COLUMN words DROP DEFAULT;
-```
+1. **Avant** le déploiement du code, ajouter les colonnes. Le `DEFAULT` de `words` est
+   nécessaire : l'ancien code insère des segments sans cette colonne.
+
+   ```sql
+   ALTER TABLE analysis_segments
+       ADD COLUMN text text, ADD COLUMN speaker text,
+       ADD COLUMN words jsonb NOT NULL DEFAULT '[]'::jsonb;
+   ```
+
+2. **Après** le déploiement, quand aucun processus n'exécute plus l'ancien code et qu'un
+   retour arrière est exclu, retirer le `DEFAULT` pour retrouver `schema.sql`. Plus tôt,
+   chaque segment écrit par l'ancien code serait refusé (`NOT NULL`).
+
+   ```sql
+   ALTER TABLE analysis_segments ALTER COLUMN words DROP DEFAULT;
+   ```
 
 **Rétention** : `purge_deleted_assets()` vide `text`, `speaker` et `words` des segments
 de l'asset purgé et de ses dérivés directs ; les timecodes restent. Une analyse encore en cours pendant
