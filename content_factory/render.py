@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import signal
 import sys
 import time
 import uuid
@@ -514,21 +515,39 @@ class RenderWorker:
             resultats.append(resultat)
 
 
+#: Télémétrie du CLI coupée : aucun appel à un service HeyGen pour rendre.
+CLI_ENVIRONMENT = {"HYPERFRAMES_NO_TELEMETRY": "1", "DO_NOT_TRACK": "1"}
+
+
+def _cli_fps(fps: float) -> str:
+    """Cadence au format du CLI : entier, ou fraction NTSC (``30000/1001``)."""
+    if float(fps).is_integer():
+        return str(int(fps))
+    nominal = round(fps * 1.001)
+    if abs(nominal * 1000 / 1001 - fps) < 0.01:
+        return f"{nominal * 1000}/1001"
+    raise InvalidRequest(f"cadence {fps} non prise en charge par le moteur")
+
+
 class HyperFramesRenderer:
     """Renderer branché sur le CLI HyperFrames (binaire optionnel du worker).
 
-    Le pod de développement n'embarque ni Chromium ni HyperFrames : ce renderer
-    n'est donc **pas** exercé par les tests du dépôt. Il encapsule
-    l'invocation du CLI pour que le worker conteneurisé n'ait plus qu'à
-    fournir le binaire et les URL signées.
+    Version épinglée dans ``moteur/package-lock.json``. Le rendu réel est
+    exercé par ``tests/test_rendu_reel.py`` quand ``HYPERFRAMES_BIN`` désigne
+    le CLI ; sinon ces tests sont ignorés, faute de Chromium et de Node.
     """
 
     def __init__(self, *, binary: str = "hyperframes", ffmpeg: str = "ffmpeg",
-                 timeout_seconds: float = 900.0, limits: Optional[RenderLimits] = None) -> None:
+                 timeout_seconds: float = 900.0, limits: Optional[RenderLimits] = None,
+                 media_files: Optional[Mapping[str, str | os.PathLike[str]]] = None) -> None:
         self.binary = binary
         self.ffmpeg = ffmpeg
         self.limits = limits or RenderLimits()
         self.timeout_seconds = min(timeout_seconds, self.limits.max_render_seconds)
+        #: Médias déjà présents sur le worker : URL de la composition → fichier.
+        #: Le moteur ne télécharge que des URL publiques ; un stockage interne
+        #: passe donc par ici.
+        self.media_files = dict(media_files or {})
         #: (CPU s, pic RAM Mo) du dernier rendu, mesurés par wait4 sur le CLI.
         self.last_usage: Optional[tuple[float, int]] = None
 
@@ -547,29 +566,38 @@ class HyperFramesRenderer:
 
     def __call__(self, composition: Composition, ratio: str) -> bytes:
         """Rend la composition et renvoie les octets du fichier produit."""
+        import shutil
         import subprocess
         import tempfile
+        from html import escape
         from pathlib import Path
 
         from .errors import DependencyMissing
 
         with tempfile.TemporaryDirectory(prefix="hyperframes-") as dossier:
             racine = Path(dossier)
-            (racine / "composition.html").write_text(composition.html, encoding="utf-8")
-            (racine / "composition.css").write_text(composition.css, encoding="utf-8")
-            (racine / "composition.js").write_text(composition.js, encoding="utf-8")
-            sortie = racine / f"rendition-{ratio}.mp4"
-            commande = [self.binary, "render", "--input", str(racine / "composition.html"),
-                        "--output", str(sortie),
-                        "--width", str(composition.config["width"]),
-                        "--height", str(composition.config["height"]),
-                        "--fps", str(composition.config["fps"]),
-                        "--duration", str(composition.config["duration_ms"])]
+            # Projet HyperFrames : un dossier dont ``index.html`` est la racine.
+            # Résolution et durée viennent des attributs de la composition.
+            projet = racine / "projet"
+            projet.mkdir()
+            page = composition.html
+            for rang, (url, fichier) in enumerate(sorted(self.media_files.items())):
+                nom = f"media-{rang}{Path(fichier).suffix}"
+                page = page.replace(f' src="{escape(url, quote=True)}"', f' src="{nom}"')
+                try:
+                    os.link(fichier, projet / nom)
+                except OSError:  # autre système de fichiers
+                    shutil.copyfile(fichier, projet / nom)
+            (projet / "index.html").write_text(page, encoding="utf-8")
+            sortie = racine / f"rendition-{ratio.replace(':', 'x')}.mp4"
+            commande = [self.binary, "render", str(projet), "--output", str(sortie),
+                        "--fps", _cli_fps(composition.config["fps"]), "--workers", "1", "--quiet"]
             journal = racine / "stderr.log"
             try:
                 with journal.open("wb") as erreurs:
                     processus = subprocess.Popen(
                         commande, stdout=subprocess.DEVNULL, stderr=erreurs,
+                        start_new_session=True, env={**os.environ, **CLI_ENVIRONMENT},
                         preexec_fn=self._preexec if sys.platform.startswith("linux") else None)
             except FileNotFoundError as exc:
                 raise DependencyMissing(f"binaire absent : {self.binary}") from exc
@@ -577,7 +605,7 @@ class HyperFramesRenderer:
             diviseur = 1024 * 1024 if sys.platform == "darwin" else 1024
             self.last_usage = (usage.ru_utime + usage.ru_stime, int(usage.ru_maxrss / diviseur))
             if os.waitstatus_to_exitcode(statut) != 0:
-                message = journal.read_bytes().decode("utf-8", "replace").strip()[:200]
+                message = journal.read_bytes().decode("utf-8", "replace").strip()[-400:]
                 raise InvalidRequest(f"échec du rendu HyperFrames : {message}")
             return sortie.read_bytes()
 
@@ -590,7 +618,9 @@ class HyperFramesRenderer:
                 processus.returncode = os.waitstatus_to_exitcode(statut)
                 return statut, usage
             if time.monotonic() > limite:
-                processus.kill()
+                # Le CLI lance Chromium et FFmpeg : tout le groupe est arrêté,
+                # sinon ils survivent au délai et gardent CPU et mémoire.
+                os.killpg(processus.pid, signal.SIGKILL)
                 os.wait4(processus.pid, 0)
                 processus.returncode = -9
                 raise InvalidRequest(f"rendu HyperFrames dépassé ({self.timeout_seconds}s)")

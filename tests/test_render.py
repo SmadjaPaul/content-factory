@@ -27,6 +27,7 @@ from content_factory.render import (
     RenderMetrics,
     RenderService,
     RenderWorker,
+    _cli_fps,
 )
 from content_factory.storage import LocalObjectStore
 
@@ -472,6 +473,54 @@ class TestWorkerDeRendu(unittest.TestCase):
             lent.chmod(0o755)
             with self.assertRaises(InvalidRequest):
                 HyperFramesRenderer(binary=str(lent), timeout_seconds=0.3)(composition, "9:16")
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX seulement")
+    def test_le_renderer_appelle_le_cli_avec_ses_vraies_options(self):
+        with TemporaryDirectory() as dossier:
+            racine = Path(dossier)
+            binaire = racine / "faux-hyperframes"
+            binaire.write_text(
+                "#!/bin/sh\n"
+                f"printf '%s\\n' \"$@\" > {dossier}/args\n"
+                f"printf '%s' \"$HYPERFRAMES_NO_TELEMETRY$DO_NOT_TRACK\" > {dossier}/telemetrie\n"
+                f"cp -r \"$2\" {dossier}/projet\n"
+                "printf mp4 > \"$4\"\n", encoding="utf-8")
+            binaire.chmod(0o755)
+            (racine / "rush.mov").write_bytes(b"rush")
+            url = URLS["src-cam-a"] + "?a=1&b=2"
+            composition = build_composition(self.document, style_par_defaut(), ratio="16:9",
+                                            media_urls={**URLS, "src-cam-a": url})
+            octets = HyperFramesRenderer(binary=str(binaire),
+                                         media_files={url: racine / "rush.mov"})(composition, "16:9")
+            self.assertEqual(b"mp4", octets)
+            args = (racine / "args").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(["render", "--output", "--fps", "30", "--workers", "1", "--quiet"],
+                             args[:1] + args[2:3] + args[4:])
+            self.assertEqual("11", (racine / "telemetrie").read_text(encoding="utf-8"))
+            page = (racine / "projet" / "index.html").read_text(encoding="utf-8")
+            self.assertIn(' src="media-0.mov"', page)
+            self.assertNotIn("src-cam-a.mov", page)
+            self.assertEqual(b"rush", (racine / "projet" / "media-0.mov").read_bytes())
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX seulement")
+    def test_le_delai_arrete_aussi_les_processus_enfants(self):
+        with TemporaryDirectory() as dossier:
+            temoin = Path(dossier) / "enfant-vivant"
+            binaire = Path(dossier) / "lent"
+            binaire.write_text(f"#!/bin/sh\n(sleep 1; touch {temoin}) &\nwait\n", encoding="utf-8")
+            binaire.chmod(0o755)
+            composition = build_composition(self.document, style_par_defaut(), media_urls=URLS)
+            with self.assertRaisesRegex(InvalidRequest, "dépassé"):
+                HyperFramesRenderer(binary=str(binaire), timeout_seconds=0.3)(composition, "9:16")
+            time.sleep(1.2)
+            self.assertFalse(temoin.exists())
+
+    def test_la_cadence_est_au_format_du_cli(self):
+        for fps, attendu in ((30.0, "30"), (29.97, "30000/1001"), (23.976, "24000/1001"), (59.94, "60000/1001")):
+            with self.subTest(fps=fps):
+                self.assertEqual(attendu, _cli_fps(fps))
+        with self.assertRaises(InvalidRequest):
+            _cli_fps(27.3)
 
     def test_un_job_termine_n_est_ni_annule_ni_echoue(self):
         job = self._job()
