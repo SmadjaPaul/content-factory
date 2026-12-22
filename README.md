@@ -7,6 +7,7 @@ PRD-208 pose les contrats métier et le format intermédiaire de montage (`edit-
 - [Modèle de production](docs/modele-production.md) — entités, cycle de vie, permissions, provenance, audit.
 - [Contrat de montage](docs/contrat-montage.md) — document d'édition, décision JSON vs OpenTimelineIO, mapping MakeMyClip et HyperFrames, limites explicites.
 - [API de commandes](docs/api-commandes.md) — commandes idempotentes pour Hermes (orchestrateur) et les workers.
+- [Correction par messages](docs/correction-par-messages.md) — premier montage depuis la transcription, puis opérations typées (PRD-209).
 - [Fixtures](docs/fixtures.md) — exemples de référence pour une vidéo de 5 minutes.
 
 PLT-870 pose le contrat d'ingestion média : [Ingestion média](docs/ingestion-media.md).
