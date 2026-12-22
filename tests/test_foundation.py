@@ -66,6 +66,14 @@ class MetadataOnlyTests(unittest.TestCase):
         self.assertEqual((info.duration_ms, info.codec, info.fps), (300_000, "h264", 25.0))
         self.assertEqual((info.width, info.height), (1920, 1080))
 
+    def test_metadonnees_ffprobe_d_un_audio_seul(self) -> None:
+        info = parse_probe({
+            "streams": [{"codec_type": "audio", "codec_name": "pcm_s16be",
+                         "avg_frame_rate": "0/0"}],
+            "format": {"duration": "2.500000", "format_name": "aiff"}})
+        self.assertEqual((info.duration_ms, info.container), (2_500, "aiff"))
+        self.assertEqual((info.codec, info.width, info.height, info.fps), ("", 0, 0, 0.0))
+
 
 class RetentionTests(StorageCase):
     """Purge des temporaires périmés et abandon des sessions mortes."""

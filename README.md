@@ -18,7 +18,8 @@ HyperFrames, worker conteneurisé, house styles versionnés) :
 PLT-996 pose le socle de l'analyse (contrat `analysis/v1`, rapport technique
 FFprobe, index de segments, jobs idempotents) :
 [Pipeline d'analyse](docs/pipeline-analyse.md). PLT-998 y ajoute la détection de
-scènes (PySceneDetect, extra optionnel `scenes`) et l'export des timecodes.
+scènes (PySceneDetect, extra optionnel `scenes`) et l'export des timecodes. PLT-999 y
+ajoute la transcription (WhisperX, extra optionnel `whisperx`) et un benchmark CPU.
 
 Les schémas versionnés sont dans `content_factory/schemas/v1/`, l'implémentation dans `content_factory/`.
 

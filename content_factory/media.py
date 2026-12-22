@@ -22,7 +22,8 @@ class MediaInfo:
 
 
 def _parse_rate(value: Any) -> float:
-    numerator, _, denominator = str(value).partition("/")
+    """Cadence ``num/den`` de ffprobe ; 0 si elle manque (média sans flux vidéo)."""
+    numerator, _, denominator = str(value or "0").partition("/")
     divisor = float(denominator or 1)
     return float(numerator) / divisor if divisor else 0.0
 

@@ -35,7 +35,7 @@ class RetentionService:
         return {"objects_deleted": deleted, "sessions_aborted": aborted}
 
     def purge_deleted_assets(self) -> dict[str, int]:
-        """Supprime les objets des assets supprimés au-delà de la rétention."""
+        """Supprime octets et parole transcrite des assets supprimés, après rétention."""
         horizon = self._clock() - self._settings.deleted_asset_retention_days * 86400
         purged = 0
         for row in self._store.list("assets", status="deleted", kind="original"):
@@ -46,11 +46,20 @@ class RetentionService:
                 continue
             now = self._clock()
             for child in self._store.list("assets", parent_asset_id=current["id"]):
+                self._effacer_parole(child["id"])
                 self._objects.delete(child["storage_key"])
                 self._store.update("assets", child["id"], {"status": "purged",
                                                            "purged_at": now})
+            self._effacer_parole(current["id"])
             self._objects.delete(current["storage_key"])
             self._store.update("assets", current["id"],
                                {"status": "purged", "purged_at": now})
             purged += 1
         return {"assets_purged": purged}
+
+    def _effacer_parole(self, asset_id: str) -> None:
+        """Vide texte, locuteur et mots des segments ; les timecodes restent."""
+        for segment in self._store.list("analysis_segments", asset_id=asset_id):
+            if segment.get("text") or segment.get("speaker") or segment.get("words"):
+                self._store.update("analysis_segments", segment["id"],
+                                   {"text": None, "speaker": None, "words": []})

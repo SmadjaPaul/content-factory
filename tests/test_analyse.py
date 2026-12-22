@@ -8,6 +8,7 @@ original et cloisonnés par workspace. Aucun WhisperX ni PySceneDetect ici.
 
 import json
 import re
+import threading
 import unittest
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -234,6 +235,21 @@ class TestSchemaSql(unittest.TestCase):
         tables = CREATE_TABLE.findall(SCHEMA.read_text(encoding="utf-8"))
         jobs = next(corps for nom, corps in tables if nom == "analysis_jobs")
         self.assertIn("UNIQUE (workspace_id, asset_id, analyzer_version)", jobs)
+
+    def test_la_migration_garde_le_defaut_de_words_jusqu_au_deploiement(self):
+        doc = (SCHEMA.parents[1] / "docs" / "pipeline-analyse.md").read_text(encoding="utf-8")
+        etapes = re.findall(r"\*\*(Avant|Après)\*\* le déploiement.*?```sql\n(.*?)```", doc, re.S)
+        self.assertEqual(["Avant", "Après"], [moment for moment, _ in etapes])
+        self.assertEqual(2, doc.count("```sql"))
+        (_, avant), (_, apres) = etapes
+        # L'ancien code insère sans `words` : le défaut doit exister tant qu'il tourne.
+        self.assertRegex(avant, r"ADD COLUMN words jsonb NOT NULL DEFAULT '\[\]'")
+        self.assertNotIn("DROP", avant)
+        self.assertRegex(apres, r"ALTER COLUMN words DROP DEFAULT;")
+        # Colonnes et types ajoutés : ceux que `schema.sql` déclare pour la parole.
+        ajoutees = dict(re.findall(r"ADD COLUMN (\w+) (\w+)", avant))
+        self.assertEqual({"text": "text", "speaker": "text", "words": "jsonb"}, ajoutees)
+        self.assertLessEqual(ajoutees.items(), tables_sql()["analysis_segments"].items())
 
 
 class AnalysisCase(StorageCase):
@@ -534,6 +550,28 @@ class TestConcurrence(AnalysisCase):
         self.assertEqual(0, perdant.calls)
         self.exiger_publie(essais=2)
 
+    def test_une_reprise_ne_prend_pas_un_job_renouvele_depuis_sa_lecture(self):
+        def verifier(version: str, max_attempts: int) -> None:
+            options = {"max_attempts": max_attempts}
+
+            def tenter_de_reprendre():
+                (job,) = self.store.list("analysis_jobs", analyzer_version=version)
+                self.clock.advance(60.0)
+                # Le détenteur renouvelle entre la lecture de la reprise et son écriture.
+                magasin = MagasinIntercale(self.store, "update_if", lambda: self.store.update(
+                    "analysis_jobs", job["id"], {"updated_at": self.clock()}))
+                concurrent = FakeSceneAnalyzer(self.PLANS, version=version)
+                with self.assertRaises(ConflictError):
+                    self.lancer(concurrent, self.service(magasin, **options))
+                self.assertEqual(0, concurrent.calls)
+
+            job = self.lancer(AnalyseurIntercale(self.PLANS, pendant=tenter_de_reprendre,
+                                                 version=version), self.service(**options))
+            self.assertEqual(("succeeded", 1), (job.state, job.attempts))
+
+        verifier("scenes/v1", 3)  # reprise
+        verifier("scenes/v2", 1)  # constat d'interruption du dernier essai
+
     def test_un_dernier_essai_interrompu_devient_un_echec_visible(self):
         class Arret(BaseException):
             """Mort du processus : aucun état d'échec n'est écrit."""
@@ -562,6 +600,58 @@ class TestConcurrence(AnalysisCase):
                 self.assertRaisesRegex(InvalidRequest, "détection impossible") as capture:
             self.lancer(FakeSceneAnalyzer(fail_times=1), self.service(magasin))
         self.assertIn("échec non enregistré", capture.exception.__notes__[0])
+
+    def attendre_battement(self) -> None:
+        """Attend que le fil de renouvellement écrive l'heure courante sur le job."""
+        for _ in range(500):
+            if self.lignes()[0][0]["updated_at"] == self.clock():
+                return
+            threading.Event().wait(0.01)
+        self.fail("réservation non renouvelée")
+
+    def test_une_analyse_plus_longue_que_le_delai_garde_le_job(self):
+        service = AnalysisService(store=self.store, objects=self.objects, media=self.media,
+                                  settings=self.settings, clock=self.clock, lease_seconds=0.03)
+        concurrent = FakeSceneAnalyzer(self.PLANS)
+
+        def longue_analyse():
+            for _ in range(3):  # trois fois le délai, à l'horloge du service
+                self.clock.advance(0.03)
+                self.attendre_battement()
+                with self.assertRaisesRegex(ConflictError, "déjà en cours"):
+                    self.lancer(concurrent, service)
+
+        job = self.lancer(AnalyseurIntercale(self.PLANS, pendant=longue_analyse), service)
+        self.assertEqual((1, 0), (job.attempts, concurrent.calls))
+        self.exiger_publie(essais=1)
+        self.assertFalse([fil for fil in threading.enumerate() if fil.name.startswith("bail-")])
+
+    def test_une_panne_passagere_n_arrete_pas_le_renouvellement(self):
+        def panne():
+            raise OSError("base injoignable")
+
+        magasin = MagasinIntercale(self.store, "update_if", panne)
+        service = AnalysisService(store=magasin, objects=self.objects, media=self.media,
+                                  settings=self.settings, clock=self.clock, lease_seconds=0.03)
+
+        def pendant():
+            self.clock.advance(0.01)
+            self.attendre_battement()
+
+        with self.assertLogs("content_factory.analysis", "ERROR") as journal:
+            self.lancer(AnalyseurIntercale(self.PLANS, pendant=pendant), service)
+        self.assertIn("non renouvelée", journal.output[0])
+        self.exiger_publie(essais=1)
+
+    def test_un_essai_depossede_ne_renouvelle_plus(self):
+        def reprise_puis_renouvellement():
+            essai_1 = self.service().jobs(workspace_id=WORKSPACE_A)[0]
+            self.reprise()
+            self.assertFalse(self.service()._renouveler(essai_1))
+
+        with self.assertRaisesRegex(ConflictError, "ne détient plus"):
+            self.lancer(AnalyseurIntercale(self.PLANS, pendant=reprise_puis_renouvellement))
+        self.assertEqual(self.apres_reprise, self.lignes())
 
     def test_un_delai_nul_est_refuse(self):
         with self.assertRaises(InvalidRequest):

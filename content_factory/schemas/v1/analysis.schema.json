@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://content-factory.local/schemas/v1/analysis.schema.json", "title": "Content Factory — contrat d'analyse (v1)",
-  "description": "Socle de l'analyse (PLT-996) : rapport technique ffprobe, segment détecté et job d'analyse. Le rapport décrit le média sans jamais contenir d'octets ; chaque segment référence l'asset original.", "x-schema-version": "1.1.0", "type": "object", "additionalProperties": false,
+  "description": "Socle de l'analyse (PLT-996) : rapport technique ffprobe, segment détecté et job d'analyse. Le rapport décrit le média sans jamais contenir d'octets ; chaque segment référence l'asset original.", "x-schema-version": "1.2.0", "type": "object", "additionalProperties": false,
   "required": ["schema_version"],
   "$defs": {
     "TechnicalReport": {
@@ -12,10 +12,17 @@
       }
     },
     "Segment": {
-      "type": "object", "additionalProperties": false, "required": ["id", "workspace_id", "original_asset_id", "asset_id", "analysis_id", "analyzer_version", "start_ms", "end_ms", "source"],
+      "type": "object", "additionalProperties": false, "required": ["id", "workspace_id", "original_asset_id", "asset_id", "analysis_id", "analyzer_version", "start_ms", "end_ms", "source", "text", "speaker", "words"],
       "properties": {
         "id": {"type": "string", "minLength": 1}, "workspace_id": {"type": "string", "minLength": 1}, "original_asset_id": {"type": "string", "minLength": 1}, "asset_id": {"type": "string", "minLength": 1},
-        "analysis_id": {"type": "string", "minLength": 1}, "analyzer_version": {"type": "string", "pattern": "^[a-z][a-z0-9_]*/v[0-9]+$"}, "start_ms": {"type": "integer", "minimum": 0}, "end_ms": {"type": "integer", "minimum": 1}, "source": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"}
+        "analysis_id": {"type": "string", "minLength": 1}, "analyzer_version": {"type": "string", "pattern": "^[a-z][a-z0-9_]*/v[0-9]+$"}, "start_ms": {"type": "integer", "minimum": 0}, "end_ms": {"type": "integer", "minimum": 1}, "source": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+        "text": {"type": ["string", "null"]}, "speaker": {"type": ["string", "null"]}, "words": {"type": "array", "items": {"$ref": "#/$defs/Word"}}
+      }
+    },
+    "Word": {
+      "type": "object", "additionalProperties": false, "required": ["text", "start_ms", "end_ms", "score"],
+      "properties": {
+        "text": {"type": "string", "minLength": 1}, "start_ms": {"type": "integer", "minimum": 0}, "end_ms": {"type": "integer", "minimum": 0}, "score": {"type": ["number", "null"]}
       }
     },
     "AnalysisJob": {
