@@ -78,7 +78,7 @@ avec `CF_VERROU`, le rendu suivant l'attend ; sans lui, les deux se chevauchent.
 - Le moteur n'a pas de qualité réduite : `previsualiser` rend au format de la
   production, et `exporter` au même format réutilise ce fichier.
 - Le 9:16 est recadré au centre sauf cadrage porté par le document
-  (opération `cadrer`), à condition que le moteur le lise.
+  (opération `cadrer`, lue par l’adaptateur MakeMyClip).
 - La cadence du montage est 25 images/s, ou 50 pour une source à 49 images/s ou plus.
 - Après le premier montage, on ne peut plus importer de média.
 - Les chemins des rendus sont locaux ; rien n'est servi par réseau.
