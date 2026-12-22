@@ -30,7 +30,7 @@ Tickets : PRD-207 (POC vertical, coordonne les lots), PRD-208 (modèle de produc
 
 ## Règles propres au dépôt
 
-- Aucune publication sociale sans approbation humaine explicite.
+- Publication sociale : approbation réglée par workspace (`approbation_publication`, `facultative` par défaut ou `obligatoire`, modifiable par un humain `owner`). Un agent ne fabrique jamais une approbation ; une version rejetée ne part pas (décision de Paul du 23/12/2026).
 - Aucun achat payant (SaaS, API, licence) sans besoin prouvé par le POC.
 - Aucun service permanent avant le POC PRD-207.
 - Aucun média binaire dans PostgreSQL : métadonnées et références d'objets seulement (stockage objet R2/ZFS). Originaux immuables, SHA-256 et provenance conservés.

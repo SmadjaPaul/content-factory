@@ -64,6 +64,7 @@ class TestApprobationExigee(Parcours):
                 self.refuse("aucune approbation", "alice", "production.transition", self.vers(etape))
 
     def test_la_derniere_decision_l_emporte(self):
+        self.imposer_approbation()
         version = self.deposer()
         publication = self.ok("alice", "publication.enqueue", {
             **CHARGE["publication"], "production_id": self.production, "edit_version_id": version})["publication_id"]

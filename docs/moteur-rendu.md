@@ -37,6 +37,82 @@ from content_factory.license import default_gate
 default_gate("ws_…").require_oss_only(["cli-render", "self-hosted-render"])
 ```
 
+### Version et licence
+
+`moteur/package.json` et `moteur/package-lock.json` épinglent
+**hyperframes 0.10.22**, sous **Apache-2.0** (vérifié dans le paquet npm et
+dans le fichier `LICENSE` du tag `v0.10.22` de `heygen-com/hyperframes`). Ses
+dépendances sont sous licence permissive, sauf les binaires `libvips` de
+`sharp` (LGPL-3.0-or-later). Télémétrie du CLI coupée par le renderer.
+
+```bash
+(cd moteur && npm ci --ignore-scripts)
+HYPERFRAMES_BIN=$PWD/moteur/node_modules/.bin/hyperframes \
+  python3 -m unittest tests.test_rendu_reel
+```
+
+Il faut Node ≥ 22.19, FFmpeg et Chromium ; `PRODUCER_HEADLESS_SHELL_PATH` et
+`HYPERFRAMES_BROWSER_PATH` désignent un Chromium déjà installé. Sans eux, le
+CLI télécharge son navigateur au premier rendu : l'installer avec le worker.
+
+### Appels réseau
+
+Le renderer coupe la télémétrie, la recherche de version, l'installation
+automatique et la synchronisation des « skills » (registry.npmjs.org,
+raw.githubusercontent.com). Il déclare un `@font-face` local pour chaque police
+nommée, sans quoi le CLI interroge fonts.googleapis.com avec le nom de la
+police et les caractères de la page. **Inter** (OFL) vient des fichiers du
+paquet npm ; toute autre police doit être installée sur le worker, sinon la
+suivante de la pile est utilisée. Une autre version du CLI demande de refaire
+le contrôle réseau.
+
+### Contrat avec le moteur
+
+* la racine porte `data-composition-id`, `data-width`, `data-height` et
+  `data-duration` : sans eux, tout sort en 1080×1920 ;
+* chaque média porte un `id`, `data-start`, `data-duration` et
+  `data-media-start` en **secondes** : le moteur le cale et le mixe ;
+* l'événement `hf-seek` pilote sous-titres et overlays ;
+* le CLI reçoit un **dossier** contenant `index.html` ;
+* le CLI ne rend qu'**un projet à la fois par compte** utilisateur ;
+* il refuse les médias d'un hôte non public : un stockage interne passe par
+  `HyperFramesRenderer(media_files={url: fichier})`.
+
+### Preuve sur macOS (23/12/2026)
+
+MacBook Air M1, 8 Go, macOS, Python 3.12, Node 24, ffmpeg-full 9.1 (Homebrew),
+`chrome-headless-shell` 158 désigné par `HYPERFRAMES_BROWSER_PATH` et
+`PRODUCER_HEADLESS_SHELL_PATH`, télémétrie coupée.
+
+* `tests/test_rendu_reel.py` : 5 tests OK avec la version épinglée 0.10.22
+  (36 s). Un essai antérieur à la déclaration locale des polices passait aussi
+  avec 0.10.60.
+* Réseau : avec un `HOME` vide et un crochet Node qui journalise et bloque toute
+  connexion non locale, aucune tentative sur les deux ratios, ni avec les piles
+  `Lobster, sans-serif`, `sans-serif` et `Montserrat, 'Helvetica Neue'`. Le
+  crochet ne voit pas le trafic propre à Chromium.
+* Job `RenderService` sur une mire avec voix de synthèse : deux extraits
+  (0-6 s et 12-18 s d'une source 1280×720), deux sous-titres, un bandeau,
+  un titre. État `succeeded`.
+
+| Mesure | 16:9 | 9:16 |
+|---|---|---|
+| Sortie (H.264 + AAC, 30 i/s, 12,000 s) | 1920×1080 | 1080×1920 |
+| Temps de rendu | 28,6 s | 29,8 s |
+| CPU | 77,8 s | 77,4 s |
+| Plus gros processus (`ram_peak_mb`) | 477 Mo | 484 Mo |
+| Son (moyen / crête) | -16,9 / -1,0 dB | -16,9 / -1,0 dB |
+
+Job complet : 58,5 s de rendu (`render_ms`), 1 307 Mo de RSS cumulé au maximum
+sur l'arbre des processus (échantillon toutes les 0,5 s, pages partagées
+comptées plusieurs fois).
+
+Images extraites à 2 s et 8 s, regardées pour les deux ratios : à 8 s la mire
+affiche 14,000 s de la source (la coupe est juste), titre, sous-titres
+accentués et bandeau sont lisibles, le bandeau disparaît après sa plage. Les
+silences de la sortie tombent aux mêmes instants que ceux de la source. Un
+média introuvable fait échouer le rendu (`VIDEO_EXTRACTION_FAILED`).
+
 ## Guney Motion Kit : exclu
 
 Guney Motion Kit (recettes d'animation) est **exclu** du POC : sa licence
@@ -123,14 +199,18 @@ pending → leased → running → succeeded
 (4096 Mo), tentatives (3), location (1800 s).
 
 * **temps** : `HyperFramesRenderer` coupe le CLI au plus tard à
-  `max_render_seconds` ; le service vérifie aussi le temps écoulé avant et
+  `max_render_seconds`, avec tout son groupe de processus (Chromium, FFmpeg).
+  Ce groupe est aussi arrêté sur Ctrl-C, et sur SIGTERM quand le rendu tourne
+  dans le fil principal sans autre gestionnaire. Sur SIGKILL, ou dans un autre
+  fil, il survit : le conteneur ou le superviseur doit l'arrêter ;
+  le service vérifie aussi le temps écoulé avant et
   après chaque ratio ;
 * **CPU** : `RLIMIT_CPU` sur le sous-processus (Linux), puis contrôle du CPU
   mesuré (worker + enfants) contre `max_cpu_seconds` ;
 * **RAM** : bornée par la limite mémoire du conteneur (cgroup, kube-ops) ;
   `RLIMIT_AS` n'est pas utilisé (Chromium réserve un espace virtuel bien
   supérieur à sa mémoire réelle). Le pic **propre au job** est contrôlé
-  contre `max_ram_mb` : mesure exacte du CLI par `wait4`
+  contre `max_ram_mb` : mesure du CLI par `wait4`
   (`HyperFramesRenderer.last_usage`), ou hausse de `ru_maxrss` des enfants
   pendant le job. Un pic d'un job précédent ne fait jamais échouer un job.
 
@@ -172,13 +252,17 @@ de vente.
 
 ## Limites connues
 
-* **Aucun rendu réel n'a été exécuté dans ce dépôt** : le pod n'embarque ni
-  Chromium, ni FFmpeg, ni le CLI HyperFrames, et le dépôt n'installe aucune
-  dépendance. Les tests couvrent la logique (file, limites, publication,
-  mesures, déterministe de la composition) avec un moteur factice. La
-  validation **visuelle** des exports 16:9 et 9:16 reste à faire sur le
-  worker conteneurisé.
-* Les transitions sont des fondus CSS simples ; pas de motion design avancé.
+* **Le rendu réel n'est pas exercé par la CI** : `tests/test_rendu_reel.py`
+  est ignoré sans `HYPERFRAMES_BIN`. Il a été exécuté sur des médias
+  synthétiques de quelques secondes, pas encore dans le worker conteneurisé,
+  ni sur une vidéo longue ou tournée.
+* **Le recadrage 9:16 est centré** (`object-fit: cover`) : les bords d'une
+  source 16:9 sont coupés, sans suivi du sujet.
+* **Les transitions n'ont pas d'effet visible** : leur marqueur est un élément
+  vide ; `dissolve`, `wipe` et les autres se lisent comme une coupe franche.
+* **`ram_peak_mb` sous-estime la mémoire** : c'est le plus gros processus, pas
+  la somme. Mesuré sur un job : 463 Mo déclarés, environ 2,1 Go de RSS cumulé
+  (pages partagées comptées plusieurs fois). Seul le cgroup borne la mémoire.
 * Le mixage audio (ducking, loudness LUFS) est porté dans la composition
   (gain, fade) mais **pas normalisé** par un encodeur de loudness.
 * Le garde-fou de licence refuse les capacités cloud ; il ne remplace pas une

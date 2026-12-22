@@ -12,12 +12,13 @@ Transcription : liste, dans l'ordre du montage initial, de
 from __future__ import annotations
 
 import copy
-import math
+import functools
+import unicodedata
 from difflib import SequenceMatcher
 from typing import Any, Mapping, Optional, Sequence
 
 from .edit import assert_valid_edit_document
-from .errors import InvalidRequest
+from .errors import InvalidRequest, SchemaValidationError
 from .hyperframes import RATIOS
 from .schema import validate_instance
 
@@ -25,6 +26,12 @@ LIGNE_MAX = 42
 SOUS_TITRE_MAX_MS = 6000
 SOUS_TITRE_PAUSE_MS = 700
 GAIN_MIN_DB, GAIN_MAX_DB = -60, 20
+TEXTE_MAX = 200
+ENTIER_MAX = 10**9
+#: Cadences dont l'image dure un nombre entier de millisecondes (40 et 20 ms).
+CADENCES = (25, 50)
+CENTRE = {"x": 0.5, "y": 0.5}
+_BIDI = {0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)}
 
 
 def _operation(nom: str, **champs: Mapping[str, Any]) -> dict[str, Any]:
@@ -47,10 +54,13 @@ _OPERATIONS = {
         "type": "integer", "minimum": 1, "description": "nouvelle place, 1 = début"}),
     "corriger_sous_titre": _operation("corriger_sous_titre", sous_titre_id={
         "type": "integer", "minimum": 0, "description": "identifiant d'un mot du sous-titre"},
-        texte={"type": "string", "minLength": 1}),
+        texte={"type": "string", "minLength": 1, "maxLength": TEXTE_MAX}),
     "activer_sous_titres": _operation("activer_sous_titres", actif={"type": "boolean"}),
     "volume": _operation("volume", clip_id={"type": ["string", "null"], "description": "null = tous les plans"},
                          gain_db={"type": "number", "minimum": GAIN_MIN_DB, "maximum": GAIN_MAX_DB}),
+    "cadrer": _operation("cadrer", clip_id={"type": ["string", "null"], "description": "null = tous les plans"},
+                         x={"type": "number", "minimum": 0, "maximum": 1, "description": "0 gauche, 0.5 centre"},
+                         y={"type": "number", "minimum": 0, "maximum": 1, "description": "0 haut, 0.5 centre"}),
 }
 
 #: Schéma JSON des arguments d'un outil « corriger le montage » (MCP).
@@ -61,14 +71,65 @@ schema: dict[str, Any] = {
 }
 
 
+def _sans_surprise(fonction):
+    """Toute entrée mal formée devient une :class:`InvalidRequest`."""
+
+    @functools.wraps(fonction)
+    def enveloppe(*args, **kwargs):
+        try:
+            return fonction(*args, **kwargs)
+        except (SchemaValidationError, TypeError, ValueError, KeyError, AttributeError, IndexError,
+                ArithmeticError, RecursionError) as erreur:
+            raise InvalidRequest(f"entrée mal formée ({type(erreur).__name__}) : {str(erreur)[:500]}") from erreur
+
+    return enveloppe
+
+
+def _entier(valeur: Any) -> bool:
+    return isinstance(valeur, int) and not isinstance(valeur, bool) and 0 <= valeur <= ENTIER_MAX
+
+
+def _zones(anciens: Sequence[tuple[str, int]], nouveaux: Sequence[str]) -> list[tuple[list[int], str]]:
+    """Zones remplacées : (mots d'origine, nouveau texte), sur des mots entiers, jamais vides.
+
+    `anciens` : (jeton d'origine, rang du mot) dans l'ordre du sous-titre.
+    """
+    codes = SequenceMatcher(None, [t for t, _ in anciens], list(nouveaux), autojunk=False).get_opcodes()
+    plages = [list(code[1:]) for code in codes if code[0] != "equal"]
+    zones: list[list[int]] = []
+    k = 0
+    while k < len(plages):
+        a, b, c, d = plages[k]
+        k += 1
+        while True:
+            if zones and a <= zones[-1][1]:
+                a, _, c, _ = zones.pop()
+            elif k < len(plages) and plages[k][0] <= b:
+                b, d = plages[k][1], plages[k][3]
+                k += 1
+            elif (a == b or c == d or (0 < a and anciens[a - 1][1] == anciens[a][1])
+                  or (b < len(anciens) and anciens[b - 1][1] == anciens[b][1])):
+                if a and c:
+                    a, c = a - 1, c - 1
+                elif b < len(anciens) and d < len(nouveaux):
+                    b, d = b + 1, d + 1
+                else:
+                    a, b, c, d = 0, len(anciens), 0, len(nouveaux)
+                    break
+            else:
+                break
+        zones.append([a, b, c, d])
+    return [(list(dict.fromkeys(i for _, i in anciens[a:b])), " ".join(nouveaux[c:d])) for a, b, c, d in zones]
+
+
 class _Montage:
     """État de travail : transcription, plans dans l'ordre du montage, réglages."""
 
     def __init__(self, mots: Sequence[Mapping[str, Any]], sources: Sequence[Mapping[str, Any]],
                  fps: int, reglages: dict[str, Any]) -> None:
-        if not isinstance(fps, int) or isinstance(fps, bool) or fps < 1:
-            raise InvalidRequest(f"fps entier attendu, reçu {fps!r}")
-        self.fps, self.pas = fps, 1000 // math.gcd(fps, 1000)  # plus petit pas aligné sur une image
+        if not _entier(fps) or fps not in CADENCES:
+            raise InvalidRequest(f"cadence non prise en charge : {', '.join(map(str, CADENCES))} images par seconde")
+        self.fps, self.pas = fps, 1000 // fps
         self.durees = {s["id"]: s["duration_ms"] for s in sources}
         self.mots = list(mots)
         self.rang: dict[int, int] = {}
@@ -76,12 +137,13 @@ class _Montage:
         for i, mot in enumerate(self.mots):
             ident, source = mot.get("id"), mot.get("source_id")
             debut, fin = mot.get("debut_ms"), mot.get("fin_ms")
-            if not isinstance(ident, int) or ident < 0 or ident in self.rang:
-                raise InvalidRequest(f"mot {ident!r} : identifiant entier unique attendu")
+            if not _entier(ident) or ident in self.rang:
+                raise InvalidRequest(f"mot de rang {i} : identifiant entier unique attendu")
             if source not in self.durees:
                 raise InvalidRequest(f"mot {ident} : source inconnue {source!r}")
-            if not (isinstance(debut, int) and isinstance(fin, int) and 0 <= debut < fin
-                    and debut < self.durees[source] and str(mot.get("texte", "")).strip()):
+            texte = mot.get("texte")
+            if not (_entier(debut) and _entier(fin) and debut < fin and debut < self.durees[source]
+                    and isinstance(texte, str) and texte.strip()):
                 raise InvalidRequest(f"mot {ident} : texte ou horodatage invalide")
             precedent = self.mots[i - 1] if i else None
             if precedent and precedent["source_id"] == source:
@@ -148,11 +210,11 @@ class _Montage:
 
     # --- Plans -------------------------------------------------------------
 
-    def nouveau_plan(self, source: str, entree: int, sortie: int, gain: Optional[float] = None) -> dict[str, Any]:
+    def nouveau_plan(self, source: str, entree: int, sortie: int) -> dict[str, Any]:
         numero = self.reglages["prochain_plan"]
         self.reglages["prochain_plan"] += 1
         return {"id": f"plan-{numero}", "source_id": source, "in_ms": entree, "out_ms": sortie,
-                "mix": {"gain_db": self.reglages["gain_db"] if gain is None else gain}}
+                "mix": {"gain_db": self.reglages["gain_db"]}, "cadre": dict(self.reglages["cadrage_defaut"])}
 
     def rang_plan(self, clip_id: str) -> int:
         for k, plan in enumerate(self.plans):
@@ -192,9 +254,23 @@ class _Montage:
             groupes.append(debut)
         return groupes
 
-    def texte(self, i: int) -> str:
-        mot = self.mots[i]
-        return self.reglages["texte"].get(str(mot["id"]), mot["texte"].strip())
+    def _textes(self, bloc: Sequence[int]) -> tuple[list[str], set[tuple[int, ...]]]:
+        """Texte affiché par chaque mot d'un sous-titre, et zones corrigées visibles.
+
+        Une zone ne s'affiche que si tous ses mots sont là, dans le même ordre ;
+        sinon les mots restants gardent leur texte d'origine.
+        """
+        textes = [self.mots[i]["texte"].strip() for i in bloc]
+        place = {self.mots[i]["id"]: k for k, i in enumerate(bloc)}
+        montrees = set()
+        for zone in self.reglages["texte"]:
+            rangs = [place.get(ident) for ident in zone["mots"]]
+            if None not in rangs and rangs == sorted(rangs):
+                for k in rangs:
+                    textes[k] = ""
+                textes[rangs[0]] = zone["texte"]
+                montrees.add(tuple(zone["mots"]))
+        return textes, montrees
 
     def cues(self) -> list[dict[str, Any]]:
         blocs: list[list[tuple[int, int, int]]] = []  # (rang, début et fin sur la timeline)
@@ -211,15 +287,16 @@ class _Montage:
                     blocs.append([element])
             depart += longueur
         cues: list[dict[str, Any]] = []
+        self.montrees: set[tuple[int, ...]] = set()
         for bloc in blocs:
-            texte = " ".join(t for t in (self.texte(i) for i, _, _ in bloc) if t)
-            if not texte:
-                continue
+            textes, montrees = self._textes([i for i, _, _ in bloc])
+            self.montrees |= montrees
+            texte = " ".join(t for t in textes if t)
             fin_precedente = cues[-1]["out_ms"] if cues else 0
             entree = max(self._bas(bloc[0][1]), fin_precedente)
             sortie = min(max(self._haut(bloc[-1][2]), entree + self.pas), depart)
-            mots = [{"id": self.mots[i]["id"], "text": self.texte(i), "start_ms": a, "end_ms": b}
-                    for i, a, b in bloc]
+            mots = [{"id": self.mots[i]["id"], "text": t, "start_ms": a, "end_ms": b}
+                    for (i, a, b), t in zip(bloc, textes)]
             if sortie <= entree:  # plus de place : rattaché au sous-titre précédent
                 cues[-1]["text"] += " " + texte
                 cues[-1]["words"] += mots
@@ -255,7 +332,7 @@ class _Montage:
                     plans.append({**plan, "in_ms": entree, "out_ms": sortie})
                 else:
                     nouveau = self.nouveau_plan(plan["source_id"], entree, sortie)
-                    plans.append({**nouveau, "mix": dict(plan["mix"])})
+                    plans.append({**nouveau, "mix": dict(plan["mix"]), "cadre": dict(plan["cadre"])})
                 premier = False
         self.plans = plans
         self._verifier(avant - cibles)
@@ -288,8 +365,12 @@ class _Montage:
             if dedans and self._voisin(b, 1) and dedans[0] == b + 1 and not self.pause_longue(b, b + 1, seuil):
                 droite = k
         if gauche is not None and droite == gauche + 1:
-            self.plans[gauche]["out_ms"] = self.plans[droite]["out_ms"]
-            del self.plans[droite]
+            avant, apres = self.plans[gauche], self.plans[droite]
+            if (avant["mix"], avant["cadre"]) == (apres["mix"], apres["cadre"]):
+                avant["out_ms"] = apres["out_ms"]
+                del self.plans[droite]
+            else:  # réglages différents : deux plans jointifs, sans son répété
+                avant["out_ms"] = apres["in_ms"] = max(self.apres(b), apres["in_ms"])
         elif gauche is not None:
             self.plans[gauche]["out_ms"] = max(self.plans[gauche]["out_ms"], self.apres(b))
         elif droite is not None:
@@ -390,29 +471,22 @@ class _Montage:
         cue = next((c for c in self.cues() if any(w["id"] == sous_titre_id for w in c["words"])), None)
         if cue is None:
             raise InvalidRequest(f"aucun sous-titre affiché pour le mot {sous_titre_id}")
+        if len(texte) > TEXTE_MAX:
+            raise InvalidRequest(f"texte de sous-titre trop long ({TEXTE_MAX} caractères au plus)")
+        if any(unicodedata.category(c) in ("Cc", "Cs", "Zl", "Zp") or ord(c) in _BIDI for c in texte):
+            raise InvalidRequest("caractère de contrôle ou marque de direction refusé")
         nouveaux = texte.split()
         if not nouveaux:
             raise InvalidRequest("texte de sous-titre vide")
         if nouveaux == cue["text"].split():
             raise InvalidRequest("le sous-titre a déjà ce texte")
-        # Le texte corrigé est réparti mot par mot : retirer un mot retire sa part.
+        # Seules les zones qui diffèrent de la transcription sont gardées.
         rangs = [self.rang[w["id"]] for w in cue["words"]]
-        anciens = [(t, i) for i in rangs for t in self.texte(i).split()]
-        parts: dict[int, list[str]] = {i: [] for i in rangs}
-        codes = SequenceMatcher(None, [t for t, _ in anciens], nouveaux, autojunk=False).get_opcodes()
-        for code, a, b, c, d in codes:
-            for k in range(d - c):
-                if code == "insert":
-                    proprietaire = anciens[a - 1 if a else 0][1]
-                else:
-                    proprietaire = anciens[a + k * (b - a) // (d - c)][1]
-                parts[proprietaire].append(nouveaux[c + k])
-        for i, part in parts.items():
-            mot, valeur = self.mots[i], " ".join(part)
-            if valeur == mot["texte"].strip():
-                self.reglages["texte"].pop(str(mot["id"]), None)
-            else:
-                self.reglages["texte"][str(mot["id"])] = valeur
+        anciens = [(t, i) for i in rangs for t in self.mots[i]["texte"].split()]
+        touches = {w["id"] for w in cue["words"]}
+        self.reglages["texte"] = [z for z in self.reglages["texte"] if not touches & set(z["mots"])] + [
+            {"mots": [self.mots[i]["id"] for i in mots], "texte": remplace}
+            for mots, remplace in _zones(anciens, nouveaux)]
         return f"Sous-titre du mot {sous_titre_id} corrigé."
 
     def activer_sous_titres(self, actif: bool) -> str:
@@ -430,6 +504,24 @@ class _Montage:
         for plan in cibles:
             plan["mix"] = {**plan["mix"], "gain_db": gain_db}
         return f"Volume de {clip_id or 'tous les plans'} réglé à {gain_db} dB."
+
+    def cadrer(self, clip_id: Optional[str], x: float, y: float) -> str:
+        if not (0 <= x <= 1 and 0 <= y <= 1):
+            raise InvalidRequest("x et y entre 0 et 1 attendus")
+        cibles = self.plans if clip_id is None else [self.plans[self.rang_plan(clip_id)]]
+        if clip_id is None:
+            self.reglages["cadrage_defaut"] = {"x": x, "y": y}
+        for plan in cibles:
+            plan["cadre"] = {"x": x, "y": y}
+        return f"Cadrage de {clip_id or 'tous les plans'} réglé à x={x}, y={y}."
+
+    def zones_perdues(self, avant: set[tuple[int, ...]]) -> str:
+        """Phrase à ajouter au résumé quand une correction ne peut plus s'afficher."""
+        self.cues()
+        visibles = {self.mots[i]["id"] for i in self.visibles()}
+        perdues = [z["texte"] for z in self.reglages["texte"]
+                   if tuple(z["mots"]) in avant - self.montrees and visibles & set(z["mots"])]
+        return "".join(f" Correction « {t} » entamée : texte d'origine repris." for t in perdues)
 
     def _verifier(self, attendus: set[int]) -> None:
         """Refuse une coupe qui, arrondie à l'image, ne donne pas les mots voulus."""
@@ -469,6 +561,7 @@ class _Montage:
         document["audio"]["mix"] = mixage
         document["subtitles"].update(burn_in=actifs, sidecar=actifs)
         document["correction"] = {k: v for k, v in self.reglages.items() if k != "actifs"}
+        document["correction"]["cadrage"] = {p["id"]: p["cadre"] for p in self.plans if p["cadre"] != CENTRE}
         assert_valid_edit_document(document)
         return document
 
@@ -480,15 +573,18 @@ def _lire(document: Mapping[str, Any], mots: Sequence[Mapping[str, Any]]) -> _Mo
             or sorted(p["kind"] for p in document["tracks"]) != ["audio", "subtitle", "video"]):
         raise InvalidRequest("montage non corrigeable : il ne vient pas de document_initial")
     reglages = copy.deepcopy(dict(document["correction"]))
+    cadrage = reglages.pop("cadrage")
     reglages["actifs"] = bool(document["subtitles"]["burn_in"])
     montage = _Montage(mots, document["sources"], document["timebase"]["fps"], reglages)
     mixage = {e["clip_id"]: {k: v for k, v in e.items() if k != "clip_id"} for e in document["audio"]["mix"]}
     for clip, son in zip(pistes["video"]["clips"], pistes["audio"]["clips"]):
         montage.plans.append({"id": clip["id"], "source_id": clip["source_id"], "in_ms": clip["in_ms"],
-                              "out_ms": clip["out_ms"], "mix": mixage[son["id"]]})
+                              "out_ms": clip["out_ms"], "mix": mixage[son["id"]],
+                              "cadre": dict(cadrage.get(clip["id"], CENTRE))})
     return montage
 
 
+@_sans_surprise
 def document_initial(
     mots: Sequence[Mapping[str, Any]],
     sources: Sequence[Mapping[str, Any]],
@@ -512,7 +608,7 @@ def document_initial(
     if marge_ms < 0 or couper_ms < 2 * marge_ms:
         raise InvalidRequest("couper_ms doit valoir au moins deux fois marge_ms")
     reglages = {"couper_ms": couper_ms, "marge_ms": marge_ms, "gain_db": 0.0,
-                "prochain_plan": 1, "texte": {}, "actifs": True}
+                "prochain_plan": 1, "texte": [], "cadrage_defaut": dict(CENTRE), "actifs": True}
     montage = _Montage(mots, sources, fps, reglages)
 
     def silence(i: int) -> bool:
@@ -548,6 +644,7 @@ def document_initial(
     return montage.ecrire(document)
 
 
+@_sans_surprise
 def appliquer(
     document: Mapping[str, Any],
     mots: Sequence[Mapping[str, Any]],
@@ -558,24 +655,31 @@ def appliquer(
     Tout ou rien : la première opération impossible lève
     :class:`InvalidRequest` et `document` n'est jamais modifié.
     """
-    if not operations:
-        raise InvalidRequest("aucune opération demandée")
+    if not isinstance(operations, (list, tuple)) or not operations:
+        raise InvalidRequest("liste d'opérations non vide attendue")
     montage = _lire(document, mots)
     resume = []
     for numero, operation in enumerate(operations, 1):
         nom = operation.get("op") if isinstance(operation, Mapping) else None
-        if nom not in _OPERATIONS:
-            raise InvalidRequest(f"opération {numero} inconnue : {nom!r}")
+        if not isinstance(nom, str) or nom not in _OPERATIONS:
+            raise InvalidRequest(f"opération {numero} inconnue")
+        if not all(isinstance(k, str) and (not isinstance(v, int) or -ENTIER_MAX <= v <= ENTIER_MAX)
+                   for k, v in operation.items()):
+            raise InvalidRequest(f"opération {numero} ({nom}) : champ mal formé ou nombre hors limites")
         erreurs = validate_instance(operation, _OPERATIONS[nom])
         if erreurs:
             raise InvalidRequest(f"opération {numero} ({nom}) : {'; '.join(erreurs)}")
+        montage.cues()
+        montrees = montage.montrees
         try:
-            resume.append(getattr(montage, nom)(**{k: v for k, v in operation.items() if k != "op"}))
+            phrase = getattr(montage, nom)(**{k: v for k, v in operation.items() if k != "op"})
         except InvalidRequest as erreur:
             raise InvalidRequest(f"opération {numero} ({nom}) : {erreur}") from None
+        resume.append(phrase + montage.zones_perdues(montrees))
     return montage.ecrire(copy.deepcopy(dict(document))), resume
 
 
+@_sans_surprise
 def lire_montage(document: Mapping[str, Any], mots: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Plans, mots et sous-titres avec leurs identifiants, pour savoir quoi corriger."""
     montage = _lire(document, mots)
@@ -583,7 +687,7 @@ def lire_montage(document: Mapping[str, Any], mots: Sequence[Mapping[str, Any]])
     depart, plans = 0, []
     for plan in montage.plans:
         plans.append({"id": plan["id"], "source_id": plan["source_id"], "start_ms": depart,
-                      "in_ms": plan["in_ms"], "out_ms": plan["out_ms"], "gain_db": plan["mix"]["gain_db"],
+                      "in_ms": plan["in_ms"], "out_ms": plan["out_ms"], "gain_db": plan["mix"]["gain_db"], **plan["cadre"],
                       "mots": [montage.mots[i]["id"] for i in montage.mots_du_plan(plan)]})
         depart += plan["out_ms"] - plan["in_ms"]
     return {

@@ -72,7 +72,7 @@ class Cas(unittest.TestCase):
 
     def invariants(self, document, mots):
         self.assertEqual([], validate_edit_document(document))
-        pas = {25: 40, 30: 100}[document["timebase"]["fps"]]
+        pas = {25: 40, 50: 20}[document["timebase"]["fps"]]
         clips = piste(document, "video")["clips"]
         self.assertEqual(len(clips), len({c["id"] for c in clips}))
         depart = 0
@@ -97,11 +97,8 @@ class Cas(unittest.TestCase):
         if document["subtitles"]["burn_in"]:
             vus = [w["id"] for c in cues for w in c["words"]]
             self.assertCountEqual(set(vus), vus)
-            corriges = document["correction"]["texte"]
-            attendus = visibles(document, mots)
-            # Seuls des mots vidés par une correction peuvent manquer.
-            self.assertTrue(all(corriges.get(str(i)) == "" for i in set(attendus) - set(vus)))
-            self.assertTrue(set(vus) <= set(attendus))
+            self.assertEqual(set(visibles(document, mots)), set(vus), "parole visible sans sous-titre")
+            self.assertTrue(all(c["text"].strip() for c in cues))
         else:
             self.assertEqual([], cues)
 
@@ -115,8 +112,8 @@ class TestMontageInitial(Cas):
         self.assertEqual(["Bonjour à tous ici.", "On parle de montage.", "Merci et à bientôt."], textes(document))
         self.assertEqual("00:00:00:21", piste(document, "video")["clips"][0]["in_timecode"])
 
-    def test_30_images_et_9_16(self):
-        document = montage(fps=30, ratio="9:16")
+    def test_50_images_et_9_16(self):
+        document = montage(fps=50, ratio="9:16")
         self.invariants(document, MOTS)
         self.assertEqual({"width": 1080, "height": 1920}, document["output"]["resolution"])
 
@@ -149,7 +146,10 @@ class TestMontageInitial(Cas):
 
     def test_entrees_invalides(self):
         for mots, options in (([], {}), (MOTS[::-1], {}), ([MOTS[0], MOTS[0]], {}),
-                              (MOTS, {"ratio": "1:1"}), (MOTS, {"marge_ms": 500}), (MOTS, {"fps": 29.97})):
+                              (MOTS, {"ratio": "1:1"}), (MOTS, {"marge_ms": 500}), (MOTS, {"fps": 29.97}),
+                              (MOTS, {"fps": 30}), (MOTS, {"fps": 24}), (MOTS, {"couper_ms": "x"}),
+                              ([None], {}), ([{**MOTS[0], "id": 10**5000}], {}), ([{**MOTS[0], "source_id": []}], {}),
+                              ([{**MOTS[0], "fin_ms": 10**30}], {})):
             with self.assertRaises(InvalidRequest):
                 montage(mots, **options)
 
@@ -283,6 +283,77 @@ class TestOperations(Cas):
         self.assertEqual([0, 4, 8], [c["id"] for c in lu["sous_titres"]])
 
 
+class TestRelecture(Cas):
+    def setUp(self):
+        self.document = montage()
+
+    def test_mot_porteur_coupe_la_parole_reste_sous_titree(self):
+        corrige = self.appliquer(self.document, {"op": "corriger_sous_titre", "sous_titre_id": 0, "texte": "Salut."})
+        nouveau, resume = appliquer(corrige, MOTS, [{"op": "supprimer_mots", "premier_mot": 0, "dernier_mot": 0}])
+        self.invariants(nouveau, MOTS)
+        self.assertEqual("à tous ici.", textes(nouveau)[0])
+        self.assertIn("Salut.", resume[0])
+        self.appliquer(nouveau, {"op": "corriger_sous_titre", "sous_titre_id": 1, "texte": "à tous"})
+        rendu = self.appliquer(nouveau, {"op": "retablir_mots", "premier_mot": 0, "dernier_mot": 0})
+        self.assertEqual("Salut.", textes(rendu)[0])
+
+    def test_suppression_de_texte_garde_un_porteur(self):
+        corrige = self.appliquer(self.document, {"op": "corriger_sous_titre", "sous_titre_id": 0,
+                                                 "texte": "à tous ici."})
+        coupe = self.appliquer(corrige, {"op": "supprimer_mots", "premier_mot": 1, "dernier_mot": 3})
+        self.assertEqual("Bonjour", textes(coupe)[0])
+
+    def test_retablir_garde_les_reglages_de_chaque_plan(self):
+        for operation in ({"op": "volume", "clip_id": "plan-4", "gain_db": -20},
+                          {"op": "cadrer", "clip_id": "plan-4", "x": 0.2, "y": 0.5}):
+            coupe = self.appliquer(self.document, {"op": "supprimer_mots", "premier_mot": 5, "dernier_mot": 5},
+                                   operation)
+            rendu = self.appliquer(coupe, {"op": "retablir_mots", "premier_mot": 5, "dernier_mot": 5})
+            plans = lire_montage(rendu, MOTS)["plans"]
+            self.assertEqual(["plan-1", "plan-2", "plan-4", "plan-3"], [p["id"] for p in plans])
+            self.assertEqual(plans[1]["out_ms"], plans[2]["in_ms"])
+            self.assertEqual(lire_montage(coupe, MOTS)["plans"][2]["gain_db"], plans[2]["gain_db"])
+            self.assertEqual(lire_montage(coupe, MOTS)["plans"][2]["x"], plans[2]["x"])
+
+    def test_cadrer(self):
+        un = self.appliquer(self.document, {"op": "cadrer", "clip_id": "plan-2", "x": 0.2, "y": 0.5})
+        self.assertEqual({"plan-2": {"x": 0.2, "y": 0.5}}, un["correction"]["cadrage"])
+        coupe = self.appliquer(un, {"op": "supprimer_mots", "premier_mot": 5, "dernier_mot": 5},
+                               {"op": "deplacer_plan", "clip_id": "plan-4", "position": 1})
+        self.assertEqual({"plan-2", "plan-4"}, set(coupe["correction"]["cadrage"]))
+        self.assertEqual([0.2, 0.5, 0.2, 0.5], [p["x"] for p in lire_montage(coupe, MOTS)["plans"]])
+        tous = self.appliquer(coupe, {"op": "cadrer", "clip_id": None, "x": 1, "y": 0},
+                              {"op": "supprimer_plan", "clip_id": "plan-1"},
+                              {"op": "retablir_mots", "premier_mot": 0, "dernier_mot": 3})
+        self.assertTrue(all((p["x"], p["y"]) == (1, 0) for p in lire_montage(tous, MOTS)["plans"]))
+
+    def test_donnees_hostiles(self):
+        enorme = 10**5000
+        for operation in (
+            {"op": []}, {"op": {}}, {"op": 1}, None, {enorme: 1, "op": "volume"},
+            {"op": "supprimer_mots", "premier_mot": enorme, "dernier_mot": 1},
+            {"op": "supprimer_mots", "premier_mot": True, "dernier_mot": True},
+            {"op": "rallonger", "clip_id": "plan-1", "bord": "fin", "ms": 10**30},
+            {"op": "deplacer_plan", "clip_id": "plan-1", "position": enorme},
+            {"op": "volume", "clip_id": None, "gain_db": float("nan")},
+            {"op": "volume", "clip_id": None, "gain_db": enorme},
+            {"op": "cadrer", "clip_id": None, "x": 1.5, "y": 0},
+            {"op": "cadrer", "clip_id": None, "x": float("nan"), "y": 0},
+        ):
+            self.refuse(self.document, operation)
+        for operations in (5, "x", {"op": "volume"}, None):
+            with self.assertRaises(InvalidRequest):
+                appliquer(self.document, MOTS, operations)
+        for document in (None, {}, {**self.document, "correction": {}}, {**self.document, "tracks": 3}):
+            with self.assertRaises(InvalidRequest):
+                lire_montage(document, MOTS)
+
+    def test_texte_de_sous_titre_borne(self):
+        for texte in ("a" * 201, "a\x00b", "a\x1b[31m", "a\nb", "a \u202e b", "a\u200fb", "a\ud800", "a\u2028b"):
+            self.refuse(self.document, {"op": "corriger_sous_titre", "sous_titre_id": 0, "texte": texte})
+        self.appliquer(self.document, {"op": "corriger_sous_titre", "sous_titre_id": 0, "texte": "a" * 200})
+
+
 class TestDepot(unittest.TestCase):
     def test_chaque_document_se_depose_en_version(self):
         bus = test_commandes.TestCommandes()
@@ -300,7 +371,7 @@ class TestDepot(unittest.TestCase):
 class TestAleatoire(Cas):
     def test_enchainements_a_graine_fixe(self):
         hasard = random.Random(209)
-        for fps in (25, 30):
+        for fps in (25, 50):
             mots, instant = [], 500
             for i in range(80):
                 duree = hasard.randint(120, 600)
@@ -331,6 +402,7 @@ class TestAleatoire(Cas):
                                             "texte": " ".join(["mot"] * hasard.randint(1, 8))},
                     "activer_sous_titres": {"actif": hasard.random() < 0.8},
                     "volume": {"clip_id": hasard.choice([plan, None]), "gain_db": hasard.randint(-20, 6)},
+                    "cadrer": {"clip_id": hasard.choice([plan, None]), "x": hasard.choice([0, 0.5, 1]), "y": 0.5},
                 }[nom]
                 original = copy.deepcopy(document)
                 try:
@@ -351,7 +423,7 @@ class TestAleatoire(Cas):
         if nom in ("supprimer_mots", "retablir_mots"):
             plage = set(range(champs["premier_mot"], champs["dernier_mot"] + 1, 2))
             self.assertEqual(vus_avant - plage if nom.startswith("supp") else vus_avant | plage, vus_apres)
-        elif nom in ("deplacer_plan", "volume", "activer_sous_titres", "corriger_sous_titre"):
+        elif nom in ("deplacer_plan", "volume", "cadrer", "activer_sous_titres", "corriger_sous_titre"):
             self.assertEqual(vus_avant, vus_apres)
             self.assertEqual(sorted(bornes(avant)), sorted(bornes(apres)))
         else:
