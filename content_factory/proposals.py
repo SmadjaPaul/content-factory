@@ -84,13 +84,8 @@ class EditorialService:
     # -- Lecture ------------------------------------------------------------
 
     def proposal(self, proposal_id: str, *, workspace_id: str) -> dict[str, Any]:
-        """Proposition d'un workspace (refus explicite hors workspace)."""
-        proposition = self._bus.state.get(PROPOSAL, str(proposal_id))
-        if proposition is None:
-            raise InvalidEntity(f"proposition inconnue: {proposal_id!r}")
-        if proposition["workspace_id"] != workspace_id:
-            raise PermissionDenied(f"proposition {proposal_id} hors du workspace {workspace_id}")
-        return proposition
+        """Proposition d'un workspace."""
+        return self._entite(PROPOSAL, "proposal_id", proposal_id, workspace_id)
 
     # -- Commandes ----------------------------------------------------------
 
@@ -106,8 +101,8 @@ class EditorialService:
         if payload.get("parent_proposal_id") is not None:
             parente = self.proposal(payload["parent_proposal_id"], workspace_id=workspace_id)
             self._exiger_revisable(parente)
-            if any(parente[champ] != payload[champ] for champ in ("production_id", "brief", "asset_ids")):
-                raise InvalidEntity("révision : production, brief et sources doivent rester ceux de la proposition d'origine")
+            if any(parente[champ] != payload[champ] for champ in ("brief", "asset_ids")):
+                raise InvalidEntity("révision : brief et sources doivent rester ceux de la proposition d'origine")
         if parente and not verdict.errors:
             verdict.errors += revision_anomalies(parente["plan"], payload["plan"], parente["decision"]["cut_ids"])
             changements = diff_plans(parente["plan"], payload["plan"])
@@ -138,8 +133,6 @@ class EditorialService:
         require_payload(COMMAND_SPECS["edit.proposal.decide"], enveloppe["payload"])
         payload = _copie(enveloppe["payload"], "payload")
         proposition = self.proposal(payload["proposal_id"], workspace_id=enveloppe["workspace_id"])
-        if proposition["production_id"] != payload["production_id"]:
-            raise InvalidEntity(f"proposition {proposition['id']} : autre production")
         if proposition["status"] != "pending":
             raise ConflictError(f"proposition {proposition['id']} déjà décidée ({proposition['status']})")
         if enveloppe["actor"] == proposition["created_by"]:
@@ -209,12 +202,14 @@ class EditorialService:
         return None
 
     def _production(self, production_id: Any, workspace_id: str) -> dict[str, Any]:
-        production = self._bus.state.get("Production", str(production_id))
-        if production is None:
-            raise InvalidEntity(f"production inconnue: {production_id!r}")
-        if production["workspace_id"] != workspace_id:
-            raise PermissionDenied(f"production {production_id} hors du workspace {workspace_id}")
-        return production
+        return self._entite("Production", "production_id", production_id, workspace_id)
+
+    def _entite(self, kind: str, champ: str, identifiant: Any, workspace_id: str) -> dict[str, Any]:
+        """Entité du workspace ; même refus si elle est absente ou étrangère (comme le bus)."""
+        entite = self._bus.state.get(kind, str(identifiant))
+        if entite is None or entite["workspace_id"] != workspace_id:
+            raise InvalidEntity(f"{champ} inconnu dans ce workspace: {identifiant!r}")
+        return entite
 
     def _sources(self, asset_ids: Any, workspace_id: str) -> list[SourceEvidence]:
         """Relit les sources en base : jamais celles que l'agent prétend avoir lues."""
@@ -223,11 +218,7 @@ class EditorialService:
             raise InvalidEntity("asset_ids : liste d'identifiants distincts attendue")
         sources = []
         for cle in asset_ids:
-            asset = self._bus.state.get("MediaAsset", cle)
-            if asset is None:
-                raise InvalidEntity(f"asset inconnu: {cle!r}")
-            if asset["workspace_id"] != workspace_id:
-                raise PermissionDenied(f"asset {cle} hors du workspace {workspace_id}")
+            asset = self._entite("MediaAsset", "asset_ids", cle, workspace_id)
             sources.append(SourceEvidence(asset, tuple(self._segments(cle, workspace_id=workspace_id))))
         return sources
 

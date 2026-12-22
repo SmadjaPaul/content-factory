@@ -82,8 +82,12 @@ class CommandResult:
 
 
 def _request_digest(enveloppe: Mapping[str, Any]) -> str:
-    """Empreinte de la demande : distingue deux appels à la même clé."""
-    return digest({"kind": enveloppe["kind"], "payload": enveloppe["payload"],
+    """Empreinte de la demande : distingue deux appels à la même clé.
+
+    L'acteur en fait partie : le résultat d'un membre n'est jamais rejoué
+    pour un autre sujet, qui n'a peut-être aucun droit dans le workspace.
+    """
+    return digest({"kind": enveloppe["kind"], "actor": enveloppe["actor"], "payload": enveloppe["payload"],
                    "expected_version": enveloppe.get("expected_version")})
 
 
@@ -118,7 +122,9 @@ class CommandBus:
         if handler is None:
             raise UnknownCommandError(f"commande inconnue: {kind!r}")
         try:
-            payload = dict(handler(self, enveloppe, self._role(enveloppe)))
+            role = self._role(enveloppe)
+            _check_scope(self.state, enveloppe)
+            payload = dict(handler(self, enveloppe, role))
             status, erreur = "ok", None
         except ContentFactoryError as exc:
             payload, status, erreur = {}, "rejected", str(exc)
@@ -146,6 +152,35 @@ class CommandBus:
         if role not in autorises:
             raise PermissionDenied(f"rôle {role!r} non autorisé pour {enveloppe['kind']!r} (rôles autorisés: {sorted(autorises)})")
         return role
+
+
+#: Références acceptées dans une charge utile : champ → type d'entité.
+REFERENCES: dict[str, str] = {
+    "production_id": "Production", "media_asset_id": "MediaAsset", "task_id": "Task",
+    "edit_sequence_id": "EditSequence", "edit_version_id": "EditVersion", "publication_id": "Publication",
+    "proposal_id": "EditProposal", "parent_proposal_id": "EditProposal",
+}
+
+
+def _check_scope(state: Store, enveloppe: Mapping[str, Any]) -> None:
+    """Refuse toute référence hors du workspace (ou de la production) de la commande.
+
+    Le message est le même pour une entité inconnue et pour celle d'un autre
+    workspace : un refus ne révèle pas l'existence d'une donnée étrangère.
+    """
+    payload = enveloppe["payload"]
+    for champ, kind in REFERENCES.items():
+        identifiant = payload.get(champ)
+        if identifiant in (None, ""):
+            continue  # champ obligatoire absent : refusé par le gestionnaire
+        entite = state.get(kind, str(identifiant))
+        parent = entite
+        if entite is not None and "workspace_id" not in entite:
+            parent = state.get("Production", str(entite["production_id"]))
+        if parent is None or parent["workspace_id"] != enveloppe["workspace_id"]:
+            raise InvalidEntity(f"{champ} inconnu dans ce workspace: {identifiant!r}")
+        if payload.get("production_id") and entite.get("production_id", payload["production_id"]) != payload["production_id"]:
+            raise InvalidEntity(f"{champ} {identifiant!r} n'appartient pas à la production {payload['production_id']!r}")
 
 
 def _subject_of(payload: Mapping[str, Any], enveloppe: Mapping[str, Any]) -> dict[str, Any]:
@@ -283,6 +318,8 @@ def _handle_task_complete(bus: CommandBus, enveloppe: Mapping[str, Any], role: s
     etat = str(payload.get("state", "succeeded"))
     if etat not in ("succeeded", "failed", "cancelled"):
         raise InvalidEntity(f"état de tâche invalide: {etat!r}")
+    if task["state"] not in ("pending", "leased"):
+        raise ConflictError(f"tâche {task['id']} déjà terminée ({task['state']!r})")
     bus.state.put("Task", dict(task, state=etat, updated_at=utcnow_iso(),
                                output_refs=list(payload.get("output_refs") or ()), error=payload.get("error")))
     return {"task_id": task["id"], "state": etat}
@@ -345,7 +382,9 @@ def _handle_publication_publish(bus: CommandBus, enveloppe: Mapping[str, Any], r
         publication = bus.state.get("Publication", str(payload["publication_id"]))
         if publication is None:
             raise InvalidEntity(f"publication inconnue: {payload['publication_id']!r}")
-        version_id = version_id or publication["edit_version_id"]
+        if version_id and version_id != publication["edit_version_id"]:
+            raise InvalidEntity(f"la publication {publication['id']} ne porte pas sur la version {version_id}")
+        version_id = publication["edit_version_id"]
     if not version_id:
         raise InvalidEntity("publication.publish: edit_version_id ou publication_id obligatoire")
     approuve = any(approval["decision"] == "approved" and approval["edit_version_id"] == str(version_id)

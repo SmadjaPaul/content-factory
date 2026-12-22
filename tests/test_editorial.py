@@ -478,7 +478,7 @@ class TestPropositions(EditorialCase):
             with self.subTest(genre):
                 charge, avant = self.brouillon(), self.state.get(genre, cle)
                 self.state.put(genre, {**avant, "workspace_id": AUTRE_WORKSPACE})
-                self.assertIn("hors du workspace", self.executer("edit.proposal.submit", charge).error)
+                self.assertIn("inconnu dans ce workspace", self.executer("edit.proposal.submit", charge).error)
                 self.state.put(genre, avant)
 
     def test_une_charge_malformee_est_un_refus_metier(self):
@@ -629,10 +629,11 @@ class TestRevisionHorsZone(RevisionCase):
         charge = self.service.draft_revision(RuleBasedModel(), workspace_id=WORKSPACE, proposal_id=parente["id"])
         autre = {**self.production, "id": "prod_" + "0" * 31 + "9"}
         self.state.put("Production", autre)
-        for champ, valeur in (("brief", {**self.brief, "tone": "autre"}), ("asset_ids", [PLANS, RUSH]),
-                              ("production_id", autre["id"])):
+        for champ, valeur, motif in (("brief", {**self.brief, "tone": "autre"}, "doivent rester"),
+                                     ("asset_ids", [PLANS, RUSH], "doivent rester"),
+                                     ("production_id", autre["id"], "n'appartient pas à la production")):
             with self.subTest(champ):
-                self.assertIn("doivent rester", self.executer(
+                self.assertIn(motif, self.executer(
                     "edit.proposal.submit", {**charge, champ: valeur}).error or "")
 
     def test_la_fille_d_une_parente_perimee_est_refusee(self):
@@ -656,11 +657,13 @@ class TestRelecture(EditorialCase):
 
     def test_une_proposition_est_cloisonnee(self):
         proposition = self.soumettre()
-        self.assertIn("autre production", self.executer("edit.proposal.decide", {
-            "production_id": "prod_" + "0" * 31 + "9", "proposal_id": proposition["id"],
+        autre = {**self.production, "id": "prod_" + "0" * 31 + "9"}
+        self.state.put("Production", autre)
+        self.assertIn("n'appartient pas à la production", self.executer("edit.proposal.decide", {
+            "production_id": autre["id"], "proposal_id": proposition["id"],
             "decision": "accepted"}, "carol").error or "")
         self.state.put("EditProposal", {**proposition, "workspace_id": AUTRE_WORKSPACE})
-        self.assertIn("hors du workspace", self.decider(proposition, "accepted").error or "")
+        self.assertIn("inconnu dans ce workspace", self.decider(proposition, "accepted").error or "")
         self.assertEqual([], self.state.all("EditVersion"))
 
     def test_le_brief_de_la_production_fait_foi(self):

@@ -38,6 +38,21 @@ inattendu ou un type incorrect est refusé avant toute exécution.
 
 ---
 
+### Isolation
+
+Avant tout gestionnaire, le bus vérifie que chaque référence de la charge utile
+(`production_id`, `media_asset_id`, `task_id`, `edit_sequence_id`,
+`edit_version_id`, `publication_id`, `proposal_id`, `parent_proposal_id`) appartient au `workspace_id` de
+l'enveloppe et, si un `production_id` est fourni, à cette production. Une entité
+d'un autre workspace et une entité absente donnent le même refus. Preuve :
+`tests/test_isolation.py`, trois workspaces croisés deux à deux. Le gestionnaire de
+`edit.proposal.submit` applique la même règle à chaque élément de `asset_ids`.
+
+Hors de ce contrôle : les références **internes** au document de montage
+(`document.production_id`, `sources[].media_asset_id`, `object_ref`).
+
+---
+
 ## 2. Idempotence
 
 **Portée** : une clé identifie une commande dans un workspace.
@@ -45,14 +60,14 @@ inattendu ou un type incorrect est refusé avant toute exécution.
 | Situation | Comportement |
 |---|---|
 | Même clé, même payload | la commande **n'est pas rejouée** : le résultat initial est renvoyé avec `replayed: true`, et **aucun** nouvel événement d'audit n'est écrit |
-| Même clé, payload différent | `ConflictError` — la clé est déjà utilisée pour une autre commande |
+| Même clé, payload ou acteur différent | `ConflictError` — la clé est déjà utilisée pour une autre commande |
 | Clé absente | la commande est exécutée, le résultat et l'empreinte de la demande sont mémorisés |
 
 Le résultat mémorisé couvre **les refus métier** aussi : un rejeu renvoie le
 même refus, avec le même message. Une commande est donc déterministe d'un
 rejeu à l'autre.
 
-L'empreinte de la demande est calculée sur le `kind`, le `payload` et
+L'empreinte de la demande est calculée sur le `kind`, l'`actor`, le `payload` et
 `expected_version`, sous forme canonique : c'est elle, et non la clé seule,
 qui distingue deux appels différents.
 
