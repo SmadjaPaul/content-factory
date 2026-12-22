@@ -13,6 +13,7 @@ from pathlib import Path
 from content_factory.commands import COMMAND_SPECS, REFERENCES, CommandBus
 from content_factory.entities import AuditLog, Store, make_entity, new_id, utcnow_iso
 from content_factory.errors import ConflictError
+from content_factory.identity import HumanPrincipal
 
 FIXTURES = Path(__file__).parent / "fixtures" / "v1"
 CHARGE = json.loads((FIXTURES / "commandes.json").read_text(encoding="utf-8"))
@@ -38,7 +39,8 @@ class TestIsolation(unittest.TestCase):
         return self.bus.execute({
             "id": new_id("Command"), "kind": kind, "idempotency_key": cle or f"cle-{self.compteur}",
             "actor": sujet or f"proprio-{nom}", "workspace_id": self.espaces[nom],
-            "payload": payload, "created_at": utcnow_iso()})
+            "payload": payload, "created_at": utcnow_iso()},
+            principal=HumanPrincipal(subject=sujet or f"proprio-{nom}"))
 
     def ok(self, nom, kind, payload):
         resultat = self.envoyer(nom, kind, payload)
@@ -60,7 +62,10 @@ class TestIsolation(unittest.TestCase):
         publication = self.ok(nom, "publication.enqueue", {
             **CHARGE["publication"], "production_id": production,
             "edit_version_id": depot["edit_version_id"]})["publication_id"]
-        return {"production_id": production, "media_asset_id": asset, "task_id": tache,
+        delegation = self.ok(nom, "delegation.grant", {
+            "agent": "hermes@agent", "permissions": ["task.enqueue"],
+            "expires_at": "2999-01-01T00:00:00Z"})["delegation_id"]
+        return {"delegation_id": delegation, "production_id": production, "media_asset_id": asset, "task_id": tache,
                 "edit_sequence_id": depot["edit_sequence_id"], "edit_version_id": depot["edit_version_id"],
                 "publication_id": publication}
 
@@ -71,6 +76,7 @@ class TestIsolation(unittest.TestCase):
             "production.transition": {"production_id": production, "to_stage": "approved"},
             "rendition.register": {"media_asset_id": refs["media_asset_id"], "kind": "proxy",
                                    "object_ref": {"bucket": "cf-proxies", "key": "p.mp4"}, "sha256": SHA},
+            "delegation.revoke": {"delegation_id": refs["delegation_id"]},
             "task.enqueue": {"production_id": production, "kind": "transcribe"},
             "task.lease": {"task_id": refs["task_id"], "assignee": "agent-x"},
             "task.complete": {"task_id": refs["task_id"]},

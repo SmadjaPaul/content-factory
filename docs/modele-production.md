@@ -32,7 +32,8 @@ opaques (`prod_…`, `asset_…`, `ver_…`).
 | `ReviewComment` | remarque de revue humaine | relecteur | `author`, `body`, `anchor`, `state` |
 | `Approval` | décision humaine explicite | relecteur | `decision`, `reason` — **préalable à toute publication** |
 | `Publication` | diffusion vers un canal (Postiz) | worker de publication | `target`, `state`, `external_post_id` |
-| `AuditEvent` | trace append-only | système | `actor`, `action`, `subject`, `payload`, `correlation_id`, `idempotency_key` |
+| `Delegation` | droits prêtés à un agent | délégant humain | `delegator`, `agent`, `permissions`, `expires_at`, `revoked_at` |
+| `AuditEvent` | trace append-only | système | `actor`, `action`, `subject`, `version`, `payload`, `correlation_id`, `idempotency_key` |
 
 ### Règle : aucun média binaire en base
 
@@ -147,6 +148,11 @@ sur la version concernée) est exigée par le code avant toute publication.
   `action` (type de commande), `at`, `subject` (entité touchée), `payload`
   (résumé, statut, erreur éventuelle), `correlation_id` (identifiant de
   commande), `idempotency_key`.
+* `version` : version de la ressource après la commande. Numéro métier pour une
+  `EditVersion`, nombre d'écritures pour les autres entités. `null` pour un
+  refus d'autorisation ou de périmètre : elle révélerait une donnée étrangère.
+* `payload.principal` vaut `human` ou `agent` ; pour un agent,
+  `payload.delegation_id` nomme la délégation utilisée.
 * Les refus métier sont audités comme les succès, avec `payload.status =
   "rejected"` et le message d'erreur : une trace des tentatives refusées est
   conservée.

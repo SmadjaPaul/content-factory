@@ -38,6 +38,33 @@ inattendu ou un type incorrect est refusé avant toute exécution.
 
 ---
 
+### Principal et délégation
+
+`CommandBus.execute(enveloppe, principal=…)` exige l'identité authentifiée
+(`identity.py`). Un `actor` différent du principal est refusé.
+
+* **Humain** : son rôle dans le workspace fixe ses droits.
+* **Agent** : aucun droit propre, même avec un rôle dans le workspace. Il agit
+  par la délégation que porte son jeton (`delegation_id`), dans l'intersection
+  de la délégation, des `scopes` du jeton et du rôle **courant** du délégant.
+  Une délégation absente, étrangère, expirée ou révoquée est refusée.
+* **Réservé aux humains**, jamais délégable : `approval.decide`,
+  `publication.publish`, `delegation.grant`, `delegation.revoke` et la
+  transition vers `approved` ou `published`. Un agent peut préparer une
+  publication (`publication.enqueue`), pas la diffuser.
+
+Une nouvelle commande de décision doit porter `human_only=True` dans
+`COMMAND_SPECS`.
+
+| `kind` | Payload | Effet |
+|---|---|---|
+| `delegation.grant` | `agent`, `permissions`, `expires_at` (ISO 8601 avec fuseau) | délègue une partie de ses propres droits |
+| `delegation.revoke` | `delegation_id` | révocation immédiate, par le délégant ou un `owner` |
+
+Les droits sont revus à **chaque** appel, rejeu compris. Un refus
+d'autorisation est audité mais pas mémorisé : la même clé peut resservir une
+fois le droit rétabli.
+
 ### Isolation
 
 Avant tout gestionnaire, le bus vérifie que chaque référence de la charge utile
@@ -62,7 +89,7 @@ Hors de ce contrôle : les références **internes** au document de montage
 | Même clé, payload ou acteur différent | `ConflictError` — la clé est déjà utilisée pour une autre commande |
 | Clé absente | la commande est exécutée, le résultat et l'empreinte de la demande sont mémorisés |
 
-Le résultat mémorisé couvre **les refus métier** aussi : un rejeu renvoie le
+Le résultat mémorisé couvre **les refus métier** aussi (pas les refus d'autorisation, §1) : un rejeu renvoie le
 même refus, avec le même message. Une commande est donc déterministe d'un
 rejeu à l'autre.
 
