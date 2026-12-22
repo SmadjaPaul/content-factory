@@ -118,11 +118,32 @@ def evidence_digest(sources: Sequence[SourceEvidence]) -> str:
 
 
 def _parole(segment: Segment, in_ms: int, out_ms: int) -> str:
-    """Texte dit entre deux instants ; tout le segment si ses mots ne sont pas alignés."""
-    if segment.start_ms >= in_ms and segment.end_ms <= out_ms or not segment.words:
-        return segment.text or ""
-    return " ".join(mot["text"] for mot in segment.words
-                    if mot["start_ms"] < out_ms and mot["end_ms"] > in_ms)
+    """Texte dit entre deux instants, mots non alignés compris.
+
+    Un mot sans position est gardé dès que ses voisins alignés ne le placent pas
+    hors de l'intervalle. Sans repère fiable, c'est tout le segment qui est rendu.
+    """
+    texte = (segment.text or "").split()
+    if segment.start_ms >= in_ms and segment.end_ms <= out_ms:
+        return " ".join(texte)
+    avant = [mot["text"] for mot in segment.words if mot["end_ms"] <= in_ms]
+    apres = [mot["text"] for mot in segment.words if mot["start_ms"] >= out_ms]
+    # Chaque bout est lu depuis son bord : un mot répété fait garder plus, jamais moins.
+    debut = _rang_apres(texte, avant)
+    fin = len(texte) - _rang_apres(texte[::-1], apres[::-1])
+    return " ".join(texte[debut:fin] if debut < fin else texte)
+
+
+def _rang_apres(texte: Sequence[str], mots: Sequence[str]) -> int:
+    """Rang qui suit ``mots``, retrouvés dans l'ordre ; 0 si l'un d'eux manque."""
+    rang = 0
+    for mot in mots:
+        cherche = tokens(mot)
+        suivant = next((i for i in range(rang, len(texte)) if tokens(texte[i]) == cherche), None)
+        if suivant is None:
+            return 0
+        rang = suivant + 1
+    return rang
 
 
 # --- Contrôle ---------------------------------------------------------------
@@ -152,13 +173,20 @@ def review_plan(plan: Any, *, brief: Mapping[str, Any], sources: Sequence[Source
     if production["target_ratio"] != brief["format"]["ratio"]:
         verdict.errors.append(f"brief : ratio {brief['format']['ratio']} différent de celui de la "
                               f"production ({production['target_ratio']})")
+    enregistre = (production.get("spec") or {}).get("creator_brief")
+    if enregistre is not None and enregistre != brief:
+        verdict.errors.append("brief : différent du brief enregistré sur la production")
     par_asset = {source.asset["id"]: source for source in sources}
     _controler_structure(plan, brief, verdict)
     for cut in plan["cuts"]:
-        _controler_coupe(cut, brief, par_asset, verdict)
+        _controler_coupe(cut, par_asset, verdict)
     _controler_exclusions(plan, sources, verdict)
+    _controler_termes(plan, brief, par_asset, verdict)
     if verdict.errors:
         return verdict
+    if enregistre is None:
+        verdict.doubt("unbound_brief", "aucun brief enregistré sur la production : celui-ci vient de "
+                                       "l'auteur de la proposition, à vérifier")
     for doute in plan["uncertainties"]:
         verdict.doubt("model", doute["message"], doute["cut_id"], origin="model")
     _construire(plan, brief, par_asset, production, prepared_by, verdict)
@@ -202,8 +230,7 @@ def _controler_structure(plan: Mapping[str, Any], brief: Mapping[str, Any], verd
             verdict.errors.append(f"incertitude : coupe inconnue {doute['cut_id']!r}")
 
 
-def _controler_coupe(cut: Mapping[str, Any], brief: Mapping[str, Any],
-                     sources: Mapping[str, SourceEvidence], verdict: Review) -> None:
+def _controler_coupe(cut: Mapping[str, Any], sources: Mapping[str, SourceEvidence], verdict: Review) -> None:
     """Une coupe doit citer une matière qui existe, dans ses bornes réelles."""
     prefixe, in_ms, out_ms = f"coupe {cut['id']} : ", cut["in_ms"], cut["out_ms"]
     source = sources.get(cut["asset_id"])
@@ -234,11 +261,31 @@ def _controler_coupe(cut: Mapping[str, Any], brief: Mapping[str, Any],
             continue
         if segment.id not in cut["segment_ids"]:
             verdict.errors.append(f"{prefixe}parole montée sans être citée ({segment.id})")
-        dits = tokens(_parole(segment, in_ms, out_ms))
-        for terme in brief["brand_rules"]["forbidden_terms"]:
-            if _contient(dits, terme):
-                verdict.errors.append(f"{prefixe}terme interdit par la marque {terme!r} ({segment.id})")
         _signaler_parole(segment, cut, verdict)
+
+
+def _controler_termes(plan: Mapping[str, Any], brief: Mapping[str, Any],
+                      sources: Mapping[str, SourceEvidence], verdict: Review) -> None:
+    """Cherche les termes interdits dans la parole montée, lue d'un trait.
+
+    Un terme peut être à cheval sur deux segments, ou naître du raccord de deux coupes.
+    """
+    mots: list[str] = []
+    origines: list[str] = []
+    for cut in plan["cuts"]:
+        if cut["role"] == "broll" or cut["asset_id"] not in sources:
+            continue
+        for segment in sorted(sources[cut["asset_id"]].segments, key=lambda s: (s.start_ms, s.end_ms)):
+            if (segment.source == "speech" and segment.start_ms < cut["out_ms"]
+                    and segment.end_ms > cut["in_ms"]):
+                dits = tokens(_parole(segment, cut["in_ms"], cut["out_ms"]))
+                mots += dits
+                origines += [f"coupe {cut['id']}, segment {segment.id}"] * len(dits)
+    for terme in brief["brand_rules"]["forbidden_terms"]:
+        cherche = tokens(terme)
+        for lieu in dict.fromkeys(origines[i] for i in range(len(mots) - len(cherche) + 1)
+                                  if mots[i:i + len(cherche)] == cherche):
+            verdict.errors.append(f"{lieu} : terme interdit par la marque {terme!r}")
 
 
 def _signaler_parole(segment: Segment, cut: Mapping[str, Any], verdict: Review) -> None:
@@ -385,14 +432,27 @@ def _complet(cut: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _intervalles(cuts: Sequence[Mapping[str, Any]], fixes: set[str]) -> list[list[str]]:
-    """Coupes libres situées entre deux coupes à conserver."""
+    """Coupes de récit libres situées entre deux coupes de récit à conserver."""
     intervalles: list[list[str]] = [[]]
     for cut in cuts:
+        if cut["role"] == "broll":
+            continue  # sa place dépend de la coupe couverte, pas de son rang
         if cut["id"] in fixes:
             intervalles.append([])
         else:
             intervalles[-1].append(cut["id"])
     return intervalles
+
+
+def _ecart(avant: Sequence[Any], apres: Sequence[Any]) -> tuple[list[Any], list[Any]]:
+    """Éléments retirés et ajoutés entre deux listes, doublons compris."""
+    retires, ajoutes = list(avant), []
+    for element in apres:
+        if element in retires:
+            retires.remove(element)
+        else:
+            ajoutes.append(element)
+    return retires, ajoutes
 
 
 def revision_anomalies(before: Mapping[str, Any], after: Mapping[str, Any],
@@ -411,31 +471,47 @@ def revision_anomalies(before: Mapping[str, Any], after: Mapping[str, Any],
     for avant, apres in zip(_intervalles(before["cuts"], fixes), _intervalles(after["cuts"], fixes)):
         if apres and not avant:
             erreurs.append(f"révision : coupes {apres} ajoutées hors de la zone visée")
-    if before["cta"] != after["cta"] and (before["cta"] or after["cta"])["cut_id"] in fixes:
-        erreurs.append("révision : l'appel à l'action n'était pas visé et change")
+    for cle, cut in nouveaux.items():
+        cible = cut["covers_cut_id"]
+        if cle not in fixes and cible in fixes and cible != anciens.get(cle, {}).get("covers_cut_id"):
+            erreurs.append(f"révision : le B-roll {cle} couvre {cible}, qui n'était pas visée")
+    if before["cta"] != after["cta"]:
+        touchees = {cta["cut_id"] for cta in (before["cta"], after["cta"]) if cta} & fixes
+        if touchees:
+            erreurs.append(f"révision : l'appel à l'action change sur {sorted(touchees)}, non visée")
+    for doute in _ecart(before["uncertainties"], after["uncertainties"])[0]:
+        if doute["cut_id"] in fixes:
+            erreurs.append(f"révision : doute retiré sur {doute['cut_id']}, qui n'était pas visée")
     return erreurs
 
 
 def diff_plans(before: Mapping[str, Any], after: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Aperçu des changements entre deux plans, pour la revue humaine."""
+    """Aperçu de tous les changements entre deux plans, pour la revue humaine."""
     anciens = {cut["id"]: _complet(cut) for cut in before["cuts"]}
     nouveaux = {cut["id"]: _complet(cut) for cut in after["cuts"]}
     ordre_avant = [cle for cle in anciens if cle in nouveaux]
     ordre_apres = [cle for cle in nouveaux if cle in anciens]
     changements = []
 
-    def noter(cible: str, nature: str, avant: Any, apres: Any) -> None:
-        changements.append({"target": cible, "change": nature, "before": avant, "after": apres})
+    def noter(genre: str, cible: str, avant: Any, apres: Any, nature: str = "modified") -> None:
+        nature = "added" if avant is None else "removed" if apres is None else nature
+        changements.append({"kind": genre, "target": cible, "change": nature, "before": avant, "after": apres})
 
     for cle in dict.fromkeys([*anciens, *nouveaux]):
         avant, apres = anciens.get(cle), nouveaux.get(cle)
-        if avant is None or apres is None:
-            noter(cle, "added" if avant is None else "removed", avant, apres)
-        elif avant != apres:
-            noter(cle, "modified", avant, apres)
+        if avant != apres:
+            noter("cut", cle, avant, apres)
         elif ordre_avant.index(cle) != ordre_apres.index(cle):
-            noter(cle, "moved", avant, apres)
+            noter("cut", cle, avant, apres, "moved")
     if before["cta"] != after["cta"]:
-        noter("cta", "added" if before["cta"] is None else "removed" if after["cta"] is None
-              else "modified", before["cta"], after["cta"])
+        noter("cta", "cta", before["cta"], after["cta"])
+    if before["synopsis"] != after["synopsis"]:
+        noter("synopsis", "synopsis", {"text": before["synopsis"]}, {"text": after["synopsis"]})
+    for genre, champ, repere in (("exclusion", "excluded", "segment_id"),
+                                 ("uncertainty", "uncertainties", "cut_id")):
+        retires, ajoutes = _ecart(before[champ], after[champ])
+        for element in retires:
+            noter(genre, element[repere] or "plan", element, None)
+        for element in ajoutes:
+            noter(genre, element[repere] or "plan", None, element)
     return changements

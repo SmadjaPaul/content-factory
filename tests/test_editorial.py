@@ -7,6 +7,7 @@ conversion et le service d'analyse de production.
 
 import copy
 import json
+from dataclasses import replace
 from pathlib import Path
 
 from content_factory.analysis import AnalysisService, SegmentDraft
@@ -14,12 +15,12 @@ from content_factory.canonical import canonical_json, digest
 from content_factory.commands import CommandBus
 from content_factory.edit import validate_edit_document
 from content_factory.editorial import (
-    SourceEvidence, diff_plans, editorial_anomalies, grid_ms, review_plan, revision_anomalies,
+    SourceEvidence, _parole, diff_plans, editorial_anomalies, grid_ms, review_plan, revision_anomalies,
     validate_brief,
 )
 from content_factory.editorial_model import INSTRUCTIONS, RuleBasedModel, build_request, detect_signals
 from content_factory.entities import AuditLog, Store, make_entity, new_id, utcnow_iso
-from content_factory.errors import InvalidRequest, SchemaValidationError
+from content_factory.errors import InvalidEntity, InvalidRequest, SchemaValidationError
 from content_factory.hyperframes import build_composition
 from content_factory.models import Asset
 from content_factory.proposals import EVALUATION_CRITERIA, EditorialService, correction_metrics
@@ -91,7 +92,8 @@ class EditorialCase(StorageCase):
         super().setUp()
         self.state, self.audit = Store(), AuditLog()
         self.bus = CommandBus(state=self.state, audit=self.audit)
-        for sujet, role in (("alice", "owner"), ("agent", "editor"), ("carol", "reviewer")):
+        for sujet, role in (("alice", "owner"), ("agent", "editor"), ("bob", "editor"),
+                            ("carol", "reviewer"), ("dave", "publisher"), ("eve", "viewer")):
             self.state.put("Membership", make_entity(
                 "Membership", id=new_id("Membership"), workspace_id=WORKSPACE, subject=sujet,
                 role=role, created_at=utcnow_iso()))
@@ -243,6 +245,7 @@ class TestControle(EditorialCase):
             "aucun segment cité": {"segment_ids": []},
             "dépasse la durée": {"out_ms": 312_001},
             "hors des segments cités": {"in_ms": 0},
+            "timecodes hors": {"out_ms": 3_300},
             "intervalle vide": {"in_ms": 9_000, "out_ms": 9_000},
             "longueur": {"reason": None},
             "motif": {"reason": "   "},
@@ -266,6 +269,28 @@ class TestControle(EditorialCase):
                          "in_ms": segments[4].start_ms, "out_ms": segments[6].end_ms}]
         plan.update(cta=None, uncertainties=[], excluded=[])
         self.assertRefus(self.controler(plan), "parole montée sans être citée")
+
+    def test_un_segment_cite_doit_etre_dans_l_intervalle(self):
+        plan, segments = self.plan(), self.sources()[0].segments
+        plan["cuts"][0]["segment_ids"].append(segments[1].id)
+        plan["excluded"] = []
+        self.assertRefus(self.controler(plan), f"le segment {segments[1].id} est hors de l'intervalle")
+
+    def test_un_b_roll_en_double_ou_trop_long_est_refuse(self):
+        plan = self.plan()
+        plan["cuts"].append({**plan["cuts"][-1], "id": "broll-bis"})
+        self.assertRefus(self.controler(plan), "a déjà un B-roll")
+        plan = self.plan()
+        plan["cuts"][-1]["out_ms"] = 9_000
+        self.assertRefus(self.controler(plan), "B-roll plus long")
+
+    def test_un_segment_etranger_est_refuse(self):
+        rush, plans = self.sources()
+        with self.assertRaises(InvalidEntity):
+            SourceEvidence(rush.asset, plans.segments)
+        ailleurs = tuple(replace(s, workspace_id=AUTRE_WORKSPACE) for s in rush.segments)
+        with self.assertRaises(InvalidEntity):
+            SourceEvidence(rush.asset, ailleurs)
 
     def test_les_renvois_internes_sont_verifies(self):
         def muter(plan, nom):
@@ -464,10 +489,7 @@ class TestPropositions(EditorialCase):
                     "edit.proposal.submit", {**self.brouillon(), champ: valeur}).status)
 
 
-class TestRevision(EditorialCase):
-    # Le brief est assez court pour laisser une parole de remplacement.
-    duree_ms = 18_000
-
+class RevisionCase(EditorialCase):
     def renvoyer(self, *cut_ids):
         proposition = self.soumettre()
         self.assertEqual("ok", self.decider(proposition, "revision_requested",
@@ -479,13 +501,19 @@ class TestRevision(EditorialCase):
                                              proposal_id=parente["id"])
         return self.executer("edit.proposal.submit", charge)
 
+
+class TestRevision(RevisionCase):
+    # Le brief est assez court pour laisser une parole de remplacement.
+    duree_ms = 18_000
+
     def test_une_revision_ciblee_ne_change_que_la_coupe_visee(self):
         parente = self.renvoyer("cut-3")
         fige = copy.deepcopy(parente)
         resultat = self.reviser(parente)
         self.assertEqual("ok", resultat.status, resultat.error)
         fille = self.service.proposal(resultat.result["proposal_id"], workspace_id=WORKSPACE)
-        self.assertEqual([("cut-3", "modified")], [(c["target"], c["change"]) for c in fille["changes"]])
+        self.assertEqual([("cut-3", "modified")], [(c["target"], c["change"]) for c in fille["changes"]
+                                                     if c["kind"] == "cut"])
         self.assertEqual(parente["id"], fille["parent_proposal_id"])
         self.assertEqual(fige, self.relire(parente))
         self.assertEqual("rejected", self.executer("edit.proposal.submit", {
@@ -508,7 +536,8 @@ class TestRevision(EditorialCase):
 
     def test_ordre_ajouts_et_appel_hors_zone(self):
         def plan(*cles, cta="d"):
-            return {"cuts": [{"id": cle} for cle in cles], "cta": {"cut_id": cta}}
+            return {"cuts": [{"id": cle, "role": "body"} for cle in cles], "cta": {"cut_id": cta},
+                    "synopsis": "x", "excluded": [], "uncertainties": []}
         base = plan("a", "b", "c", "d")
         self.assertEqual([], revision_anomalies(base, plan("a", "x", "y", "c", "d"), ["b"]))
         self.assertEqual([], revision_anomalies(base, plan("a", "c", "d"), ["b"]))
@@ -519,8 +548,182 @@ class TestRevision(EditorialCase):
                       plan("a", "b", "d"), plan("a", "b", "c", "d", cta="a")):
             with self.subTest(apres=apres):
                 self.assertNotEqual([], revision_anomalies(base, apres, ["b"]))
-        self.assertEqual({("b", "removed"), ("x", "added"), ("cta", "modified")},
-                         {(c["target"], c["change"]) for c in diff_plans(base, plan("a", "x", "c", "d", cta="a"))})
+        # Seul l'ordre des coupes fixes change : la zone visée reste à la même place.
+        self.assertIn("ordre", revision_anomalies(base, plan("c", "b", "a", "d"), ["b"])[0])
+        self.assertEqual({("cut", "b", "removed"), ("cut", "x", "added"), ("cta", "cta", "modified")},
+                         {(c["kind"], c["target"], c["change"])
+                          for c in diff_plans(base, plan("a", "x", "c", "d", cta="a"))})
+
+
+class TestRevisionHorsZone(RevisionCase):
+    """Relecture de la PR 15 : rien ne bouge hors des coupes visées sans être refusé ou montré."""
+
+    duree_ms = 30_000
+
+    def essayer(self, parente, muter):
+        plan = copy.deepcopy(parente["plan"])
+        muter(plan, {cut["id"]: cut for cut in plan["cuts"]})
+        return self.reviser(parente, ModeleFige(plan))
+
+    def assertRevisionRefusee(self, vise, muter, extrait):
+        resultat = self.essayer(self.renvoyer(*vise), muter)
+        self.assertEqual("rejected", resultat.status)
+        self.assertIn(extrait, resultat.error)
+
+    @staticmethod
+    def b_roll_sur(cible):
+        def muter(plan, cuts):
+            plan["cuts"].append({**cuts["broll-cut-2"], "id": "ajout", "covers_cut_id": cible})
+        return muter
+
+    def test_un_b_roll_ne_couvre_pas_une_coupe_non_visee(self):
+        for vise in ("broll-cut-2", "cut-5"):
+            with self.subTest(vise):
+                self.assertRevisionRefusee([vise], self.b_roll_sur("cut-1"), "couvre cut-1")
+
+    def test_le_b_roll_vise_ne_se_deplace_pas_sur_une_coupe_non_visee(self):
+        self.assertRevisionRefusee(["broll-cut-2"], lambda plan, cuts:
+                                   cuts["broll-cut-2"].update(covers_cut_id="cut-1"), "couvre cut-1")
+
+    def test_un_b_roll_peut_changer_sur_sa_cible_ou_sur_une_coupe_visee(self):
+        self.assertEqual("ok", self.essayer(self.renvoyer("broll-cut-2"), lambda plan, cuts:
+                                            cuts["broll-cut-2"].update(out_ms=2_000)).status)
+        self.assertEqual("ok", self.essayer(self.renvoyer("cut-5"), self.b_roll_sur("cut-5")).status)
+
+    def test_viser_un_b_roll_n_ouvre_pas_le_recit(self):
+        def muter(plan, cuts):
+            plan["cuts"].append({**cuts["cut-2"], "id": "ajout"})
+        self.assertRevisionRefusee(["broll-cut-3"], muter, "ajoutées hors de la zone")
+
+    def test_l_appel_a_l_action_ne_va_pas_sur_une_coupe_non_visee(self):
+        for vise in ("cut-6", "cut-2"):  # départ visé, puis ni départ ni arrivée
+            with self.subTest(vise):
+                self.assertRevisionRefusee([vise], lambda plan, cuts: plan["cta"].update(cut_id="cut-1"),
+                                           "appel à l'action")
+        # L'arrivée est visée, mais l'appel quitte cut-6, qui ne l'est pas.
+        self.assertRevisionRefusee(["cut-2"], lambda plan, cuts: plan["cta"].update(cut_id="cut-2"),
+                                   "appel à l'action")
+
+    def test_les_doutes_des_coupes_non_visees_sont_conserves(self):
+        def muter(plan, cuts):
+            plan["uncertainties"] = [d for d in plan["uncertainties"] if d["cut_id"] != "broll-cut-3"]
+        self.assertRevisionRefusee(["cut-5"], muter, "doute retiré")
+
+    def test_tout_autre_changement_est_montre(self):
+        parente = self.renvoyer("cut-5")
+        ecarte = parente["plan"]["excluded"][0]
+
+        def muter(plan, cuts):
+            plan["synopsis"] = "autre récit"
+            plan["excluded"].remove(ecarte)
+            plan["uncertainties"].append({"message": "nouveau doute", "cut_id": None})
+        resultat = self.essayer(parente, muter)
+        self.assertEqual("ok", resultat.status, resultat.error)
+        fille = self.service.proposal(resultat.result["proposal_id"], workspace_id=WORKSPACE)
+        self.assertEqual([("synopsis", "synopsis", "modified"), ("exclusion", ecarte["segment_id"], "removed"),
+                          ("uncertainty", "plan", "added")],
+                         [(c["kind"], c["target"], c["change"]) for c in fille["changes"]])
+
+    def test_le_cadre_de_la_revision_est_fige(self):
+        parente = self.renvoyer("cut-3")
+        charge = self.service.draft_revision(RuleBasedModel(), workspace_id=WORKSPACE, proposal_id=parente["id"])
+        autre = {**self.production, "id": "prod_" + "0" * 31 + "9"}
+        self.state.put("Production", autre)
+        for champ, valeur in (("brief", {**self.brief, "tone": "autre"}), ("asset_ids", [PLANS, RUSH]),
+                              ("production_id", autre["id"])):
+            with self.subTest(champ):
+                self.assertIn("doivent rester", self.executer(
+                    "edit.proposal.submit", {**charge, champ: valeur}).error or "")
+
+    def test_la_fille_d_une_parente_perimee_est_refusee(self):
+        parente, autre = self.renvoyer("cut-3"), self.soumettre()
+        charge = self.service.draft_revision(RuleBasedModel(), workspace_id=WORKSPACE, proposal_id=parente["id"])
+        self.assertEqual("ok", self.decider(autre, "accepted").status)
+        self.assertIn("version plus récente", self.executer("edit.proposal.submit", charge).error or "")
+
+
+class TestRelecture(EditorialCase):
+    """Relecture de la PR 15 : droits, brief, termes interdits, sources à l'acceptation."""
+
+    def test_les_roles_non_prevus_sont_refuses(self):
+        proposition = self.soumettre()
+        for sujet in ("bob", "dave", "eve"):
+            with self.subTest(sujet):
+                self.assertIn("non autorisé", self.decider(proposition, "accepted", sujet).error or "")
+        for sujet in ("carol", "dave", "eve"):
+            with self.subTest(sujet):
+                self.assertIn("non autorisé", self.executer("edit.proposal.submit", self.brouillon(), sujet).error or "")
+
+    def test_une_proposition_est_cloisonnee(self):
+        proposition = self.soumettre()
+        self.assertIn("autre production", self.executer("edit.proposal.decide", {
+            "production_id": "prod_" + "0" * 31 + "9", "proposal_id": proposition["id"],
+            "decision": "accepted"}, "carol").error or "")
+        self.state.put("EditProposal", {**proposition, "workspace_id": AUTRE_WORKSPACE})
+        self.assertIn("hors du workspace", self.decider(proposition, "accepted").error or "")
+        self.assertEqual([], self.state.all("EditVersion"))
+
+    def test_le_brief_de_la_production_fait_foi(self):
+        self.assertIn("unbound_brief", {d["code"] for d in self.soumettre()["uncertainties"]})
+        self.production = {**self.production, "spec": {"creator_brief": self.brief}}
+        self.state.put("Production", self.production)
+        self.assertNotIn("unbound_brief", {d["code"] for d in self.soumettre()["uncertainties"]})
+        self.brief = {**self.brief, "brand_rules": {**self.brief["brand_rules"], "forbidden_terms": []}}
+        self.assertIn("brief enregistré", self.executer("edit.proposal.submit", self.brouillon()).error or "")
+
+    def interdire(self, terme):
+        self.brief["brand_rules"] = {**self.brief["brand_rules"], "forbidden_terms": [terme]}
+
+    def test_un_terme_a_cheval_sur_deux_segments_est_vu(self):
+        plan, segments = self.plan(), self.sources()[0].segments
+        self.interdire("matière Venez")  # fin du segment 5, début du segment 6
+        self.assertRefus(self.controler(plan), "terme interdit")  # deux coupes qui se suivent
+        plan["cuts"] = [{**plan["cuts"][0], "segment_ids": [segments[5].id, segments[6].id],
+                         "in_ms": segments[5].start_ms, "out_ms": segments[6].end_ms}]
+        plan.update(cta=None, uncertainties=[], excluded=[])
+        self.assertRefus(self.controler(plan), "terme interdit")  # une seule coupe
+
+    def test_un_mot_non_aligne_n_echappe_pas_au_controle(self):
+        plan, (rush, plans) = self.plan(), self.sources()
+        cible = rush.segments[5]  # « Parce que le transport coûte plus cher que la matière »
+        prive = replace(cible, words=tuple(m for m in cible.words if m["text"] != "transport"))
+        sources = [SourceEvidence(rush.asset, tuple(prive if s is cible else s for s in rush.segments)), plans]
+        coupe = next(c for c in plan["cuts"] if c["segment_ids"] == [cible.id])
+        coupe["out_ms"] = cible.words[5]["end_ms"]  # coupe partielle, « transport » compris
+        plan["cuts"] = [c for c in plan["cuts"] if c.get("covers_cut_id") != coupe["id"]]
+        for terme in ("transport", "le transport coûte"):
+            self.interdire(terme)
+            self.assertRefus(self.controler(plan, sources=sources), "terme interdit")
+        self.interdire("matière")  # hors de la coupe : pas de faux refus
+        self.assertEqual([], self.controler(plan, sources=sources).errors)
+
+    def test_un_mot_repete_ne_masque_pas_un_mot_non_aligne(self):
+        modele = self.sources()[0].segments[0]
+        segment = replace(modele, start_ms=0, end_ms=4_000, text="le rival parle le soir",
+                          words=({"text": "parle", "start_ms": 2_000, "end_ms": 2_400, "score": 0.9},
+                                 {"text": "le", "start_ms": 3_000, "end_ms": 3_200, "score": 0.9},
+                                 {"text": "soir", "start_ms": 3_200, "end_ms": 4_000, "score": 0.9}))
+        self.assertEqual("le rival parle", _parole(segment, 0, 2_500))
+        self.assertEqual("le soir", _parole(segment, 2_500, 4_000))
+        self.assertEqual("le rival", _parole(segment, 0, 1_000))
+
+    def test_l_acceptation_reverifie_les_sources(self):
+        for nom in ("asset absent", "autre workspace", "nouvelle analyse"):
+            with self.subTest(nom):
+                proposition, asset = self.soumettre(), self.state.get("MediaAsset", RUSH)
+                service_segments = self.service._segments
+                if nom == "asset absent":
+                    self.state.remove("MediaAsset", RUSH)
+                elif nom == "autre workspace":
+                    self.state.put("MediaAsset", {**asset, "workspace_id": AUTRE_WORKSPACE})
+                else:
+                    self.service._segments = lambda cle, workspace_id: service_segments(cle, workspace_id=workspace_id)[1:]
+                resultat = self.decider(proposition, "accepted")
+                self.state.put("MediaAsset", asset)
+                self.service._segments = service_segments
+                self.assertEqual("rejected", resultat.status)
+                self.assertEqual("pending", self.relire(proposition)["status"])
+        self.assertEqual([], self.state.all("EditVersion"))
 
 
 class TestMesure(EditorialCase):

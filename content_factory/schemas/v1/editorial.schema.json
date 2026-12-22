@@ -66,7 +66,8 @@
       }
     },
     "Change": {
-      "type": "object", "additionalProperties": false, "required": ["target", "change", "before", "after"], "properties": {
+      "type": "object", "additionalProperties": false, "required": ["kind", "target", "change", "before", "after"], "properties": {
+        "kind": {"enum": ["cut", "cta", "synopsis", "exclusion", "uncertainty"]},
         "target": {"type": "string", "minLength": 1}, "change": {"enum": ["added", "removed", "modified", "moved"]}, "before": {"type": ["object", "null"]}, "after": {"type": ["object", "null"]}
       }
     },

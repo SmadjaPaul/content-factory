@@ -52,6 +52,15 @@ durée cible et tolérance, règles de marque. Exemple :
 | `call_to_action` | le contrôle : seul ce texte peut s'afficher ; `null` interdit tout appel |
 | `guidelines` | le modèle et la revue humaine : texte libre, non vérifiable par le code |
 
+**Lien avec la production.** Si `Production.spec.creator_brief` existe, le brief
+soumis doit lui être identique, sinon le plan est refusé. S'il manque, le brief vient
+de l'auteur de la proposition, donc de l'agent : l'incertitude `unbound_brief` le
+signale à chaque fois. Limite : un `editor` peut créer une production et choisir son
+`spec` ; l'humain doit relire le brief enregistré.
+
+Les termes interdits sont cherchés dans toute la parole montée lue d'un trait : un
+terme à cheval sur deux segments ou né d'un raccord est vu, un mot non aligné aussi.
+
 Le ton et l'audience sont aussi des indications pour le modèle, sans contrôle automatique.
 
 ## 3. Contrôle du plan
@@ -64,7 +73,7 @@ Le ton et l'audience sont aussi des indications pour le modèle, sans contrôle 
 * justification vide, champ inconnu, identifiant en double, renvoi interne faux ;
 * hook absent ou mal placé, B-roll plus long que la coupe couverte ;
 * terme interdit, appel à l'action non prévu, durée au-delà de la tolérance, ratio
-  différent de celui de la production ;
+  différent de celui de la production, brief différent de celui enregistré ;
 * document final non conforme à `edit-document/v1`.
 
 **Incertitude** signalée à l'humain, avec son origine (`model` ou `control`) : doute
@@ -100,11 +109,16 @@ garder). C'est la revue humaine qui couvre ce risque.
   Le code vérifie le rôle, pas la nature humaine de l'acteur : un agent ne doit
   jamais recevoir ces rôles.
 * Une acceptation crée une **nouvelle** version, en étape `edit` seulement. Elle est
-  refusée si une version plus récente existe. Elle ne vaut pas approbation :
+  refusée si une version plus récente existe, ou si un asset, son workspace ou son
+  analyse ont changé depuis la proposition. Elle ne vaut pas approbation :
   `approval.decide` reste nécessaire avant toute publication.
-* Une révision donne une consigne et les coupes visées. Le contrôle refuse tout
-  changement des autres coupes, de leur ordre, ou un ajout hors de la zone visée.
-  `changes` montre l'avant et l'après de chaque coupe.
+* Une révision donne une consigne et les coupes visées. Le contrôle refuse :
+  un changement des autres coupes ou de leur ordre, un ajout au récit hors de la zone
+  visée, un B-roll posé sur une coupe non visée, un appel à l'action qui quitte ou
+  rejoint une coupe non visée, le retrait d'un doute sur une coupe non visée.
+* `changes` montre l'avant et l'après de tout ce qui bouge : coupes, appel à l'action,
+  synopsis, exclusions et doutes.
+* Une révision est refusée si une version plus récente a été déposée entre-temps.
 * Production, brief et sources restent ceux de la proposition d'origine.
 
 ## 6. Grille d'évaluation
@@ -146,6 +160,12 @@ visionne le montage avant de lire les justifications ; publier les effectifs ave
 * **Identifiants** : l'ingestion crée des UUID, le contrat de montage exige
   `asset_…` et `ws_…`. Aucun code ne relie encore les deux. `EditorialService` attend
   des segments portant les identifiants du contrat et refuse les autres.
+* **Nombre non fini** : un `NaN` dans une charge utile envoyée sans passer par `draft()`
+  lève une erreur Python dans le bus, au calcul de l'empreinte, au lieu d'un refus.
+* **Concurrence** : le magasin en mémoire n'a ni verrou ni transaction ; deux décisions
+  simultanées ne sont pas départagées.
+* **Pas de grille** : l'arrondi peut monter jusqu'à un pas de matière non citée à chaque bout.
+* **Silences** : une coupe qui cite deux segments éloignés monte le silence entre eux, sans alerte.
 * **Persistance** : les propositions vivent dans le `Store` en mémoire, comme les
   autres entités. Aucune table SQL n'est ajoutée.
 * **API REST** : ces commandes n'y sont pas exposées.

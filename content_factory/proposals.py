@@ -174,9 +174,10 @@ class EditorialService:
     def _deposer(self, bus: CommandBus, enveloppe: Mapping[str, Any], role: str,
                  proposition: Mapping[str, Any]) -> Mapping[str, Any]:
         """Dépose le document accepté comme nouvelle version, si rien n'a bougé depuis."""
-        base = self._derniere_version(proposition["production_id"])
-        if (base["id"] if base else None) != proposition["base_version_id"]:
-            raise ConflictError("une version plus récente existe : demander une nouvelle proposition")
+        self._exiger_a_jour(proposition)
+        sources = self._sources(proposition["asset_ids"], enveloppe["workspace_id"])
+        if evidence_digest(sources) != proposition["evidence_digest"]:
+            raise ConflictError("les sources ou leur analyse ont changé : demander une nouvelle proposition")
         if digest(proposition["document"]) != proposition["document_digest"]:
             raise ConflictError(f"proposition {proposition['id']} : document modifié après le contrôle")
         return commit_edit_version(bus, {**enveloppe, "payload": {
@@ -189,6 +190,12 @@ class EditorialService:
         if any(fille["status"] != "rejected" for fille in
                self._bus.state.find(PROPOSAL, parent_proposal_id=proposition["id"])):
             raise ConflictError(f"proposition {proposition['id']} : déjà révisée")
+        self._exiger_a_jour(proposition)
+
+    def _exiger_a_jour(self, proposition: Mapping[str, Any]) -> None:
+        base = self._derniere_version(proposition["production_id"])
+        if (base["id"] if base else None) != proposition["base_version_id"]:
+            raise ConflictError("une version plus récente existe : demander une nouvelle proposition")
 
     @staticmethod
     def _valider(proposition: Mapping[str, Any]) -> None:
