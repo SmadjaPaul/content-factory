@@ -77,9 +77,38 @@ class TestApprobationExigee(Parcours):
             self.refuse("aucune approbation", "alice", "publication.publish",
                         {"production_id": self.production, "publication_id": publication})
 
+    def test_on_ne_publie_pas_une_version_depassee(self):
+        for decision in ("approved", "rejected"):
+            with self.subTest(v2=decision):
+                self.setUp()
+                v1 = self.deposer()
+                self.avancer("review")
+                self.decider(v1)
+                self.avancer("approved")
+                publication = self.ok("alice", "publication.enqueue", {
+                    **CHARGE["publication"], "production_id": self.production,
+                    "edit_version_id": v1})["publication_id"]
+                self.avancer("edit")
+                v2 = self.deposer()
+                self.avancer("review")
+                self.decider(v2, decision)
+                self.forcer("approved")
+                self.refuse("plus la version courante", "alice", "publication.publish",
+                            {"production_id": self.production, "publication_id": publication})
+                self.assertEqual("draft", self.state.get("Publication", publication)["state"])
+
     def test_les_deux_etapes_passent_avec_une_approbation_en_vigueur(self):
         self.decider(self.deposer())
         self.avancer("review", "approved", "published")
+
+
+class TestIdentifiantNonTextuel(Parcours):
+    def test_un_production_id_non_textuel_est_refuse_proprement(self):
+        for valeur in (5, True, [self.production], {"id": self.production}):
+            charge = {"production_id": valeur, "to_stage": "review"}
+            for acteur, motif in (("alice", "inconnu dans ce workspace"), ("zoe", "aucun rôle")):
+                with self.subTest(valeur=valeur, acteur=acteur):
+                    self.refuse(motif, acteur, "production.transition", charge)
 
 
 class TestAppartenanceDAbord(Parcours):

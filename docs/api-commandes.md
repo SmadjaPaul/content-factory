@@ -96,7 +96,8 @@ workspace.
 `production.transition` vers `approved` ou `published` exige une approbation
 humaine en vigueur sur la version courante de chaque séquence. La **dernière**
 décision l'emporte : un `rejected` ou un `changes_requested` annule
-l'approbation précédente, y compris pour `publication.publish`.
+l'approbation précédente, y compris pour `publication.publish`. Celle-ci refuse
+aussi une publication dont la version n'est plus la version courante.
 
 ---
 

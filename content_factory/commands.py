@@ -170,8 +170,11 @@ class CommandBus:
         if isinstance(principal, AgentPrincipal):
             trace["delegation_id"] = principal.delegation_id or None
         journal = self.audit if self._belongs(enveloppe["workspace_id"], principal) else self.denied
+        # Charge non validée : un identifiant non textuel ne doit pas faire échouer l'audit.
+        production_id = enveloppe["payload"].get("production_id")
         evenement = journal.append(
-            workspace_id=enveloppe["workspace_id"], production_id=enveloppe["payload"].get("production_id"),
+            workspace_id=enveloppe["workspace_id"],
+            production_id=production_id if isinstance(production_id, str) else None,
             actor=principal.subject, action=enveloppe["kind"], subject=sujet, version=version,
             payload=trace, correlation_id=enveloppe["id"], idempotency_key=enveloppe["idempotency_key"],
         )
@@ -563,9 +566,10 @@ def _handle_publication_publish(bus: CommandBus, enveloppe: Mapping[str, Any], r
         version_id = publication["edit_version_id"]
     if not version_id:
         raise InvalidEntity("publication.publish: edit_version_id ou publication_id obligatoire")
-    if not _is_approved(bus.state, str(version_id)):
-        raise InvalidEntity(f"aucune approbation « approved » pour la version {version_id} : "
-                            "aucune publication sociale sans approbation humaine explicite")
+    courantes = {s.get("current_version_id") for s in bus.state.find("EditSequence", production_id=production["id"])}
+    if str(version_id) not in courantes:
+        raise InvalidEntity(f"aucune approbation utilisable : la version {version_id} n'est plus la version courante")
+    _require_current_approval(bus.state, production)
     if publication is None:
         raise InvalidEntity("publication.publish: publication_id obligatoire")
     published = dict(publication, state="published", external_post_id=payload.get("external_post_id"),
