@@ -51,8 +51,20 @@ HYPERFRAMES_BIN=$PWD/moteur/node_modules/.bin/hyperframes \
   python3 -m unittest tests.test_rendu_reel
 ```
 
-Il faut Node ≥ 22, FFmpeg et Chromium ; `PRODUCER_HEADLESS_SHELL_PATH` et
-`HYPERFRAMES_BROWSER_PATH` désignent un Chromium déjà installé.
+Il faut Node ≥ 22.19, FFmpeg et Chromium ; `PRODUCER_HEADLESS_SHELL_PATH` et
+`HYPERFRAMES_BROWSER_PATH` désignent un Chromium déjà installé. Sans eux, le
+CLI télécharge son navigateur au premier rendu : l'installer avec le worker.
+
+### Appels réseau
+
+Le renderer coupe la télémétrie, la recherche de version, l'installation
+automatique et la synchronisation des « skills » (registry.npmjs.org,
+raw.githubusercontent.com). Il déclare un `@font-face` local pour chaque police
+nommée, sans quoi le CLI interroge fonts.googleapis.com avec le nom de la
+police et les caractères de la page. **Inter** (OFL) vient des fichiers du
+paquet npm ; toute autre police doit être installée sur le worker, sinon la
+suivante de la pile est utilisée. Une autre version du CLI demande de refaire
+le contrôle réseau.
 
 ### Contrat avec le moteur
 
@@ -73,7 +85,12 @@ MacBook Air M1, 8 Go, macOS, Python 3.12, Node 24, ffmpeg-full 9.1 (Homebrew),
 `PRODUCER_HEADLESS_SHELL_PATH`, télémétrie coupée.
 
 * `tests/test_rendu_reel.py` : 5 tests OK avec la version épinglée 0.10.22
-  (33 s), et aussi avec 0.10.60 (35 s).
+  (36 s). Un essai antérieur à la déclaration locale des polices passait aussi
+  avec 0.10.60.
+* Réseau : avec un `HOME` vide et un crochet Node qui journalise et bloque toute
+  connexion non locale, aucune tentative sur les deux ratios, ni avec les piles
+  `Lobster, sans-serif`, `sans-serif` et `Montserrat, 'Helvetica Neue'`. Le
+  crochet ne voit pas le trafic propre à Chromium.
 * Job `RenderService` sur une mire avec voix de synthèse : deux extraits
   (0-6 s et 12-18 s d'une source 1280×720), deux sous-titres, un bandeau,
   un titre. État `succeeded`.
@@ -81,12 +98,12 @@ MacBook Air M1, 8 Go, macOS, Python 3.12, Node 24, ffmpeg-full 9.1 (Homebrew),
 | Mesure | 16:9 | 9:16 |
 |---|---|---|
 | Sortie (H.264 + AAC, 30 i/s, 12,000 s) | 1920×1080 | 1080×1920 |
-| Temps de rendu | 24,9 s | 25,1 s |
-| CPU | 67,2 s | 67,1 s |
-| Plus gros processus (`ram_peak_mb`) | 482 Mo | 486 Mo |
+| Temps de rendu | 28,6 s | 29,8 s |
+| CPU | 77,8 s | 77,4 s |
+| Plus gros processus (`ram_peak_mb`) | 477 Mo | 484 Mo |
 | Son (moyen / crête) | -16,9 / -1,0 dB | -16,9 / -1,0 dB |
 
-Job complet : 50,6 s (`/usr/bin/time -l`), 1 413 Mo de RSS cumulé au maximum
+Job complet : 58,5 s de rendu (`render_ms`), 1 307 Mo de RSS cumulé au maximum
 sur l'arbre des processus (échantillon toutes les 0,5 s, pages partagées
 comptées plusieurs fois).
 
@@ -182,7 +199,10 @@ pending → leased → running → succeeded
 (4096 Mo), tentatives (3), location (1800 s).
 
 * **temps** : `HyperFramesRenderer` coupe le CLI au plus tard à
-  `max_render_seconds`, avec tout son groupe de processus (Chromium, FFmpeg) ;
+  `max_render_seconds`, avec tout son groupe de processus (Chromium, FFmpeg).
+  Ce groupe est aussi arrêté sur Ctrl-C, et sur SIGTERM quand le rendu tourne
+  dans le fil principal sans autre gestionnaire. Sur SIGKILL, ou dans un autre
+  fil, il survit : le conteneur ou le superviseur doit l'arrêter ;
   le service vérifie aussi le temps écoulé avant et
   après chaque ratio ;
 * **CPU** : `RLIMIT_CPU` sur le sous-processus (Linux), puis contrôle du CPU

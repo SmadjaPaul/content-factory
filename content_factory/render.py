@@ -20,6 +20,7 @@ import os
 import re
 import signal
 import sys
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -515,8 +516,49 @@ class RenderWorker:
             resultats.append(resultat)
 
 
-#: Télémétrie du CLI coupée : aucun appel à un service HeyGen pour rendre.
-CLI_ENVIRONMENT = {"HYPERFRAMES_NO_TELEMETRY": "1", "DO_NOT_TRACK": "1"}
+#: Aucun appel réseau du CLI : télémétrie, recherche de version, installation
+#: automatique et synchronisation des « skills » sont coupées.
+CLI_ENVIRONMENT = {"HYPERFRAMES_NO_TELEMETRY": "1", "DO_NOT_TRACK": "1",
+                   "HYPERFRAMES_NO_UPDATE_CHECK": "1", "HYPERFRAMES_NO_AUTO_INSTALL": "1",
+                   "HYPERFRAMES_SKIP_SKILLS": "1"}
+
+#: Familles que ni Chromium ni le CLI ne cherchent : pas de ``@font-face``.
+_POLICES_GENERIQUES = frozenset((
+    "sans-serif serif monospace cursive fantasy system-ui ui-sans-serif ui-serif ui-monospace "
+    "emoji math fangsong -apple-system blinkmacsystemfont inherit initial unset revert revert-layer").split())
+
+#: Inter (OFL, ``OFL-inter.txt``) livrée dans le paquet npm du CLI.
+_DOSSIER_INTER = "dist/skills/hyperframes/assets/frame-presets/code-editorial/fonts"
+
+
+def _polices_locales(css: str, binaire: str, projet: Any) -> str:
+    """``@font-face`` de chaque police nommée, sans source distante.
+
+    Sans cela le CLI interroge fonts.googleapis.com à chaque rendu, avec le nom
+    de la police et les caractères de la page. Inter vient des fichiers du
+    paquet ; les autres familles, et Inter à défaut, des polices installées.
+    """
+    import shutil
+    from pathlib import Path
+
+    # Inter est toujours déclarée : le CLI l'ajoute devant une pile générique.
+    familles = {"inter": "Inter"}
+    for pile in re.findall(r"font-family:\s*([^;{}]+)", css):
+        for nom in pile.split(","):
+            nom = nom.strip().strip("'\"").strip()
+            if nom and nom.lower() not in _POLICES_GENERIQUES and not nom.startswith("var("):
+                familles.setdefault(nom.lower(), nom)
+    paquet = Path(shutil.which(binaire) or binaire).resolve().parent.parent / _DOSSIER_INTER
+    regles = []
+    for cle, nom in sorted(familles.items()):
+        for graisses, fichier, suffixe in (("100 500", "Inter-400.woff2", ""),
+                                           ("600 900", "Inter-700.woff2", " Bold")):
+            source = f'local("{nom}{suffixe}")'
+            if cle == "inter" and (paquet / fichier).is_file():
+                shutil.copyfile(paquet / fichier, projet / fichier)
+                source = f'url("{fichier}")'
+            regles.append(f'@font-face {{ font-family: "{nom}"; src: {source}; font-weight: {graisses}; }}')
+    return "<style>\n" + "\n".join(regles) + "\n</style>\n"
 
 
 def _cli_fps(fps: float) -> str:
@@ -584,31 +626,47 @@ class HyperFramesRenderer:
             for rang, (url, fichier) in enumerate(sorted(self.media_files.items())):
                 nom = f"media-{rang}{Path(fichier).suffix}"
                 page = page.replace(f' src="{escape(url, quote=True)}"', f' src="{nom}"')
-                try:
-                    os.link(fichier, projet / nom)
-                except OSError:  # autre système de fichiers
-                    shutil.copyfile(fichier, projet / nom)
+                # Copie, jamais de lien : le moteur ne doit pas pouvoir
+                # toucher l'original.
+                shutil.copyfile(os.path.realpath(fichier), projet / nom)
+            polices = _polices_locales(composition.css, self.binary, projet)
+            page = page.replace("</head>", polices + "</head>", 1)
             (projet / "index.html").write_text(page, encoding="utf-8")
+            # Fichiers temporaires du CLI et de Chromium : supprimés avec le rendu.
+            temporaire = racine / "tmp"
+            temporaire.mkdir()
             sortie = racine / f"rendition-{ratio.replace(':', 'x')}.mp4"
             commande = [self.binary, "render", str(projet), "--output", str(sortie),
                         "--fps", _cli_fps(composition.config["fps"]), "--workers", "1", "--quiet"]
             journal = racine / "stderr.log"
+            # SIGTERM tuerait le worker sans passer par le ``finally`` : le
+            # groupe du CLI lui survivrait. Possible dans le fil principal
+            # seulement, et sans remplacer un gestionnaire de l'application.
+            sigterm = (threading.current_thread() is threading.main_thread()
+                       and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL)
+            if sigterm:
+                signal.signal(signal.SIGTERM, lambda numero, _: sys.exit(128 + numero))
             try:
-                with journal.open("wb") as erreurs:
-                    processus = subprocess.Popen(
-                        commande, stdout=subprocess.DEVNULL, stderr=erreurs,
-                        start_new_session=True, env={**os.environ, **CLI_ENVIRONMENT},
-                        preexec_fn=self._preexec if sys.platform.startswith("linux") else None)
-            except FileNotFoundError as exc:
-                raise DependencyMissing(f"binaire absent : {self.binary}") from exc
-            try:
-                statut, usage = self._wait(processus)
+                try:
+                    with journal.open("wb") as erreurs:
+                        processus = subprocess.Popen(
+                            commande, stdout=subprocess.DEVNULL, stderr=erreurs, start_new_session=True,
+                            env={**os.environ, **CLI_ENVIRONMENT, "TMPDIR": str(temporaire)},
+                            preexec_fn=self._preexec if sys.platform.startswith("linux") else None)
+                except FileNotFoundError as exc:
+                    raise DependencyMissing(f"binaire absent : {self.binary}") from exc
+                try:
+                    statut, usage = self._wait(processus)
+                finally:
+                    # Interruption (Ctrl-C, SIGTERM) : le CLI est hors du groupe
+                    # du worker et ne reçoit pas le signal ; son groupe est
+                    # arrêté ici.
+                    if processus.returncode is None:
+                        os.killpg(processus.pid, signal.SIGKILL)
+                        processus.wait()
             finally:
-                # Interruption (Ctrl-C) : le CLI est hors du groupe du worker et
-                # ne reçoit pas le signal ; son groupe est arrêté ici.
-                if processus.returncode is None:
-                    os.killpg(processus.pid, signal.SIGKILL)
-                    processus.wait()
+                if sigterm:
+                    signal.signal(signal.SIGTERM, signal.SIG_DFL)
             diviseur = 1024 * 1024 if sys.platform == "darwin" else 1024
             self.last_usage = (usage.ru_utime + usage.ru_stime, int(usage.ru_maxrss / diviseur))
             if os.waitstatus_to_exitcode(statut) != 0:
