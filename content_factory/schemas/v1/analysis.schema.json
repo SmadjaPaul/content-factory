@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://content-factory.local/schemas/v1/analysis.schema.json", "title": "Content Factory — contrat d'analyse (v1)",
+  "description": "Socle de l'analyse (PLT-996) : rapport technique ffprobe, segment détecté et job d'analyse. Le rapport décrit le média sans jamais contenir d'octets ; chaque segment référence l'asset original.", "x-schema-version": "1.0.0", "type": "object", "additionalProperties": false,
+  "required": ["schema_version"],
+  "$defs": {
+    "TechnicalReport": {
+      "type": "object", "additionalProperties": false, "required": ["id", "schema_version", "workspace_id", "asset_id", "original_asset_id", "analyzer_version", "duration_ms", "codec", "width", "height", "fps", "container", "produced_at"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1}, "schema_version": {"enum": ["analysis/v1"]}, "workspace_id": {"type": "string", "minLength": 1}, "asset_id": {"type": "string", "minLength": 1}, "original_asset_id": {"type": "string", "minLength": 1},
+        "analyzer_version": {"type": "string", "pattern": "^[a-z][a-z0-9_]*/v[0-9]+$"}, "duration_ms": {"type": "integer", "minimum": 0}, "codec": {"type": "string"}, "width": {"type": "integer", "minimum": 0}, "height": {"type": "integer", "minimum": 0},
+        "fps": {"type": "number", "minimum": 0}, "container": {"type": "string"}, "produced_at": {"type": "number", "minimum": 0}
+      }
+    },
+    "Segment": {
+      "type": "object", "additionalProperties": false, "required": ["id", "workspace_id", "original_asset_id", "asset_id", "analysis_id", "analyzer_version", "start_ms", "end_ms", "source"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1}, "workspace_id": {"type": "string", "minLength": 1}, "original_asset_id": {"type": "string", "minLength": 1}, "asset_id": {"type": "string", "minLength": 1},
+        "analysis_id": {"type": "string", "minLength": 1}, "analyzer_version": {"type": "string", "pattern": "^[a-z][a-z0-9_]*/v[0-9]+$"}, "start_ms": {"type": "integer", "minimum": 0}, "end_ms": {"type": "integer", "minimum": 1}, "source": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"}
+      }
+    },
+    "AnalysisJob": {
+      "type": "object", "additionalProperties": false, "required": ["id", "workspace_id", "asset_id", "original_asset_id", "analyzer_version", "state", "attempts", "max_attempts", "error", "report_id", "segment_count", "created_at", "updated_at"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1}, "workspace_id": {"type": "string", "minLength": 1}, "asset_id": {"type": "string", "minLength": 1}, "original_asset_id": {"type": "string", "minLength": 1},
+        "analyzer_version": {"type": "string", "pattern": "^[a-z][a-z0-9_]*/v[0-9]+$"}, "state": {"enum": ["pending", "running", "succeeded", "failed"]}, "attempts": {"type": "integer", "minimum": 0}, "max_attempts": {"type": "integer", "minimum": 1},
+        "error": {"type": ["string", "null"]}, "report_id": {"type": ["string", "null"]}, "segment_count": {"type": "integer", "minimum": 0}, "created_at": {"type": "number", "minimum": 0}, "updated_at": {"type": "number", "minimum": 0}
+      }
+    }
+  }
+}

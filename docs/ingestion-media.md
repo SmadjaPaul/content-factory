@@ -148,7 +148,9 @@ Aucun secret n'est versionné : ces variables sont injectées par le déploiemen
 
 `content_factory/schema.sql` définit `workspaces`, `workspace_members`, `productions`,
 `upload_sessions` (parties en `jsonb`), `assets` (bucket et `storage_key` en `text`,
-provenance en `jsonb`) et `immich_imports`. Aucune colonne binaire.
+provenance en `jsonb`), `immich_imports` et les tables du pipeline d'analyse
+`analysis_reports`, `analysis_jobs` et `analysis_segments` (clés en `text` :
+les identifiants d'analyse ne sont pas des `uuid`). Aucune colonne binaire.
 
 ## Tests
 
