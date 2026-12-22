@@ -56,7 +56,9 @@ porte d'entrée :
 3. job **échoué** : état `failed` + `error` visibles (`job`, `jobs`), rejouable
    tant que `attempts < max_attempts` (3 par défaut, `ConflictError`
    au-delà) ; aucun rapport ni segment n'est publié par un essai en échec ;
-4. une **version d'analyseur différente** crée une nouvelle analyse du même
+4. job **en cours** : `ConflictError`, sans travail lancé, tant que le délai
+   `lease_seconds` (3600 s par défaut) n'est pas dépassé ;
+5. une **version d'analyseur différente** crée une nouvelle analyse du même
    asset (les rapports cohabitent).
 
 ## Index de segments et cloisonnement
@@ -87,11 +89,25 @@ Les identifiants produits par l'analyse (`analysis_<hex>`, `report_<hex>`,
 donc `text`, comme `report_id` et `analysis_id`. Seules des métadonnées sont
 stockées, jamais d'octets média.
 
-L'écriture est **idempotente** : l'identifiant du rapport est déterministe
-(dérivé du job) et celui de chaque segment l'est aussi (job et rang du
-segment). Une reprise réécrit donc les mêmes lignes au lieu d'en ajouter, et
-un essai en échec ne laisse rien derrière lui (les lignes déjà écrites sont
-retirées) : l'index ne contient que les segments de l'essai réussi.
+## Concurrence
+
+Un seul essai détient un job à la fois.
+
+- **Réservation atomique** : l'identifiant du job est déterministe. Le premier
+  lancement utilise `insert_if_absent`, une reprise utilise `update_if` (mise à
+  jour conditionnelle). Le perdant reçoit `ConflictError`, ou le job déjà réussi.
+- **Jeton** : `attempts` ne fait que croître. Un essai écrit seulement si le job
+  est encore `running` avec son numéro d'essai.
+- **Publication tout ou rien** : rapport, segments et état `succeeded` sont
+  écrits dans une seule transaction. Un essai en échec ou dépossédé ne publie
+  rien ; il n'y a donc rien à compenser ni à effacer.
+- **Délai** : un job `running` depuis `lease_seconds` ou plus (processus mort)
+  est repris par le prochain appel d'`analyze`. S'il était au dernier essai, cet
+  appel le passe en `failed` avec l'erreur « interrompu ». Le délai n'est pas
+  renouvelé pendant l'analyse : il doit dépasser la plus longue analyse, et les
+  horloges des workers doivent être synchronisées.
+- **Trace** : un échec impossible à enregistrer est journalisé et ajouté en note
+  à l'erreur d'origine.
 
 ## Hors périmètre
 

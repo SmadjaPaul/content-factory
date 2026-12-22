@@ -10,7 +10,7 @@ import json
 import re
 import unittest
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from content_factory.analysis import (
     ANALYSIS_VERSION,
@@ -111,32 +111,56 @@ class FakeSceneAnalyzer:
         return self.segments
 
 
-class MagasinEcriturePartielle:
-    """Magasin qui interrompt l'insertion du N-ième segment (échec d'écriture partiel)."""
+class MagasinRelais:
+    """Relaie tout au magasin réel ; base des magasins qui injectent un aléa."""
 
-    def __init__(self, store: Any, echoue_au: int = 2) -> None:
+    def __init__(self, store: Any) -> None:
         self.store = store
-        self.echoue_au = echoue_au
-        self.insertions = 0
 
-    def insert(self, table: str, row: Mapping[str, Any]) -> None:
-        if table == "analysis_segments":
-            self.insertions += 1
-            if self.insertions == self.echoue_au:
-                raise InvalidRequest("écriture du segment interrompue")
-        self.store.insert(table, row)
+    def __getattr__(self, nom: str) -> Any:
+        return getattr(self.store, nom)
 
-    def get(self, table: str, row_id: str) -> dict[str, Any] | None:
-        return self.store.get(table, row_id)
 
-    def list(self, table: str, **filters: Any) -> list[dict[str, Any]]:
-        return self.store.list(table, **filters)
+class MagasinEcriturePartielle(MagasinRelais):
+    """Fait échouer une fois l'insertion du second segment, au milieu de la publication."""
 
-    def update(self, table: str, row_id: str, values: Mapping[str, Any]) -> None:
-        self.store.update(table, row_id, values)
+    injecte = False
 
-    def delete(self, table: str, row_id: str) -> None:
-        self.store.delete(table, row_id)
+    def update_if(self, table: str, row_id: str, *, expected: Mapping[str, Any],
+                  values: Mapping[str, Any], inserts: Any = ()) -> bool:
+        lignes = [(cible, dict(row)) for cible, row in inserts]
+        segments = [row for cible, row in lignes if cible == "analysis_segments"]
+        if len(segments) > 1 and not self.injecte:
+            self.injecte = True
+            segments[1]["id"] = segments[0]["id"]  # viole la clé primaire
+        return self.store.update_if(table, row_id, expected=expected, values=values,
+                                    inserts=lignes)
+
+
+class MagasinIntercale(MagasinRelais):
+    """Exécute une action une seule fois, juste avant une opération du magasin."""
+
+    def __init__(self, store: Any, operation: str, action: Callable[[], Any]) -> None:
+        super().__init__(store)
+        self.operation, self.action = operation, action
+
+    def __getattr__(self, nom: str) -> Any:
+        if nom == self.operation and self.action is not None:
+            action, self.action = self.action, None
+            action()
+        return super().__getattr__(nom)
+
+
+class AnalyseurIntercale(FakeSceneAnalyzer):
+    """Exécute une action pendant la détection : entrelacement déterministe, sans fil."""
+
+    def __init__(self, segments=(), *, pendant: Callable[[], Any], **options: Any) -> None:
+        super().__init__(segments, **options)
+        self.pendant = pendant
+
+    def analyze(self, path, report):
+        self.pendant()
+        return super().analyze(path, report)
 
 
 class TestContratAnalyse(unittest.TestCase):
@@ -355,7 +379,7 @@ class TestRepriseApresEchec(AnalysisCase):
         service = AnalysisService(store=magasin, objects=self.objects, media=self.media,
                                   settings=self.settings, clock=self.clock)
         # L'insertion du second segment échoue : l'essai en échec ne publie rien.
-        with self.assertRaises(InvalidRequest):
+        with self.assertRaises(ConflictError):
             service.analyze(asset.id, workspace_id=WORKSPACE_A, analyzer=analyseur)
         self.assertEqual([], magasin.list("analysis_reports", asset_id=asset.id))
         self.assertEqual([], magasin.list("analysis_segments", asset_id=asset.id))
@@ -385,6 +409,144 @@ class TestRepriseApresEchec(AnalysisCase):
             service.analyze(asset.id, workspace_id=WORKSPACE_A, analyzer=analyseur)
         self.assertEqual(2, analyseur.calls)
         self.assertEqual(2, service.job(job.id, workspace_id=WORKSPACE_A).attempts)
+
+
+class TestConcurrence(AnalysisCase):
+    """Un seul essai détient un job ; un essai dépossédé n'écrit et n'efface rien."""
+
+    PLANS = (SegmentDraft(0, 1_000, "scene"), SegmentDraft(1_000, 2_000, "scene"))
+
+    def service(self, store: Any = None, **options: Any) -> AnalysisService:
+        return AnalysisService(store=store or self.store, objects=self.objects, media=self.media,
+                               settings=self.settings, clock=self.clock, lease_seconds=60.0,
+                               **options)
+
+    def lancer(self, analyseur: Any, service: AnalysisService | None = None) -> AnalysisJob:
+        return (service or self.service()).analyze(self.asset.id, workspace_id=WORKSPACE_A,
+                                                   analyzer=analyseur)
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.asset = self.ingest()
+
+    def lignes(self) -> tuple[Any, ...]:
+        """Contenu complet des tables d'analyse."""
+        return tuple(self.store.list(table) for table in
+                     ("analysis_jobs", "analysis_reports", "analysis_segments"))
+
+    def exiger_publie(self, essais: int) -> None:
+        """Le job a réussi à l'essai donné, avec un rapport et les deux plans."""
+        (job,), rapports, segments = self.lignes()
+        self.assertEqual(("succeeded", essais, 2),
+                         (job["state"], job["attempts"], job["segment_count"]))
+        self.assertEqual([job["report_id"]], [rapport["id"] for rapport in rapports])
+        self.assertEqual(2, len(segments))
+        self.assertEqual([(0, 1_000), (1_000, 2_000)], [
+            (s.start_ms, s.end_ms)
+            for s in self.service().segments_for(self.asset.id, workspace_id=WORKSPACE_A)])
+
+    def reprise(self) -> None:
+        """Un autre essai reprend le job après expiration du délai, et réussit."""
+        self.clock.advance(60.0)
+        self.lancer(FakeSceneAnalyzer(self.PLANS))
+        self.apres_reprise = self.lignes()
+
+    def test_un_job_en_cours_est_refuse(self):
+        second = FakeSceneAnalyzer(self.PLANS)
+
+        def concurrent():
+            self.clock.advance(59.0)
+            with self.assertRaisesRegex(ConflictError, "déjà en cours"):
+                self.lancer(second)
+
+        job = self.lancer(AnalyseurIntercale(self.PLANS, pendant=concurrent))
+        self.assertEqual(0, second.calls)
+        self.assertEqual(("succeeded", 1), (job.state, job.attempts))
+        self.exiger_publie(essais=1)
+
+    def test_un_essai_depossede_ne_publie_rien(self):
+        with self.assertRaisesRegex(ConflictError, "ne détient plus"):
+            self.lancer(AnalyseurIntercale([SegmentDraft(5, 6, "scene")], pendant=self.reprise))
+        self.assertEqual(self.apres_reprise, self.lignes())
+        self.exiger_publie(essais=2)
+
+    def test_l_echec_d_un_essai_depossede_n_ecrase_pas_le_succes(self):
+        with self.assertLogs("content_factory.analysis", "WARNING"), \
+                self.assertRaisesRegex(InvalidRequest, "détection impossible"):
+            self.lancer(AnalyseurIntercale(self.PLANS, pendant=self.reprise, fail_times=1))
+        self.assertEqual(self.apres_reprise, self.lignes())
+        self.exiger_publie(essais=2)
+
+    def test_un_essai_depossede_n_interrompt_pas_l_essai_en_cours(self):
+        def ancien_essai_pendant_le_nouveau():
+            # L'essai 1 reprend la main et échoue pendant que l'essai 2 travaille.
+            with self.assertLogs("content_factory.analysis", "WARNING"):
+                self.service()._enregistrer_echec(self.essai_1, RuntimeError("tardif"))
+            (job,), _, _ = self.lignes()
+            self.assertEqual(("running", 2), (job["state"], job["attempts"]))
+
+        def nouvel_essai():
+            self.essai_1 = self.service().jobs(workspace_id=WORKSPACE_A)[0]
+            self.clock.advance(60.0)
+            self.lancer(AnalyseurIntercale(self.PLANS, pendant=ancien_essai_pendant_le_nouveau))
+
+        with self.assertRaises(ConflictError):
+            self.lancer(AnalyseurIntercale(self.PLANS, pendant=nouvel_essai))
+        self.exiger_publie(essais=2)
+
+    def test_deux_premiers_lancements_ne_creent_qu_un_job(self):
+        magasin = MagasinIntercale(self.store, "insert_if_absent",
+                                   lambda: self.lancer(FakeSceneAnalyzer(self.PLANS)))
+        perdant = FakeSceneAnalyzer(self.PLANS)
+        job = self.lancer(perdant, self.service(magasin))
+        self.assertEqual(("succeeded", 1, 0), (job.state, job.attempts, perdant.calls))
+        self.exiger_publie(essais=1)
+
+    def test_deux_reprises_simultanees_n_en_reservent_qu_une(self):
+        with self.assertRaises(InvalidRequest):
+            self.lancer(FakeSceneAnalyzer(fail_times=1))
+        # La copie lue par le perdant (`failed`, essai 1) est périmée quand il réserve.
+        magasin = MagasinIntercale(self.store, "update_if",
+                                   lambda: self.lancer(FakeSceneAnalyzer(self.PLANS)))
+        perdant = FakeSceneAnalyzer(self.PLANS)
+        with self.assertRaisesRegex(ConflictError, "autre exécution"):
+            self.lancer(perdant, self.service(magasin))
+        self.assertEqual(0, perdant.calls)
+        self.exiger_publie(essais=2)
+
+    def test_un_dernier_essai_interrompu_devient_un_echec_visible(self):
+        class Arret(BaseException):
+            """Mort du processus : aucun état d'échec n'est écrit."""
+
+        def mourir():
+            raise Arret
+
+        service = self.service(max_attempts=1)
+        with self.assertRaises(Arret):
+            self.lancer(AnalyseurIntercale(pendant=mourir), service)
+        self.assertEqual("running", self.lignes()[0][0]["state"])
+        self.clock.advance(60.0)
+        for _ in range(2):  # le refus est stable
+            with self.assertRaisesRegex(ConflictError, "nombre maximal"):
+                self.lancer(FakeSceneAnalyzer(self.PLANS), service)
+        job = service.jobs(workspace_id=WORKSPACE_A)[0]
+        self.assertEqual(("failed", 1), (job.state, job.attempts))
+        self.assertIn("interrompu", job.error)
+
+    def test_un_echec_non_enregistre_laisse_une_trace(self):
+        def panne():
+            raise OSError("base injoignable")
+
+        magasin = MagasinIntercale(self.store, "update_if", panne)
+        with self.assertLogs("content_factory.analysis", "ERROR"), \
+                self.assertRaisesRegex(InvalidRequest, "détection impossible") as capture:
+            self.lancer(FakeSceneAnalyzer(fail_times=1), self.service(magasin))
+        self.assertIn("échec non enregistré", capture.exception.__notes__[0])
+
+    def test_un_delai_nul_est_refuse(self):
+        with self.assertRaises(InvalidRequest):
+            AnalysisService(store=self.store, objects=self.objects, media=self.media,
+                            settings=self.settings, lease_seconds=0)
 
 
 class TestReferenceAssetOriginal(AnalysisCase):

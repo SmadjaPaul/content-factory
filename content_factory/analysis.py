@@ -14,11 +14,19 @@ implémentent le port :class:`Analyzer` et ne produisent que des
 Un job est identifié par ``(workspace, asset, version d'analyseur)`` : le
 rejeu d'un job réussi est un no-op, un échec est visible (état ``failed`` +
 erreur) et rejouable, avec un nombre de tentatives borné.
+
+Un seul essai détient un job à la fois. La réservation est atomique et le
+numéro d'essai (``attempts``) sert de jeton : toute écriture d'un essai exige
+que le job soit encore ``running`` avec ce numéro. Un essai dont le délai
+``lease_seconds`` est dépassé peut être remplacé ; il ne peut alors plus rien
+écrire.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
+import logging
 import re
 import shutil
 import time
@@ -48,6 +56,8 @@ JOB_STATES = ("pending", "running", "succeeded", "failed")
 #: ``speech`` viendra de WhisperX (tranche 2), ``scene`` de PySceneDetect (tranche 3).
 SEGMENT_SOURCES = ("speech", "scene", "silence", "manual")
 
+_LOG = logging.getLogger(__name__)
+
 _IDENTIFIANT_VERSION = re.compile(r"^[a-z][a-z0-9_]*/v[0-9]+$")
 _SOURCE_DETECTION = re.compile(r"^[a-z][a-z0-9_]*$")
 
@@ -64,13 +74,10 @@ def _exiger_bornes(start_ms: Any, end_ms: Any) -> None:
         raise InvalidRequest(f"end_ms {end_ms!r} : doit être strictement supérieur à start_ms")
 
 
-def _identifiant(prefixe: str, graine: str) -> str:
-    """Identifiant déterministe : même graine, même identifiant.
-
-    La reprise d'un job réécrit donc les mêmes lignes au lieu d'en créer de
-    nouvelles (le rapport et les segments d'un job ont toujours le même id).
-    """
-    return f"{prefixe}_{hashlib.sha256(graine.encode('utf-8')).hexdigest()[:32]}"
+def _identifiant_job(workspace_id: str, asset_id: str, analyzer_version: str) -> str:
+    """Identifiant déterministe du job : deux premiers lancements visent la même ligne."""
+    cle = json.dumps([workspace_id, asset_id, analyzer_version])
+    return f"analysis_{hashlib.sha256(cle.encode('utf-8')).hexdigest()[:32]}"
 
 
 @dataclass(frozen=True)
@@ -102,14 +109,9 @@ class TechnicalReport:
     @classmethod
     def from_media(cls, info: MediaInfo, *, workspace_id: str, asset_id: str,
                    original_asset_id: str, analyzer_version: str,
-                   produced_at: float, report_id: Optional[str] = None) -> "TechnicalReport":
-        """Construit le rapport depuis les métadonnées techniques de ``probe``.
-
-        ``report_id`` permet un identifiant déterministe : la reprise d'un job
-        réécrit le même rapport au lieu d'en publier un second.
-        """
-        return cls(id=report_id or f"report_{uuid.uuid4().hex}", workspace_id=workspace_id,
-                   asset_id=asset_id, original_asset_id=original_asset_id,
+                   produced_at: float) -> "TechnicalReport":
+        """Construit le rapport depuis les métadonnées techniques de ``probe``."""
+        return cls(workspace_id=workspace_id, asset_id=asset_id, original_asset_id=original_asset_id,
                    analyzer_version=analyzer_version, duration_ms=int(info.duration_ms),
                    codec=str(info.codec), width=int(info.width), height=int(info.height),
                    fps=float(info.fps), container=str(info.container), produced_at=produced_at)
@@ -233,15 +235,19 @@ class AnalysisService:
 
     def __init__(self, *, store: MetadataStore, objects: ObjectStore, media: Any,
                  settings: Settings, clock: Callable[[], float] = time.time,
-                 max_attempts: int = 3) -> None:
+                 max_attempts: int = 3, lease_seconds: float = 3600.0) -> None:
+        """``lease_seconds`` doit dépasser la durée de la plus longue analyse."""
         if max_attempts < 1:
             raise InvalidRequest("max_attempts doit valoir au moins 1")
+        if not lease_seconds > 0:
+            raise InvalidRequest("lease_seconds doit être strictement positif")
         self._store = store
         self._objects = objects
         self._media = media
         self._settings = settings
         self._clock = clock
         self.max_attempts = max_attempts
+        self.lease_seconds = lease_seconds
 
     # -- Analyse ------------------------------------------------------------
 
@@ -250,7 +256,9 @@ class AnalysisService:
         """Analyse un asset ; idempotent pour (workspace, asset, version d'analyseur).
 
         Un job réussi n'est jamais rejoué ; un job en échec reste visible et
-        rejouable tant que ``attempts < max_attempts``.
+        rejouable tant que ``attempts < max_attempts``. ``ConflictError`` si un
+        autre essai détient le job, ou si cet essai l'a perdu avant de publier
+        (délai ``lease_seconds`` dépassé, puis reprise par un autre).
         """
         analyseur = analyzer or TechnicalAnalyzer()
         version = str(getattr(analyseur, "version", "") or "")
@@ -258,34 +266,87 @@ class AnalysisService:
             raise InvalidRequest(f"analyzer_version {version!r} : identifiant invalide")
         asset = self._asset(asset_id, workspace_id=workspace_id)
         original = self._original(asset)
-        existant = self._find_job(workspace_id, asset.id, version)
-        if existant is not None:
-            if existant.state == "succeeded":
-                return existant
-            if existant.attempts >= existant.max_attempts:
-                raise ConflictError(f"job {existant.id} : nombre maximal de tentatives atteint "
-                                    f"({existant.attempts}/{existant.max_attempts})")
-        maintenant = self._clock()
-        job = existant or AnalysisJob(
-            workspace_id=workspace_id, asset_id=asset.id, original_asset_id=original.id,
-            analyzer_version=version, max_attempts=self.max_attempts, created_at=maintenant,
-            updated_at=maintenant)
-        en_cours = replace(job, state="running", attempts=job.attempts + 1, error=None,
-                           updated_at=maintenant)
-        self._save_job(en_cours, creation=existant is None)
+        job, reserve = self._reserver(asset, original=original, analyzer_version=version)
+        if not reserve:
+            return job
         try:
-            rapport, segments = self._execute(asset, job=en_cours, analyzer=analyseur)
+            rapport, segments = self._execute(asset, job=job, analyzer=analyseur)
+            reussi = replace(job, state="succeeded", report_id=rapport.id,
+                             segment_count=len(segments), updated_at=self._clock())
+            # Rapport, segments et état du job sont publiés ensemble, ou pas du tout.
+            publie = self._transition(job, reussi, inserts=[
+                ("analysis_reports", rapport.to_row()),
+                *(("analysis_segments", segment.to_row()) for segment in segments)])
         except Exception as exc:  # l'échec est persisté avant d'être propagé
-            self._save_job(replace(en_cours, state="failed", error=str(exc)[:200] or
-                                   type(exc).__name__, updated_at=self._clock()))
+            self._enregistrer_echec(job, exc)
             raise
-        return self._save_job(replace(en_cours, state="succeeded", error=None,
-                                      report_id=rapport.id, segment_count=len(segments),
-                                      updated_at=self._clock()))
+        if not publie:
+            raise ConflictError(f"job {job.id} : l'essai {job.attempts} ne détient plus le job, "
+                                "son résultat n'est pas publié")
+        return reussi
+
+    def _reserver(self, asset: Asset, *, original: Asset,
+                  analyzer_version: str) -> tuple[AnalysisJob, bool]:
+        """Réserve le job pour un nouvel essai ; ``False`` s'il a déjà réussi."""
+        maintenant = self._clock()
+        job_id = _identifiant_job(asset.workspace_id, asset.id, analyzer_version)
+        nouveau = AnalysisJob(
+            id=job_id, workspace_id=asset.workspace_id, asset_id=asset.id,
+            original_asset_id=original.id, analyzer_version=analyzer_version, state="running",
+            attempts=1, max_attempts=self.max_attempts, created_at=maintenant,
+            updated_at=maintenant)
+        ligne = nouveau.to_row()
+        _assert_conforme("AnalysisJob", ligne)
+        if self._store.insert_if_absent("analysis_jobs", ligne):
+            return nouveau, True
+        existant = self.job(job_id, workspace_id=asset.workspace_id)
+        if existant.state == "succeeded":
+            return existant, False
+        if existant.state == "running" and maintenant - existant.updated_at < self.lease_seconds:
+            raise ConflictError(f"job {job_id} : essai {existant.attempts} déjà en cours")
+        if existant.attempts >= existant.max_attempts:
+            if existant.state == "running":  # dernier essai interrompu (processus mort)
+                self._transition(existant, replace(
+                    existant, state="failed", updated_at=maintenant,
+                    error=f"essai {existant.attempts} interrompu : délai dépassé"))
+            raise ConflictError(f"job {job_id} : nombre maximal de tentatives atteint "
+                                f"({existant.attempts}/{existant.max_attempts})")
+        reserve = replace(existant, state="running", attempts=existant.attempts + 1, error=None,
+                          updated_at=maintenant)
+        if not self._transition(existant, reserve):
+            raise ConflictError(f"job {job_id} : réservé par une autre exécution")
+        return reserve, True
+
+    def _transition(self, attendu: AnalysisJob, suivant: AnalysisJob, *,
+                    inserts: Iterable[tuple[str, Mapping[str, Any]]] = ()) -> bool:
+        """Change le job s'il est encore dans l'état et à l'essai attendus (atomique).
+
+        ``attempts`` ne fait que croître : le couple (état, essai) ne revient
+        jamais à une valeur passée, une copie périmée est donc toujours refusée.
+        """
+        ligne = suivant.to_row()
+        _assert_conforme("AnalysisJob", ligne)
+        return self._store.update_if(
+            "analysis_jobs", attendu.id, values=ligne, inserts=tuple(inserts),
+            expected={"state": attendu.state, "attempts": attendu.attempts})
+
+    def _enregistrer_echec(self, job: AnalysisJob, exc: Exception) -> None:
+        """Persiste l'échec d'un essai qui détient encore le job, sans masquer ``exc``."""
+        try:
+            ecrit = self._transition(job, replace(
+                job, state="failed", error=str(exc)[:200] or type(exc).__name__,
+                updated_at=self._clock()))
+        except Exception as erreur:  # le job reste `running` jusqu'à la fin du délai
+            _LOG.exception("job %s : échec de l'essai %d non enregistré", job.id, job.attempts)
+            exc.add_note(f"job {job.id} : échec non enregistré ({type(erreur).__name__})")
+            return
+        if not ecrit:
+            _LOG.warning("job %s : l'essai %d ne détient plus le job, échec non enregistré",
+                         job.id, job.attempts)
 
     def _execute(self, asset: Asset, *, job: AnalysisJob,
                  analyzer: Analyzer) -> tuple[TechnicalReport, tuple[Segment, ...]]:
-        """Copie le média en scratch, sonde, détecte, puis persiste après validation."""
+        """Copie le média en scratch, sonde, détecte et valide ; n'écrit rien en base."""
         suffixe = Path(asset.storage_key).suffix or ".bin"
         scratch = Path(self._settings.scratch_dir) / f"{uuid.uuid4().hex}{suffixe}"
         scratch.parent.mkdir(parents=True, exist_ok=True)
@@ -296,70 +357,22 @@ class AnalysisService:
             rapport = TechnicalReport.from_media(
                 info, workspace_id=job.workspace_id, asset_id=asset.id,
                 original_asset_id=job.original_asset_id, analyzer_version=job.analyzer_version,
-                produced_at=self._clock(), report_id=_identifiant("report", job.id))
+                produced_at=self._clock())
             brouillons = tuple(analyzer.analyze(scratch, rapport) or ())
         finally:
             scratch.unlink(missing_ok=True)
-        segments = tuple(Segment(id=_identifiant("segment", f"{job.id}:{index}"),
+        segments = tuple(Segment(id=f"segment_{uuid.uuid4().hex}",
                                  workspace_id=job.workspace_id,
                                  original_asset_id=job.original_asset_id,
                                  asset_id=asset.id, analysis_id=job.id,
                                  analyzer_version=job.analyzer_version,
                                  start_ms=brouillon.start_ms, end_ms=brouillon.end_ms,
                                  source=brouillon.source)
-                         for index, brouillon in enumerate(brouillons))
+                         for brouillon in brouillons)
         _assert_conforme("TechnicalReport", rapport.to_row())
         for segment in segments:
             _assert_conforme("Segment", segment.to_row())
-        self._persist(rapport, segments, job=job)
         return rapport, segments
-
-    def _persist(self, rapport: TechnicalReport, segments: tuple[Segment, ...], *,
-                 job: AnalysisJob) -> None:
-        """Persiste le rapport et les segments de l'essai.
-
-        L'écriture est idempotente (identifiants déterministes : insertion ou
-        mise à jour) et un essai en échec ne laisse aucune ligne derrière lui.
-        La reprise réécrit donc le même rapport et les mêmes segments au lieu
-        d'en dupliquer, et l'index ne contient que les segments de l'essai
-        réussi.
-        """
-        ecrits: list[tuple[str, str]] = []
-        try:
-            self._upsert("analysis_reports", rapport.to_row())
-            ecrits.append(("analysis_reports", rapport.id))
-            for segment in segments:
-                self._upsert("analysis_segments", segment.to_row())
-                ecrits.append(("analysis_segments", segment.id))
-        except Exception:
-            for table, row_id in reversed(ecrits):
-                try:
-                    self._store.delete(table, row_id)
-                except Exception:  # le nettoyage ne doit pas masquer l'échec d'origine
-                    pass
-            raise
-        indexes = {segment.id for segment in segments}
-        for ligne in self._store.list("analysis_segments", analysis_id=job.id,
-                                      workspace_id=job.workspace_id):
-            if str(ligne.get("id")) not in indexes:
-                self._store.delete("analysis_segments", str(ligne.get("id")))
-
-    def _upsert(self, table: str, row: Mapping[str, Any]) -> None:
-        """Écriture idempotente : insère la ligne ou met à jour l'existant."""
-        row_id = str(row["id"])
-        if self._store.get(table, row_id) is None:
-            self._store.insert(table, row)
-        else:
-            self._store.update(table, row_id, row)
-
-    def _save_job(self, job: AnalysisJob, *, creation: bool = False) -> AnalysisJob:
-        ligne = job.to_row()
-        _assert_conforme("AnalysisJob", ligne)
-        if creation:
-            self._store.insert("analysis_jobs", ligne)
-        else:
-            self._store.update("analysis_jobs", job.id, ligne)
-        return job
 
     # -- Lecture (cloisonnée par workspace) ---------------------------------
 
@@ -423,14 +436,6 @@ class AnalysisService:
         jobs = sorted((_row_to(AnalysisJob, row)
                        for row in self._store.list("analysis_jobs", **filtres)),
                       key=lambda job: (job.updated_at, job.created_at, job.id))
-        return jobs[-1] if jobs else None
-
-    def _find_job(self, workspace_id: str, asset_id: str,
-                  analyzer_version: str) -> Optional[AnalysisJob]:
-        rows = self._store.list("analysis_jobs", workspace_id=workspace_id, asset_id=asset_id,
-                                analyzer_version=analyzer_version)
-        jobs = sorted((_row_to(AnalysisJob, row) for row in rows),
-                      key=lambda job: (job.created_at, job.id))
         return jobs[-1] if jobs else None
 
     def _asset(self, asset_id: str, *, workspace_id: str) -> Asset:
