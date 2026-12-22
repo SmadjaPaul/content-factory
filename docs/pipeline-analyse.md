@@ -1,13 +1,15 @@
-# Pipeline d'analyse — socle (PLT-996) et scènes (PLT-998)
+# Pipeline d'analyse — socle (PLT-996), scènes (PLT-998), parole (PLT-999)
 
-Tranches 1 et 2 de PLT-871 : un rush **déjà ingéré** produit un rapport
-technique et un index de segments persistés, dont les scènes détectées par
-PySceneDetect. WhisperX viendra en tranche 3 (PLT-999).
+Tranches 1 à 3 de PLT-871 : un rush **déjà ingéré** produit un rapport
+technique et un index de segments persistés : scènes détectées par
+PySceneDetect, parole transcrite par WhisperX.
 
 | Module | Rôle |
 |---|---|
 | `content_factory/analysis.py` | Contrat d'analyse versionné, port `Analyzer`, service, index de segments. |
 | `content_factory/scenes.py` | Analyseur `scenes/v1` : détection de scènes avec PySceneDetect (optionnel). |
+| `content_factory/transcription.py` | Analyseur `whisperx/v1` : transcription avec WhisperX (optionnel), diarisation sur demande. |
+| `content_factory/benchmark.py` | Benchmark CPU de la transcription. |
 | `content_factory/schemas/v1/analysis.schema.json` | Schéma `analysis/v1` : `TechnicalReport`, `Segment`, `AnalysisJob`, et export `TimecodeExport`. |
 | `content_factory/media.py` | `FfmpegToolchain.probe` : seule source du rapport technique. |
 
@@ -22,7 +24,8 @@ PySceneDetect. WhisperX viendra en tranche 3 (PLT-999).
 - **`Segment`** : `id`, `workspace_id`, `original_asset_id`, `asset_id`,
   `analysis_id`, `analyzer_version`, `start_ms`, `end_ms`, `source`
   (source de détection : `speech`, `scene`, `silence`, `manual`, extensible en
-  snake_case).
+  snake_case), et pour la parole `text`, `speaker` et `words` (sinon `null`,
+  `null` et liste vide).
 - **`AnalysisJob`** : `id`, `workspace_id`, `asset_id`, `original_asset_id`,
   `analyzer_version`, `state` (`pending`, `running`, `succeeded`, `failed`),
   `attempts`, `max_attempts`, `error`, `report_id`, `segment_count`,
@@ -40,11 +43,11 @@ class Analyzer(Protocol):
 ```
 
 Un analyseur ne produit que des `SegmentDraft` (`start_ms`, `end_ms`,
-`source`) : le service attribue l'identité, l'`analysis_id` et rattache chaque
+`source`, et pour la parole `text`, `speaker`, `words`) : le service attribue l'identité, l'`analysis_id` et rattache chaque
 segment à l'**asset original** (remontée de `parent_asset_id`, donc un proxy
 analyse le rush d'origine). `TechnicalAnalyzer` (`ffprobe/v1`) est l'analyseur
 par défaut : rapport seul, aucun segment. `SceneAnalyzer` (`scenes/v1`) détecte
-les scènes. La tranche 3 implémentera `whisperx/v1` (parole).
+les scènes, `WhisperXAnalyzer` (`whisperx/v1`) transcrit la parole.
 
 ## Détection de scènes (`scenes/v1`)
 
@@ -75,6 +78,83 @@ Licences, vérifiées le 22/12/2026 dans les paquets installés :
 
 Une distribution du produit avec ces binaires demande de joindre leurs avis de licence.
 
+## Transcription (`whisperx/v1`, `whisperx/v2`)
+
+```python
+service.analyze(asset_id, workspace_id=…, analyzer=WhisperXAnalyzer())
+```
+
+- **Résultat** : un segment `speech` par phrase, avec `text` et `words` (`text`,
+  `start_ms`, `end_ms`, `score`). Un mot que WhisperX n'a pas pu aligner reste dans
+  `text` et manque dans `words`. Un rush sans parole donne zéro segment ; un rush
+  sans piste audio est un échec visible.
+- **Réglages fixes** : CPU, `int8`, modèle `small`, lots de 8. Aucun GPU requis.
+- **Langues** : français et anglais, détectées sur les 30 premières secondes. Une
+  autre langue est un échec visible, sans texte publié.
+- **Dépendance optionnelle** : `pip install '.[whisperx]'` et le binaire `ffmpeg`. Si
+  la dépendance, un modèle ou les données NLTK manquent, `WhisperXAnalyzer()` lève
+  `DependencyMissing` avant tout job.
+- **Aucun téléchargement ni mesure d'usage** : les modèles sont lus dans le cache
+  local, et la télémétrie de `pyannote.audio`, active par défaut, est coupée.
+- **Changer une version, un modèle ou un réglage** (PR Renovate comprise) : passer à
+  `whisperx/v3` et `whisperx/v4`, pour la même raison que `scenes/v2`.
+
+Préparer une machine (environ 3 Go ; jamais dans la CI) :
+
+```bash
+hf download Systran/faster-whisper-small --revision 536b0662742c02347bc0e980a01041f333bce120
+hf download jonatasgrosman/wav2vec2-large-xlsr-53-french --revision 7c79e105a6525d38e1e69f640b974b4a679723cc \
+  --include config.json preprocessor_config.json special_tokens_map.json vocab.json pytorch_model.bin
+hf download jonatasgrosman/wav2vec2-large-xlsr-53-english --revision 569a6236e92bd5f7652a0420bfe9bb94c5664080 \
+  --include config.json preprocessor_config.json special_tokens_map.json vocab.json model.safetensors
+python3 -m nltk.downloader punkt_tab
+```
+
+### Diarisation (désactivée par défaut)
+
+`WhisperXAnalyzer(diarisation=True)` ajoute `speaker` (locuteur dominant de la phrase)
+et produit `whisperx/v2`. L'index garde la dernière des deux analyses, sans doublon.
+
+Le modèle est à accès contrôlé : le titulaire du compte Hugging Face doit accepter
+lui-même ses conditions, puis le télécharger avec son jeton. Sans ce modèle,
+`diarisation=True` lève `DependencyMissing`. Le code ne lit et ne demande aucun jeton.
+
+```bash
+hf download pyannote/speaker-diarization-community-1 --revision 3533c8cf8e369892e6b79ff1bf80f7b0286a54ee
+```
+
+### Licences
+
+Relevées le 22/12/2026 dans les dépôts et les fiches des modèles (paquets non installés) :
+
+| Élément | Licence |
+|---|---|
+| `whisperx` 3.8.6 | BSD-2-Clause |
+| `faster-whisper`, `ctranslate2`, `pyannote-audio` | MIT |
+| `transformers` | Apache-2.0 |
+| `torch`, `torchaudio` | BSD-3-Clause, avec des composants tiers |
+| Modèle de parole `faster-whisper-small` | MIT |
+| Modèles d'alignement français et anglais | Apache-2.0 |
+| Modèle de diarisation | CC BY 4.0 (attribution), accès contrôlé |
+| Modèle de détection de parole, inclus dans `whisperx` | non précisée dans le paquet : à vérifier avant toute distribution |
+| Données NLTK `punkt_tab` | non déclarée : à vérifier avant toute distribution |
+
+Le modèle français par défaut de WhisperX (`VOXPOPULI_ASR_BASE_10K_FR`) est sous
+CC BY-NC 4.0, donc sans usage commercial : il n'est pas utilisé.
+
+### Benchmark CPU
+
+```bash
+say -v Thomas -o synthese.aiff "Texte de test…"   # ou espeak-ng ; jamais un rush réel
+python3 -m content_factory.benchmark synthese.aiff --cout-horaire 0.05
+```
+
+Le résultat JSON donne la durée de chargement, la durée de transcription (au total et
+par minute de média), le pic de mémoire et le coût par minute (`null` sans tarif).
+
+Mesures : **NOT_TESTED**. Ni WhisperX ni ses modèles n'ont été installés pour cette
+tranche. La transcription d'un rush de 5 minutes et le benchmark relèvent de PLT-871.
+
 ## Export des timecodes (`timecodes/v1`)
 
 `export_timecodes(asset_id, workspace_id=…, analyzer_version="scenes/v1")` renvoie
@@ -94,6 +174,7 @@ un document JSON, validé contre `TimecodeExport` :
 
 - `start` et `end` sont au format `HH:MM:SS.mmm` : temps écoulé depuis le début du
   média, pas un timecode SMPTE (aucun numéro d'image, aucune cadence).
+- Le texte et les mots ne sont pas exportés : les lire avec `segments_for`.
 - `start_ms` et `end_ms` font foi. `end` est exclu.
 - Un asset sans analyse réussie de cette version lève `NotFound`.
 
@@ -109,7 +190,7 @@ porte d'entrée :
    tant que `attempts < max_attempts` (3 par défaut, `ConflictError`
    au-delà) ; aucun rapport ni segment n'est publié par un essai en échec ;
 4. job **en cours** : `ConflictError`, sans travail lancé, tant que le délai
-   `lease_seconds` (3600 s par défaut) n'est pas dépassé ;
+   `lease_seconds` (3600 s par défaut) n'est pas dépassé ; l'essai le renouvelle ;
 5. une **version d'analyseur différente** crée une nouvelle analyse du même
    asset (les rapports cohabitent).
 
@@ -155,14 +236,17 @@ Un seul essai détient un job à la fois.
 - **Publication tout ou rien** : rapport, segments et état `succeeded` sont
   écrits dans une seule transaction. Un essai en échec ou dépossédé ne publie
   rien ; il n'y a donc rien à compenser ni à effacer.
-- **Délai** : un job `running` depuis `lease_seconds` ou plus (processus mort)
+- **Délai** : l'essai renouvelle sa réservation (`updated_at`) trois fois par
+  `lease_seconds`, dans un fil séparé. Une analyse plus longue que le délai garde
+  donc son job. Un job sans renouvellement depuis `lease_seconds` (processus mort)
   est repris par le prochain appel d'`analyze`. S'il était au dernier essai, cet
-  appel le passe en `failed` avec l'erreur « interrompu ». Le délai n'est pas
-  renouvelé pendant l'analyse : il doit dépasser la plus longue analyse, et les
+  appel le passe en `failed` avec l'erreur « interrompu ». Les
   horloges des workers doivent être synchronisées.
+- **Limite** : un analyseur bloqué dans un processus vivant garde son job. Aucune
+  durée maximale n'est imposée ici ; arrêter le processus libère le job après le délai.
 - **Trace** : un échec impossible à enregistrer est journalisé et ajouté en note
   à l'erreur d'origine.
 
 ## Hors périmètre
 
-Transcription, benchmark, déploiement.
+Téléchargement des modèles, résultats de benchmark, déploiement.

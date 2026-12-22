@@ -11,6 +11,9 @@ dependencies = []
 [project.optional-dependencies]
 # Détection de scènes (PLT-998). Changer une version : voir docs/pipeline-analyse.md.
 scenes = ["scenedetect-headless==0.7.4", "opencv-python-headless==5.1.0.95"]
+# Transcription (PLT-999). Versions du uv.lock de WhisperX 3.8.6 ; mêmes règles que `scenes`.
+whisperx = ["whisperx==3.8.6", "ctranslate2==4.6.0", "faster-whisper==1.2.0",
+            "pyannote-audio==4.0.4", "torch==2.8.0", "torchaudio==2.8.0", "transformers==4.57.6"]
 [tool.setuptools]
 packages = ["content_factory"]
 [tool.setuptools.package-data]

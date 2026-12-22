@@ -17,9 +17,9 @@ erreur) et rejouable, avec un nombre de tentatives borné.
 
 Un seul essai détient un job à la fois. La réservation est atomique et le
 numéro d'essai (``attempts``) sert de jeton : toute écriture d'un essai exige
-que le job soit encore ``running`` avec ce numéro. Un essai dont le délai
-``lease_seconds`` est dépassé peut être remplacé ; il ne peut alors plus rien
-écrire.
+que le job soit encore ``running`` avec ce numéro. L'essai renouvelle son délai
+``lease_seconds`` pendant l'analyse. Si le délai est dépassé malgré tout
+(processus mort), l'essai peut être remplacé ; il ne peut alors plus rien écrire.
 """
 
 from __future__ import annotations
@@ -29,11 +29,13 @@ import json
 import logging
 import re
 import shutil
+import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Optional, Protocol
+from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Protocol
 
 from .config import Settings
 from .errors import ConflictError, InvalidRequest, NotFound, PermissionDenied
@@ -56,7 +58,7 @@ TIMECODES_VERSION = "timecodes/v1"
 JOB_STATES = ("pending", "running", "succeeded", "failed")
 
 #: Sources de détection connues (extensibles : identifiant snake_case).
-#: ``scene`` vient de PySceneDetect (tranche 2), ``speech`` viendra de WhisperX (tranche 3).
+#: ``scene`` vient de PySceneDetect (tranche 2), ``speech`` de WhisperX (tranche 3).
 SEGMENT_SOURCES = ("speech", "scene", "silence", "manual")
 
 _LOG = logging.getLogger(__name__)
@@ -144,6 +146,9 @@ class Segment:
     start_ms: int
     end_ms: int
     source: str
+    text: Optional[str] = None
+    speaker: Optional[str] = None
+    words: tuple[Mapping[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         for champ in ("id", "workspace_id", "original_asset_id", "asset_id", "analysis_id"):
@@ -155,16 +160,23 @@ class Segment:
         _exiger_bornes(self.start_ms, self.end_ms)
 
     def to_row(self) -> dict[str, Any]:
-        return asdict(self)
+        return {**asdict(self), "words": [dict(mot) for mot in self.words]}
 
 
 @dataclass(frozen=True)
 class SegmentDraft:
-    """Segment candidat produit par un analyseur (sans identité ni asset)."""
+    """Segment candidat produit par un analyseur (sans identité ni asset).
+
+    ``text``, ``speaker`` et ``words`` ne servent qu'à la parole ; un mot suit la
+    définition ``Word`` du schéma.
+    """
 
     start_ms: int
     end_ms: int
     source: str = "scene"
+    text: Optional[str] = None
+    speaker: Optional[str] = None
+    words: tuple[Mapping[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         _exiger_bornes(self.start_ms, self.end_ms)
@@ -247,7 +259,7 @@ class AnalysisService:
     def __init__(self, *, store: MetadataStore, objects: ObjectStore, media: Any,
                  settings: Settings, clock: Callable[[], float] = time.time,
                  max_attempts: int = 3, lease_seconds: float = 3600.0) -> None:
-        """``lease_seconds`` doit dépasser la durée de la plus longue analyse."""
+        """``lease_seconds`` : silence au-delà duquel un essai est tenu pour mort."""
         if max_attempts < 1:
             raise InvalidRequest("max_attempts doit valoir au moins 1")
         if not lease_seconds > 0:
@@ -281,7 +293,8 @@ class AnalysisService:
         if not reserve:
             return job
         try:
-            rapport, segments = self._execute(asset, job=job, analyzer=analyseur)
+            with self._bail_renouvele(job):
+                rapport, segments = self._execute(asset, job=job, analyzer=analyseur)
             reussi = replace(job, state="succeeded", report_id=rapport.id,
                              segment_count=len(segments), updated_at=self._clock())
             # Rapport, segments et état du job sont publiés ensemble, ou pas du tout.
@@ -341,6 +354,35 @@ class AnalysisService:
             "analysis_jobs", attendu.id, values=ligne, inserts=tuple(inserts),
             expected={"state": attendu.state, "attempts": attendu.attempts})
 
+    @contextmanager
+    def _bail_renouvele(self, job: AnalysisJob) -> Iterator[None]:
+        """Renouvelle la réservation en arrière-plan, trois fois par délai."""
+        fini = threading.Event()
+
+        def battre() -> None:
+            while not fini.wait(self.lease_seconds / 3):
+                try:
+                    if not self._renouveler(job):
+                        _LOG.warning("job %s : l'essai %d ne détient plus le job",
+                                     job.id, job.attempts)
+                        return
+                except Exception:  # base injoignable : nouvel essai au prochain battement
+                    _LOG.exception("job %s : réservation non renouvelée", job.id)
+
+        fil = threading.Thread(target=battre, name=f"bail-{job.id}", daemon=True)
+        fil.start()
+        try:
+            yield
+        finally:
+            fini.set()
+            fil.join()
+
+    def _renouveler(self, job: AnalysisJob) -> bool:
+        """Repousse le délai de l'essai ; ``False`` s'il ne détient plus le job."""
+        return self._store.update_if(
+            "analysis_jobs", job.id, values={"updated_at": self._clock()},
+            expected={"state": "running", "attempts": job.attempts})
+
     def _enregistrer_echec(self, job: AnalysisJob, exc: Exception) -> None:
         """Persiste l'échec d'un essai qui détient encore le job, sans masquer ``exc``."""
         # PostgreSQL refuse le caractère NUL ; un message d'outil tiers peut en contenir.
@@ -380,7 +422,8 @@ class AnalysisService:
                                  asset_id=asset.id, analysis_id=job.id,
                                  analyzer_version=job.analyzer_version,
                                  start_ms=brouillon.start_ms, end_ms=brouillon.end_ms,
-                                 source=brouillon.source)
+                                 source=brouillon.source, text=brouillon.text,
+                                 speaker=brouillon.speaker, words=tuple(brouillon.words))
                          for brouillon in brouillons)
         _assert_conforme("TechnicalReport", rapport.to_row())
         for segment in segments:

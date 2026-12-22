@@ -90,4 +90,5 @@ CREATE TABLE analysis_segments (
     original_asset_id uuid REFERENCES assets (id) ON DELETE SET NULL,
     analysis_id text NOT NULL REFERENCES analysis_jobs (id) ON DELETE CASCADE,
     analyzer_version text NOT NULL,
-    start_ms bigint NOT NULL, end_ms bigint NOT NULL, source text NOT NULL);
+    start_ms bigint NOT NULL, end_ms bigint NOT NULL, source text NOT NULL,
+    text text, speaker text, words jsonb NOT NULL);

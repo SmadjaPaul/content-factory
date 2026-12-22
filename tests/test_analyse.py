@@ -8,6 +8,7 @@ original et cloisonnés par workspace. Aucun WhisperX ni PySceneDetect ici.
 
 import json
 import re
+import threading
 import unittest
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -562,6 +563,58 @@ class TestConcurrence(AnalysisCase):
                 self.assertRaisesRegex(InvalidRequest, "détection impossible") as capture:
             self.lancer(FakeSceneAnalyzer(fail_times=1), self.service(magasin))
         self.assertIn("échec non enregistré", capture.exception.__notes__[0])
+
+    def attendre_battement(self) -> None:
+        """Attend que le fil de renouvellement écrive l'heure courante sur le job."""
+        for _ in range(500):
+            if self.lignes()[0][0]["updated_at"] == self.clock():
+                return
+            threading.Event().wait(0.01)
+        self.fail("réservation non renouvelée")
+
+    def test_une_analyse_plus_longue_que_le_delai_garde_le_job(self):
+        service = AnalysisService(store=self.store, objects=self.objects, media=self.media,
+                                  settings=self.settings, clock=self.clock, lease_seconds=0.03)
+        concurrent = FakeSceneAnalyzer(self.PLANS)
+
+        def longue_analyse():
+            for _ in range(3):  # trois fois le délai, à l'horloge du service
+                self.clock.advance(0.03)
+                self.attendre_battement()
+                with self.assertRaisesRegex(ConflictError, "déjà en cours"):
+                    self.lancer(concurrent, service)
+
+        job = self.lancer(AnalyseurIntercale(self.PLANS, pendant=longue_analyse), service)
+        self.assertEqual((1, 0), (job.attempts, concurrent.calls))
+        self.exiger_publie(essais=1)
+        self.assertFalse([fil for fil in threading.enumerate() if fil.name.startswith("bail-")])
+
+    def test_une_panne_passagere_n_arrete_pas_le_renouvellement(self):
+        def panne():
+            raise OSError("base injoignable")
+
+        magasin = MagasinIntercale(self.store, "update_if", panne)
+        service = AnalysisService(store=magasin, objects=self.objects, media=self.media,
+                                  settings=self.settings, clock=self.clock, lease_seconds=0.03)
+
+        def pendant():
+            self.clock.advance(0.01)
+            self.attendre_battement()
+
+        with self.assertLogs("content_factory.analysis", "ERROR") as journal:
+            self.lancer(AnalyseurIntercale(self.PLANS, pendant=pendant), service)
+        self.assertIn("non renouvelée", journal.output[0])
+        self.exiger_publie(essais=1)
+
+    def test_un_essai_depossede_ne_renouvelle_plus(self):
+        def reprise_puis_renouvellement():
+            essai_1 = self.service().jobs(workspace_id=WORKSPACE_A)[0]
+            self.reprise()
+            self.assertFalse(self.service()._renouveler(essai_1))
+
+        with self.assertRaisesRegex(ConflictError, "ne détient plus"):
+            self.lancer(AnalyseurIntercale(self.PLANS, pendant=reprise_puis_renouvellement))
+        self.assertEqual(self.apres_reprise, self.lignes())
 
     def test_un_delai_nul_est_refuse(self):
         with self.assertRaises(InvalidRequest):
