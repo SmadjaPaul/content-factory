@@ -1,0 +1,75 @@
+# Correction par messages (PRD-209)
+
+La version de montage est un document `edit-document/v1` immuable. Une correction applique des
+opérations typées au dernier document et produit un nouveau document, à déposer avec
+`edit.version.commit`. L'agent comprend le message ; `content_factory/correction.py` n'exécute
+que des opérations. Il est pur : aucune entrée-sortie, aucun modèle, aucun réseau.
+
+## API
+
+```python
+document_initial(mots, sources, pauses=None, *, production_id, ratio="16:9", fps=25,
+                 couper_ms=700, marge_ms=160, titre=None) -> document
+appliquer(document, mots, operations) -> (document, resume)
+lire_montage(document, mots) -> {"duree_ms", "plans", "mots", "sous_titres"}
+schema  # schéma JSON des arguments {"operations": [...]}
+```
+
+- `mots` : `{"id", "source_id", "texte", "debut_ms", "fin_ms"}`, triés, ids stables.
+- `sources` : sources du contrat de montage.
+- `pauses` : `{"source_id", "debut_ms", "fin_ms"}`. Avec elles, seul un silence mesuré est coupé.
+  Sans elles, l'écart entre deux mots fait foi.
+- Une demande impossible lève `InvalidRequest`. Le document source ne change jamais. Une liste
+  d'opérations passe entièrement ou pas du tout.
+
+## Opérations
+
+| `op` | champs |
+| --- | --- |
+| `supprimer_mots`, `retablir_mots` | `premier_mot`, `dernier_mot` (ordre de la transcription, bornes incluses) |
+| `rallonger`, `raccourcir` | `clip_id`, `bord` (`debut` ou `fin`), `ms` |
+| `supprimer_plan` | `clip_id` |
+| `deplacer_plan` | `clip_id`, `position` (1 = début) |
+| `corriger_sous_titre` | `sous_titre_id` (id d'un mot du sous-titre), `texte` |
+| `activer_sous_titres` | `actif` |
+| `volume` | `clip_id` (`null` = tous), `gain_db` (-60 à 20) |
+| `cadrer` | `clip_id` (`null` = tous), `x`, `y` (0 à 1, 0,5 = centre) |
+
+« Annuler » est une nouvelle version identique à une ancienne : c'est le service d'application
+qui le fait.
+
+## Règles
+
+- Les plans (`plan-N`, son `son-N`) sont recollés sans trou. Un id n'est jamais réutilisé.
+  Une coupe au milieu garde l'id à gauche.
+- `fps` vaut 25 (par défaut) ou 50 : une image dure un nombre entier de millisecondes.
+- Cadrage (partie de l'image gardée, surtout en 9:16) :
+  `document["correction"]["cadrage"][clip_id] = {"x": …, "y": …}`, où `clip_id` est l'id du clip
+  de la piste vidéo. Un plan absent est centré. `lire_montage` donne `x` et `y` par plan.
+- `retablir_mots` ne fusionne deux plans que si volume et cadrage sont identiques ; sinon les
+  deux plans restent jointifs.
+- Un bord tombe dans la pause voisine, aligné sur une image. `rallonger` reprend en entier un mot
+  entamé ; `raccourcir` le retire en entier.
+- Sous-titres : 42 caractères et 6 s au plus. Leurs limites viennent de la transcription entière,
+  donc une coupe ailleurs ne les déplace pas.
+- Une correction de sous-titre garde seulement les zones qui diffèrent de la transcription
+  (`document["correction"]["texte"]` : `{"mots": [ids], "texte"}`). Une zone s'affiche si tous ses
+  mots sont montés. Si une coupe l'entame, les mots restants reprennent leur texte d'origine et le
+  résumé le dit ; rétablir les mots ramène la correction. Une parole montée a toujours un
+  sous-titre.
+- Texte corrigé : 200 caractères au plus, sans caractère de contrôle ni marque de direction.
+- Toute entrée mal formée lève `InvalidRequest`.
+
+## Limites
+
+- Si la pause entre deux mots ne contient aucune image, un bord entre dans un mot d'une
+  demi-image au plus (20 ms à 25 images par seconde, 10 ms à 50). Avec ses deux bords, un mot
+  court peut donc perdre, ou laisser entendre, jusqu'à une image (40 ms). Des mots qui se
+  chevauchent dans la transcription ajoutent la moitié du chevauchement.
+- Seuls les documents faits par `document_initial` sont corrigeables : ni transitions, ni
+  overlays, ni vitesse modifiée.
+- La limite de 42 caractères par ligne ne s'applique pas à un texte corrigé.
+- `rallonger` ne répète jamais un mot déjà monté.
+- `retablir_mots` recoupe les silences d'au moins `couper_ms`, même gardés au départ grâce aux
+  `pauses`.
+- Essais sur des transcriptions synthétiques seulement : aucune vraie vidéo, aucun rendu.

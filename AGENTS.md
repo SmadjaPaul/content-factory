@@ -26,11 +26,11 @@ Tickets : PRD-207 (POC vertical, coordonne les lots), PRD-208 (modèle de produc
 
 - `content_factory/` : domaine métier (ports et adaptateurs : stockage objet, métadonnées, média, Immich, rétention) et contrats (entités, cycle de vie, contrat de montage, commandes idempotentes) ; schémas versionnés dans `content_factory/schemas/v1/`.
 - `tests/` : tests `unittest` (ingestion, fondation, import Immich) et fixtures de référence (vidéo de 5 minutes).
-- `docs/` : contrat d'ingestion média (PLT-870), modèle de production, contrat de montage (décision JSON vs OTIO, mapping MakeMyClip et HyperFrames), API de commandes, fixtures.
+- `docs/` : contrat d'ingestion média (PLT-870), modèle de production, contrat de montage (décision JSON vs OTIO, mapping MakeMyClip et HyperFrames), API de commandes, correction par messages (PRD-209), fixtures.
 
 ## Règles propres au dépôt
 
-- Aucune publication sociale sans approbation humaine explicite.
+- Publication sociale : approbation réglée par workspace (`approbation_publication`, `facultative` par défaut ou `obligatoire`, modifiable par un humain `owner`). Un agent ne fabrique jamais une approbation ; une version rejetée ne part pas (décision de Paul du 23/12/2026).
 - Aucun achat payant (SaaS, API, licence) sans besoin prouvé par le POC.
 - Aucun service permanent avant le POC PRD-207.
 - Aucun média binaire dans PostgreSQL : métadonnées et références d'objets seulement (stockage objet R2/ZFS). Originaux immuables, SHA-256 et provenance conservés.
