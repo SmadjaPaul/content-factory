@@ -1,0 +1,334 @@
+"""Adaptateur MakeMyClip (MIT) en sous-processus (PRD-210).
+
+`rendre` traduit un `edit-document/v1` en `composition.json` : MakeMyClip n'est
+utilisé que pour enregistrer les médias et exporter. Chaque appel travaille dans
+un dossier jetable. Aucun shell. Outils désignés par variables d'environnement :
+voir docs/moteur-montage.md.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator, Mapping, Optional
+
+from ..edit import assert_valid_edit_document
+from ..errors import DependencyMissing, InvalidRequest
+from ..hyperframes import RATIOS
+from . import audio
+from .base import ErreurMoteur
+
+#: Placement des sous-titres par hauteur d'image : (corps, marge latérale, ligne de
+#: base de la dernière ligne), en proportion. En vertical, le bas de l'écran est
+#: occupé par l'interface des réseaux sociaux : le texte reste vers les 3/4.
+_SOUS_TITRES_VERTICAL = (1 / 30, 0.08, 0.75)
+_SOUS_TITRES_HORIZONTAL = (1 / 20, 0.10, 0.90)
+_LIGNES_MAX = 3
+_POLICE = {"fontFamily": "Arial", "fontWeight": 700}
+_FIT = ("contain", "cover", "blur")
+
+
+class MakeMyClip:
+    def __init__(self, environnement: Optional[Mapping[str, str]] = None, *, delai_s: float = 3600) -> None:
+        self.env = dict(os.environ if environnement is None else environnement)
+        self.delai_s = delai_s
+
+    # --- Outils ------------------------------------------------------------
+
+    def _outil(self, variable: str, defaut: str) -> str:
+        choix = self.env.get(variable) or defaut
+        chemin = shutil.which(choix, path=self.env.get("PATH"))
+        if chemin is None:
+            raise DependencyMissing(f"outil introuvable : {choix!r} (variable {variable})")
+        return chemin
+
+    def _fichier(self, variable: str, defaut: str = "") -> str:
+        chemin = self.env.get(variable) or defaut
+        if not chemin or not Path(chemin).is_file():
+            raise DependencyMissing(f"fichier introuvable : {chemin or '(non défini)'} (variable {variable})")
+        return chemin
+
+    def _lancer(self, commande: list[str], *, cwd: Optional[Path] = None, verrou: bool = False,
+                env: Optional[Mapping[str, str]] = None) -> bytes:
+        nom = Path(commande[0]).name
+        if verrou and self.env.get("CF_VERROU"):
+            commande = [self._fichier("CF_VERROU"), *commande]
+        processus = subprocess.Popen(commande, cwd=cwd, env=dict(env or self.env), stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        try:
+            sortie, erreur = processus.communicate(timeout=self.delai_s)
+        except subprocess.TimeoutExpired:
+            raise ErreurMoteur(f"{nom} : délai de {self.delai_s:g} s dépassé") from None
+        finally:
+            if processus.poll() is None:  # tout le groupe : node et ffmpeg sont des petits-fils
+                os.killpg(processus.pid, signal.SIGKILL)
+                processus.communicate()
+        if processus.returncode:
+            detail = (erreur or sortie).decode("utf-8", "replace").strip()[-1500:]
+            raise ErreurMoteur(f"{nom} a échoué (code {processus.returncode}) : {detail}")
+        return sortie
+
+    @contextmanager
+    def _jetable(self, dossier: Path, prefixe: str) -> Iterator[Path]:
+        Path(dossier).mkdir(parents=True, exist_ok=True)
+        travail = Path(tempfile.mkdtemp(prefix=prefixe, dir=Path(dossier).resolve()))
+        try:
+            yield travail
+        finally:
+            shutil.rmtree(travail, ignore_errors=True)
+
+    # --- Son ---------------------------------------------------------------
+
+    def _pcm(self, media: Path, sortie: str, *format_sortie: str) -> bytes:
+        media = Path(media).resolve()
+        if not media.is_file():
+            raise InvalidRequest(f"média introuvable : {media}")
+        return self._lancer([self._outil("MAKEMYCLIP_FFMPEG_PATH", "ffmpeg"), "-v", "error", "-nostdin", "-y",
+                             "-i", str(media), "-vn", "-ac", "1", "-ar", str(audio.FREQUENCE),
+                             *format_sortie, sortie])
+
+    def _energies(self, media: Path) -> list[float]:
+        return audio.energies(self._pcm(media, "-", "-f", "s16le"))
+
+    def pauses(self, media: Path, minimum_ms: int = 200) -> list[dict[str, int]]:
+        return [{"debut_ms": a, "fin_ms": b} for a, b in audio.silences(self._energies(media), minimum_ms)]
+
+    def parole_non_transcrite(self, media: Path, mots: list[dict[str, Any]]) -> list[dict[str, int]]:
+        """Zones audibles sans mot (« euh »…) : à ne pas traiter comme des pauses."""
+        return audio.parole_non_transcrite(mots, self._energies(media))
+
+    def transcrire(self, media: Path, dossier: Path, *, source_id: str = "src-1",
+                   langue: str = "fr") -> list[dict[str, Any]]:
+        whisper = self._outil("MAKEMYCLIP_WHISPER_PATH", "whisper-cli")
+        commande = [whisper, "-m", self._fichier("MAKEMYCLIP_WHISPER_MODEL"), "-l", langue,
+                    "-ml", "1", "-sow", "-oj", "-np"]
+        if self.env.get("CF_WHISPER_VAD_MODEL"):
+            commande += ["--vad", "-vm", self._fichier("CF_WHISPER_VAD_MODEL")]
+        with self._jetable(dossier, "transcription-") as travail:
+            son = travail / "son.wav"
+            self._pcm(media, str(son), "-c:a", "pcm_s16le")
+            self._lancer([*commande, "-f", str(son), "-of", str(travail / "mots")], verrou=True)
+            try:
+                brut = json.loads((travail / "mots.json").read_bytes().decode("utf-8", "replace"))
+            except (OSError, ValueError) as erreur:
+                raise ErreurMoteur(f"transcription illisible : {erreur}") from None
+            niveaux = self._energies(son)
+        mots = audio.recaler(mots_de_whisper(brut), niveaux)
+        return [{"id": i, "source_id": source_id, **mot} for i, mot in enumerate(mots)]
+
+    # --- Rendu -------------------------------------------------------------
+
+    def rendre(self, document: Mapping[str, Any], medias: Mapping[str, Path], ratio: str, sortie: Path,
+               dossier: Path, *, cadrage: Optional[Mapping[str, Any]] = None) -> Path:
+        """Exporte `document` en MP4. `cadrage` : ``{"fit": "cover"|"contain"|"blur", "x", "y"}``."""
+        composition = traduire(document, ratio, cadrage)
+        fichiers = _verifier_medias(document, medias, composition)
+        node, cli = self._outil("CF_NODE", "node"), self._fichier(
+            "CF_MAKEMYCLIP_CLI", f"{self.env.get('CF_OUTILS', '')}/makemyclip/dist/cli.js")
+        ffmpeg = self._outil("MAKEMYCLIP_FFMPEG_PATH", "ffmpeg")
+        sortie = Path(sortie).resolve()
+        with self._jetable(dossier, "rendu-") as travail:
+            env = {**self.env, "MAKEMYCLIP_WORKSPACE": str(travail), "MAKEMYCLIP_FFMPEG_PATH": ffmpeg,
+                   "PATH": f"{Path(ffmpeg).parent}{os.pathsep}{self.env.get('PATH', '')}"}
+
+            def clip(*arguments: str, verrou: bool = False) -> bytes:
+                return self._lancer([node, cli, "timeline", *arguments], cwd=travail, env=env, verrou=verrou)
+
+            clip("new", "--width", str(composition["width"]), "--height", str(composition["height"]),
+                 "--fps", str(composition["fps"]))
+            # `add-media` enregistre le média (session.json) et donne son identifiant.
+            ids = {source: json.loads(clip("add-media", str(chemin)))["mediaId"]
+                   for source, chemin in fichiers.items()}
+            chemin_composition = travail / "composition.json"
+            base = json.loads(chemin_composition.read_text("utf-8"))
+            for element in composition["tracks"][0]["clips"]:
+                element["mediaId"] = ids[element.pop("source_id")]
+            chemin_composition.write_text(json.dumps({**base, **composition}, ensure_ascii=False), "utf-8")
+            provisoire = travail / "export.mp4"
+            clip("export", str(provisoire), verrou=True)
+            if not provisoire.is_file() or not provisoire.stat().st_size:
+                raise ErreurMoteur("MakeMyClip n'a produit aucun fichier")
+            sortie.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(provisoire, sortie)
+        return sortie
+
+
+def mots_de_whisper(brut: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Mots de la sortie `-oj -ml 1 -sow` ; la ponctuation seule rejoint le mot d'avant."""
+    mots: list[dict[str, Any]] = []
+    for segment in brut.get("transcription") or []:
+        texte = str(segment.get("text", "")).strip()
+        debut, fin = segment["offsets"]["from"], segment["offsets"]["to"]
+        if not texte or re.fullmatch(r"\[.*\]|\(.*\)|\*.*\*|♪+", texte):
+            continue  # annotations (« [Musique] ») : ce ne sont pas des mots
+        if not re.search(r"\w", texte):
+            if mots:
+                mots[-1]["texte"] += texte if texte in ".,…" else f" {texte}"
+            continue
+        mots.append({"texte": texte, "debut_ms": debut, "fin_ms": max(fin, debut + audio.PAS_MS)})
+    return mots
+
+
+def traduire(document: Mapping[str, Any], ratio: str,
+             cadrage: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
+    """Document validé → composition MakeMyClip (le média est encore désigné par `source_id`).
+
+    Lève :class:`InvalidRequest` pour tout ce qui ne serait pas rendu fidèlement.
+    """
+    assert_valid_edit_document(document)
+    if ratio not in RATIOS:
+        raise InvalidRequest(f"ratio {ratio!r} non pris en charge (attendus : {', '.join(RATIOS)})")
+    pistes: dict[str, list[Mapping[str, Any]]] = {}
+    for piste in document["tracks"]:
+        pistes.setdefault(piste["kind"], []).append(piste)
+    if len(pistes.get("video", [])) != 1:
+        raise InvalidRequest("il faut exactement une piste vidéo")
+    if document.get("transitions"):
+        raise InvalidRequest("les transitions ne sont pas prises en charge")
+    if any(p.get("elements") for p in pistes.get("overlay", [])):
+        raise InvalidRequest("les incrustations (overlay) ne sont pas prises en charge")
+    melange = document.get("audio") or {}
+    if melange.get("music_bed"):
+        raise InvalidRequest("la musique de fond n'est pas prise en charge")
+
+    def actifs(piste: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+        return sorted((c for c in piste.get("clips") or [] if c.get("enabled", True)),
+                      key=lambda c: c.get("start_ms", 0))
+
+    plans = actifs(pistes["video"][0])
+    if not plans:
+        raise InvalidRequest("aucun plan vidéo à rendre")
+    attendu = 0
+    for plan in plans:
+        if plan.get("speed", 1.0) != 1.0:
+            raise InvalidRequest(f"clip {plan['id']} : les changements de vitesse ne sont pas pris en charge")
+        debut = plan.get("start_ms", 0)
+        if debut != attendu:
+            nature = "trou" if debut > attendu else "chevauchement"
+            raise InvalidRequest(f"{nature} avant le clip {plan['id']} : début à {debut} ms, attendu {attendu} ms")
+        attendu += plan["out_ms"] - plan["in_ms"]
+    if attendu != document["duration_ms"]:
+        raise InvalidRequest(f"trou en fin de montage : les plans durent {attendu} ms, "
+                             f"le document {document['duration_ms']} ms")
+
+    # Une piste audio n'est acceptée que comme miroir des plans : son son est celui du plan.
+    def place(c: Mapping[str, Any]) -> tuple[Any, ...]:
+        return c["source_id"], c["in_ms"], c["out_ms"], c.get("start_ms", 0)
+
+    reglages = {e["clip_id"]: e for e in melange.get("mix") or []}
+    par_place = {place(p): reglages.get(p["id"], {}) for p in plans}
+    for son in (c for piste in pistes.get("audio", []) for c in actifs(piste)):
+        if place(son) not in par_place:
+            raise InvalidRequest(f"clip audio {son['id']} : un son décalé de son image n'est pas pris en charge")
+        if son["id"] in reglages:
+            par_place[place(son)] = reglages[son["id"]]
+
+    largeur, hauteur = RATIOS[ratio]
+    cadrage = dict(cadrage or {})
+    fit = cadrage.get("fit") or ("cover" if hauteur > largeur else "contain")
+    x, y = cadrage.get("x", 0.5), cadrage.get("y", 0.5)
+    if fit not in _FIT or not all(isinstance(v, (int, float)) and 0 <= v <= 1 for v in (x, y)):
+        raise InvalidRequest(f"cadrage invalide : fit parmi {_FIT}, x et y entre 0 et 1")
+
+    clips = []
+    for rang, plan in enumerate(plans, 1):
+        element: dict[str, Any] = {
+            "kind": "media", "id": f"clip_{rang:08x}", "source_id": plan["source_id"],
+            "startSec": plan.get("start_ms", 0) / 1000, "sourceInSec": plan["in_ms"] / 1000,
+            "sourceOutSec": plan["out_ms"] / 1000, "effects": _effets(par_place[place(plan)]),
+        }
+        if (x, y) != (0.5, 0.5):
+            element["transform"] = {"x": x, "y": y}
+        clips.append(element)
+
+    pistes_rendu = [{"id": "v0", "kind": "video", "muted": False, "transitions": [], "clips": clips}]
+    textes = []
+    if (document.get("subtitles") or {}).get("burn_in", True):
+        langue = (document.get("subtitles") or {}).get("primary")
+        for piste in pistes.get("subtitle", []):
+            if langue and piste.get("language") not in (None, langue):
+                continue
+            for cue in piste.get("cues") or []:
+                textes += _sous_titre(cue, largeur, hauteur, len(textes))
+    if textes:
+        pistes_rendu.append({"id": "captions", "kind": "video", "muted": False, "transitions": [], "clips": textes})
+
+    cible = melange.get("loudness_lufs")
+    return {"width": largeur, "height": hauteur, "fps": document["timebase"]["fps"], "fit": fit,
+            "loudness": {"targetLufs": -14 if cible is None else cible}, "tracks": pistes_rendu}
+
+
+def _effets(reglage: Mapping[str, Any]) -> list[dict[str, Any]]:
+    effets: list[dict[str, Any]] = []
+    gain = 0.0 if reglage.get("muted") else 10 ** (reglage.get("gain_db", 0.0) / 20)
+    while gain > 2:  # un effet MakeMyClip est borné à x2 (+6 dB) : on les empile
+        effets.append({"type": "volume", "gain": 2})
+        gain /= 2
+    if abs(gain - 1) > 1e-9:
+        effets.append({"type": "volume", "gain": round(gain, 6)})
+    for champ, nom in (("fade_in_ms", "fadeIn"), ("fade_out_ms", "fadeOut")):
+        if reglage.get(champ):
+            effets.append({"type": nom, "durationSec": reglage[champ] / 1000})
+    return effets
+
+
+def _largeur_em(texte: str) -> float:
+    """Largeur estimée en cadratins (Arial gras), volontairement un peu large."""
+    return sum(0.3 if c in " .,;:!|'’iIjl" else 0.95 if c in "mwMW@%—" else 0.75 if c.isupper() else 0.62
+               for c in texte)
+
+
+def _lignes(texte: str, maximum_em: float) -> list[str]:
+    lignes: list[str] = []
+    for mot in texte.split():
+        if lignes and _largeur_em(f"{lignes[-1]} {mot}") <= maximum_em:
+            lignes[-1] += f" {mot}"
+        else:
+            lignes.append(mot)
+    return lignes
+
+
+def _sous_titre(cue: Mapping[str, Any], largeur: int, hauteur: int, deja: int) -> list[dict[str, Any]]:
+    """Un clip texte par ligne (chacune centrée), aux temps exacts du sous-titre."""
+    corps, marge, base = _SOUS_TITRES_VERTICAL if hauteur > largeur else _SOUS_TITRES_HORIZONTAL
+    taille = plancher = round(hauteur * corps)
+    plancher = round(plancher * 0.6)
+    utile = largeur * (1 - 2 * marge)
+    while True:  # un sous-titre long rapetisse plutôt que de déborder
+        lignes = _lignes(cue["text"], utile / taille)
+        if len(lignes) <= _LIGNES_MAX and all(_largeur_em(l) * taille <= utile for l in lignes):
+            break
+        if taille <= plancher:
+            raise InvalidRequest(f"sous-titre {cue['index']} trop long pour tenir à l'écran")
+        taille = max(plancher, taille - 2)
+    return [{
+        "kind": "text", "id": f"clip_t{deja + n:07x}", "startSec": cue["in_ms"] / 1000,
+        "durationSec": (cue["out_ms"] - cue["in_ms"]) / 1000, "effects": [], "text": ligne,
+        "style": {"fontSize": taille, "color": "white", "background": "black@0.6", "padding": round(taille * 0.18),
+                  "anchor": "bottom-center", **_POLICE,
+                  "baselineY": round(hauteur * base - (len(lignes) - 1 - n) * taille * 1.45)},
+    } for n, ligne in enumerate(lignes)]
+
+
+def _verifier_medias(document: Mapping[str, Any], medias: Mapping[str, Path],
+                     composition: Mapping[str, Any]) -> dict[str, Path]:
+    """Chaque source utilisée a un fichier dont l'empreinte est celle du document."""
+    empreintes = {s["id"]: s["sha256"] for s in document["sources"]}
+    fichiers: dict[str, Path] = {}
+    for source in dict.fromkeys(c["source_id"] for c in composition["tracks"][0]["clips"]):
+        chemin = Path(medias[source]).resolve() if source in medias else None
+        if chemin is None or not chemin.is_file():
+            raise InvalidRequest(f"aucun fichier pour la source {source}")
+        with chemin.open("rb") as flux:
+            if hashlib.file_digest(flux, "sha256").hexdigest() != empreintes[source]:
+                raise InvalidRequest(f"source {source} : le fichier {chemin.name} ne correspond pas à l'empreinte")
+        fichiers[source] = chemin
+    return fichiers
