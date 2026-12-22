@@ -91,6 +91,7 @@ class TestIsolation(unittest.TestCase):
             "approval.decide": {"production_id": production, "edit_version_id": version, "decision": "approved"},
             "publication.enqueue": {**CHARGE["publication"], "production_id": production, "edit_version_id": version},
             "publication.publish": {"production_id": production, "publication_id": refs["publication_id"]},
+            "publication.debloquer": {"production_id": production, "publication_id": refs["publication_id"]},
         }
 
     def refuse(self, resultat, avant, motif):

@@ -49,9 +49,10 @@ inattendu ou un type incorrect est refusé avant toute exécution.
   de la délégation, des `scopes` du jeton et du rôle **courant** du délégant.
   Une délégation absente, étrangère, expirée ou révoquée est refusée.
 * **Réservé aux humains**, jamais délégable : `approval.decide`,
-  `publication.publish`, `delegation.grant`, `delegation.revoke` et la
-  transition vers `approved` ou `published`. Un agent peut préparer une
-  publication (`publication.enqueue`), pas la diffuser.
+  `delegation.grant`, `delegation.revoke`, `workspace.settings`,
+  `publication.debloquer` et la transition vers `approved` ou `published`.
+* **`publication.publish`** : délégable. Un agent est refusé quand le workspace
+  est en `approbation_publication: obligatoire`.
 
 Une nouvelle commande de décision doit porter `human_only=True` dans
 `COMMAND_SPECS`.
@@ -96,8 +97,16 @@ workspace.
 `production.transition` vers `approved` ou `published` exige une approbation
 humaine en vigueur sur la version courante de chaque séquence. La **dernière**
 décision l'emporte : un `rejected` ou un `changes_requested` annule
-l'approbation précédente, y compris pour `publication.publish`. Celle-ci refuse
-aussi une publication dont la version n'est plus la version courante.
+l'approbation précédente, et bloque `publication.publish` quel que soit le
+réglage. Celle-ci refuse aussi une publication dont la version n'est plus la
+version courante.
+
+Réglage `approbation_publication` du workspace (décision de Paul du 23/12/2026) :
+
+| Valeur | Publication |
+|---|---|
+| `facultative` (défaut) | version courante, production en `edit`, `review` ou `approved` ; l'audit note `sans_approbation` |
+| `obligatoire` | production `approved`, et `approval.decide` avec `publication_id` : version, SHA-256 de l'export, cible, texte, date, mode |
 
 ---
 
@@ -143,9 +152,11 @@ prochain numéro de version de la séquence) ; sinon `ConflictError`.
 | `task.complete` | `task_id`, `state?`, `output_refs?`, `error?` | termine la tâche | `task_id`, `state` |
 | `edit.version.commit` | `production_id`, `document`, `edit_sequence_id?` | dépose une `EditVersion` immuable (production en étape `edit`) | `edit_version_id`, `edit_sequence_id`, `version`, `digest` |
 | `review.comment.add` | `production_id`, `edit_version_id`, `body`, `anchor?` | ajoute une remarque de revue | `review_comment_id`, `state` |
-| `approval.decide` | `production_id`, `edit_version_id`, `decision`, `reason?` | enregistre la décision humaine | `approval_id`, `decision` |
-| `publication.enqueue` | `production_id`, `edit_version_id`, `target`, `caption?` | prépare la diffusion | `publication_id`, `state` |
-| `publication.publish` | `production_id`, `publication_id`, `external_post_id?` | diffuse et clôture le cycle (approbation exigée) | `publication_id`, `state`, `external_post_id` |
+| `approval.decide` | `production_id`, `edit_version_id`, `decision`, `reason?`, `publication_id?` | enregistre la décision humaine | `approval_id` |
+| `publication.enqueue` | `production_id`, `edit_version_id`, `target`, `caption?`, `export_sha256?`, `date?`, `mode?` (`draft` par défaut) | prépare la diffusion | `publication_id` |
+| `publication.publish` | `production_id`, `publication_id`, `edit_version_id?` | met en file ; l'envoi est fait par le livreur | `publication_id`, `state`, `sans_approbation` |
+| `publication.debloquer` | `production_id`, `publication_id` | un humain atteste qu'un envoi `uncertain` (ou `sending` depuis plus de 15 min) n'a rien créé | `publication_id`, `state` |
+| `workspace.settings` | `approbation_publication` | règle l'approbation (`owner`) | `workspace_id`, `approbation_publication` |
 
 `edit.version.commit` crée la séquence « séquence principale » de la
 production si aucune n'est fournie ; `expected_version` permet d'exiger un
@@ -215,7 +226,7 @@ review.comment.add         → cmt_…
 approval.decide            → appr_… (approved)
 production.transition      → approved
 publication.enqueue        → pub_…             (draft)
-publication.publish        → published          (external_post_id)
+publication.publish        → queued             (envoi par le livreur)
 ```
 
 Chaque ligne est une commande : rejouer l'ensemble avec les mêmes clés

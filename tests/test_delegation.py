@@ -42,6 +42,12 @@ class Base(unittest.TestCase):
         self.compteur = 0
         self.production = self.ok("alice", "production.create", CHARGE["production"])["production_id"]
 
+    def imposer_approbation(self):
+        """Réglage ``approbation_publication = obligatoire`` (défaut : facultative)."""
+        self.state.put("Workspace", make_entity(
+            "Workspace", id=self.espace, name="atelier", slug="atelier", created_at=utcnow_iso(),
+            approbation_publication="obligatoire"))
+
     def membre(self, espace, sujet, role):
         membre = make_entity("Membership", id=new_id("Membership"), workspace_id=espace,
                              subject=sujet, role=role, created_at=utcnow_iso())
@@ -222,10 +228,11 @@ class TestDecisionHumaine(Base):
             "agent": "autre@agent", "permissions": ["task.enqueue"], "expires_at": iso(DEBUT + 60)})
 
     def test_un_agent_ne_publie_pas_meme_apres_approbation_humaine(self):
+        self.imposer_approbation()
         publication = self.ok("alice", "publication.enqueue", {
             **CHARGE["publication"], "production_id": self.production,
             "edit_version_id": self.version})["publication_id"]
-        self.ok("carol", "approval.decide", self.approbation)
+        self.ok("carol", "approval.decide", {**self.approbation, "publication_id": publication})
         self.ok("alice", "production.transition", {"production_id": self.production, "to_stage": "approved"})
         # Délégation forgée directement en base : la règle ne dépend pas de l'octroi.
         forgee = make_entity("Delegation", id=new_id("Delegation"), workspace_id=self.espace,

@@ -30,8 +30,9 @@ est une étape de POC : la cible est RS256 avec les clés JWKS d'Authentik
 (`kid`) et un secret distinct de celui des agents. Un jeton
 d'agent **ne peut jamais** approuver une publication : `HumanPrincipal` et
 `AgentPrincipal` sont distincts et la conversion d'un agent en humain est
-refusée. C'est la garantie centrale du POC (« aucune publication sociale sans
-approbation humaine explicite »).
+refusée. L'approbation n'est exigée pour publier que si le workspace est réglé
+sur `approbation_publication: obligatoire` (décision de Paul du 23/12/2026,
+[publication Postiz](publication-postiz.md)).
 
 Les groupes OIDC portent les droits : `identity.groups_to_roles` déduit le
 rôle d'un workspace à partir d'un dictionnaire groupe → rôle.
