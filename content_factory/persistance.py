@@ -42,8 +42,15 @@ def _json(valeur: Any) -> str:
 
 
 def creer_prive(chemin: Path | str) -> None:
-    """Crée le fichier s'il manque, lisible et modifiable par son seul propriétaire."""
-    os.close(os.open(chemin, os.O_WRONLY | os.O_CREAT, 0o600))
+    """Crée le fichier s'il manque, lisible et modifiable par son seul propriétaire.
+
+    Un fichier existant n'est jamais ouvert : fermer un descripteur d'une base SQLite
+    libère les verrous POSIX de tout le processus, et la base peut se corrompre.
+    """
+    try:
+        os.close(os.open(chemin, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except FileExistsError:
+        pass
     os.chmod(chemin, 0o600)
 
 
@@ -63,6 +70,12 @@ class Base:
             fcntl.flock(verrou, fcntl.LOCK_EX)
             self._connexion.execute("pragma journal_mode=wal")
             self._connexion.executescript(_TABLES)
+        # Ceux qui existaient déjà avec d'autres droits : par le chemin, sans les ouvrir.
+        for annexe in (f"{chemin}-wal", f"{chemin}-shm"):
+            try:
+                os.chmod(annexe, 0o600)
+            except FileNotFoundError:
+                pass
 
     def lire(self, requete: str, *valeurs: Any) -> list[tuple]:
         with self._verrou:

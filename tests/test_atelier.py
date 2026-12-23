@@ -3,6 +3,8 @@ import multiprocessing
 import os
 import shutil
 import sqlite3
+import subprocess
+import sys
 import stat
 import tempfile
 import time
@@ -371,6 +373,22 @@ class Relecture(Cas):
         racine = self.tmp / "racine"
         ouverts = [str(f) for f in [racine, *racine.rglob("*")] if stat.S_IMODE(f.stat().st_mode) & 0o077]
         self.assertEqual(ouverts, [])
+
+    def test_ouvrir_un_second_atelier_garde_les_verrous(self):
+        base = self.tmp / "racine" / "atelier.sqlite3"
+        self.atelier(humain("alice"))  # même processus, même base
+        # La connexion WAL tient un verrou partagé : un autre processus ne doit pas pouvoir le prendre.
+        sonde_verrou = ("import fcntl, os, sys\n"
+                        "fd = os.open(sys.argv[1], os.O_RDWR)\n"
+                        "try:\n"
+                        "    fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 510, 0x40000002)\n"
+                        "except OSError:\n"
+                        "    print('tenu')\n"
+                        "else:\n"
+                        "    print('perdu')\n")
+        resultat = subprocess.run([sys.executable, "-c", sonde_verrou, str(base)],
+                                  capture_output=True, text=True, check=True)
+        self.assertEqual(resultat.stdout.strip(), "tenu")
 
     def test_message_borne(self):
         production = self.monte()
