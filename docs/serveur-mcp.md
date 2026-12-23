@@ -87,3 +87,12 @@ panne (moteur, bogue) va sur la sortie d'erreur du serveur.
 - Pas d'annulation d'un travail lancé.
 - `publier` exige que la clé Postiz soit visible du serveur MCP, pas seulement du livreur.
 - Transport stdio seulement.
+
+## Essais
+
+- Tests (`tests/test_mcp_serveur.py`) : vrai client du SDK, serveur en sous-processus, moteur
+  factice. Ignorés sans l'extra `mcp`.
+- Le 23/12/2026, avec le vrai moteur, sur un extrait de 21 s : créer, importer, monter, lire,
+  corriger, exporter en 16:9 (19 s). Aucun appel n'a dépassé 45 s : la réponse `en_cours`
+  n'est essayée qu'avec le moteur factice.
+- Non essayé : clients Claude, Hermes ou Rakazo ; Postiz réel.
