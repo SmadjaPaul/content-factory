@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -22,13 +23,14 @@ import unicodedata
 import wave
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Optional
+from typing import Any, Iterator, Mapping, Optional, Sequence
 
 from ..correction import GAIN_MAX_DB, GAIN_MIN_DB
 from ..edit import assert_valid_edit_document
 from ..errors import ContentFactoryError, DependencyMissing, InvalidRequest
 from ..hyperframes import RATIOS
 from . import audio
+from .aligneur import Aligneur, FuseAlign, appliquer
 from .base import ErreurMoteur
 
 #: Placement des sous-titres par hauteur d'image : (corps, marge latérale, ligne de
@@ -44,6 +46,7 @@ _OCTETS_PAR_PIXEL = 0.15  # mesuré : ~0,11 par intermédiaire sans perte (1,9 G
 MODELE_WHISPER = "ggml-large-v3-turbo-q5_0.bin"
 _POLICE = {"fontFamily": "Arial", "fontWeight": 700}
 _FIT = ("contain", "cover", "blur")
+_journal = logging.getLogger(__name__)
 _BIDI = {0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)}
 
 
@@ -63,7 +66,6 @@ def _publier(source: Path, sortie: Path) -> None:
     os.close(descripteur)
     try:
         shutil.move(source, nom)  # copie si le dossier de travail est sur un autre disque
-        os.chmod(nom, 0o644)
         os.replace(nom, sortie)
     finally:
         Path(nom).unlink(missing_ok=True)
@@ -94,6 +96,8 @@ class MakeMyClip:
     def __init__(self, environnement: Optional[Mapping[str, str]] = None, *, delai_s: float = 3600) -> None:
         self.env = dict(os.environ if environnement is None else environnement)
         self.delai_s = delai_s
+        #: Origine des dates de la dernière transcription : ``{"dates", "raison"?}``.
+        self.datage: dict[str, str] = {"dates": "whisper"}
 
     # --- Outils ------------------------------------------------------------
 
@@ -182,6 +186,7 @@ class MakeMyClip:
         pcm = self._pcm(media, "-", "-f", "s16le")
         niveaux = audio.energies(pcm)
         morceaux = audio.troncons(niveaux)
+        self.datage = {"dates": "whisper"}
         if not morceaux:
             return []
         par_ms = audio.FREQUENCE // 1000 * 2  # octets
@@ -204,8 +209,42 @@ class MakeMyClip:
                     depart = min(debut + mot["debut_ms"], fin - audio.PAS_MS)
                     mots.append({"texte": mot["texte"], "debut_ms": depart,
                                  "fin_ms": max(depart + audio.PAS_MS, min(debut + mot["fin_ms"], fin))})
-        return [{"id": i, "source_id": source_id, **mot}
-                for i, mot in enumerate(audio.recaler(mots, niveaux), premier_id)]
+        mots = self._aligner(pcm, audio.recaler(mots, niveaux), dossier, niveaux)
+        return [{"id": i, "source_id": source_id, **mot} for i, mot in enumerate(mots, premier_id)]
+
+    def _aligneur(self) -> Optional[Aligneur]:
+        """FuseAlign s'il est désigné ; `None` (dates Whisper) sans rien dire s'il ne l'est pas."""
+        if not (self.env.get("CF_FUSEALIGN") or self.env.get("CF_FUSEALIGN_MODELE")):
+            return None
+        return FuseAlign(self._outil("CF_FUSEALIGN", "fusealign-cli"), self._fichier("CF_FUSEALIGN_MODELE"),
+                         self._lancer)
+
+    def _aligner(self, pcm: bytes, mots: list[dict[str, Any]], dossier: Path,
+                 niveaux: Sequence[float] = ()) -> list[dict[str, Any]]:
+        """Dates revues par l'aligneur, sinon dates Whisper ; `datage` dit lesquelles et pourquoi."""
+        self.datage = {"dates": "whisper"}
+        if not mots:
+            return mots
+        try:
+            aligneur = self._aligneur()
+            if aligneur is None:
+                self.datage["raison"] = "aucun aligneur configuré (CF_FUSEALIGN, CF_FUSEALIGN_MODELE)"
+                return mots
+            with self._jetable(dossier, "alignement-") as travail:
+                son = travail / "source.wav"
+                with wave.open(str(son), "wb") as fichier:
+                    fichier.setparams((1, 2, audio.FREQUENCE, 0, "NONE", ""))
+                    fichier.writeframes(pcm)
+                places = aligneur.placer(son, mots, travail)
+            silences = audio.silences(niveaux, 200) if niveaux else []
+            dates = appliquer(mots, places, len(pcm) // 2 * 1000 // audio.FREQUENCE, silences)
+        except (DependencyMissing, ErreurMoteur) as echec:
+            _journal.warning("alignement impossible, dates Whisper conservées : %s", echec)
+            self.datage["raison"] = ("aligneur introuvable (CF_FUSEALIGN, CF_FUSEALIGN_MODELE)"
+                                     if isinstance(echec, DependencyMissing) else "l'alignement a échoué")
+            return mots
+        self.datage = {"dates": "fusealign"}
+        return dates
 
     # --- Rendu -------------------------------------------------------------
 
@@ -236,7 +275,10 @@ class MakeMyClip:
 
             provisoire = travail / "export.mp4"
             if len(groupes) == 1:
-                exporter(composition, provisoire)
+                brut = travail / "lot.mp4"
+                exporter(composition, brut)
+                n = _nombre_images(composition, composition["fps"])
+                self._completer(ffmpeg, brut, provisoire, n, composition["fps"], son=True)
             else:
                 self._assembler(ffmpeg, travail, composition, groupes, exporter, provisoire)
             _publier(provisoire, sortie)
@@ -280,8 +322,7 @@ class MakeMyClip:
             for rang, partie in enumerate(groupes):
                 lot, image, pcm = (travail / f"{rang}{suffixe}" for suffixe in (".mp4", ".image.mp4", ".pcm"))
                 exporter(partie, lot)
-                duree = sum(_duree_ms(c) for c in partie["tracks"][0]["clips"])
-                n = round(duree * fps / 1000)
+                n = _nombre_images(partie, fps)
                 images += n
                 echantillons = round(n * _FREQUENCE_SORTIE / fps)
                 # Longueur exacte (l'AAC ajoute une amorce et un reste), et le même
@@ -296,16 +337,7 @@ class MakeMyClip:
                 with pcm.open("rb") as morceau:
                     shutil.copyfileobj(morceau, son)
                 # Image seule : la durée du son décalerait sinon le lot suivant.
-                # MakeMyClip peut rendre une image de moins (recherche dans une source à 29,97 i/s) :
-                # on la comble en répétant la voisine, sans masquer un écart plus grand.
-                rendues = self._images(ffmpeg, lot)
-                if rendues not in (n - 1, n):  # seul écart connu : une image au début
-                    raise ErreurMoteur(f"lot {rang + 1} incomplet : {rendues} images au lieu de {n}")
-                reencodage = ["-vf", f"fps={fps}:start_time=0,tpad=stop_mode=clone:stop_duration=1",
-                              "-frames:v", str(n), *_ENCODAGE_IMAGE]
-                self._lancer([*base, "-i", str(lot), "-map", "0:v:0",
-                              *(["-c", "copy"] if rendues == n else reencodage), str(image)],
-                             verrou=rendues != n)
+                self._completer(ffmpeg, lot, image, n, fps, rang=rang + 1)
                 lot.unlink()
                 pcm.unlink()
                 liste.append(f"file '{image.name}'\n")
@@ -321,6 +353,25 @@ class MakeMyClip:
                       "-movflags", "+faststart", str(destination)], cwd=travail, verrou=True)
         if (rendues := self._images(ffmpeg, destination)) != images:
             raise ErreurMoteur(f"assemblage incomplet : {rendues} images au lieu de {images}")
+
+    def _completer(self, ffmpeg: str, lot: Path, destination: Path, n: int, fps: float, *,
+                   son: bool = False, rang: int = 1) -> None:
+        """Écrit dans `destination` les `n` images attendues d'un export (avec son son si `son`).
+
+        MakeMyClip peut rendre une image de moins (recherche dans une source à 29,97 i/s) : l'image
+        est alors réencodée, la voisine répétée. Tout autre écart est refusé.
+        """
+        rendues = self._images(ffmpeg, lot)
+        if rendues not in (n - 1, n):  # seul écart connu : une image au début
+            raise ErreurMoteur(f"lot {rang} incomplet : {rendues} images au lieu de {n}")
+        if rendues == n and son:
+            os.replace(lot, destination)
+            return
+        reencodage = ["-vf", f"fps={fps}:start_time=0,tpad=stop_mode=clone:stop_duration=1",
+                      "-frames:v", str(n), *_ENCODAGE_IMAGE]
+        pistes = ["-map", "0:v:0", *(["-map", "0:a:0", "-c:a", "copy", "-movflags", "+faststart"] if son else [])]
+        self._lancer([ffmpeg, "-v", "error", "-nostdin", "-y", "-i", str(lot), *pistes,
+                      *(["-c", "copy"] if rendues == n else reencodage), str(destination)], verrou=rendues != n)
 
     def _images(self, ffmpeg: str, media: Path) -> int:
         sonde = self._lancer([str(Path(ffmpeg).with_name("ffprobe")), "-v", "error", "-select_streams", "v:0",
@@ -350,6 +401,10 @@ class MakeMyClip:
 
 def _duree_ms(clip: Mapping[str, Any]) -> int:
     return round((clip["sourceOutSec"] - clip["sourceInSec"]) * 1000)
+
+
+def _nombre_images(composition: Mapping[str, Any], fps: float) -> int:
+    return round(sum(_duree_ms(c) for c in composition["tracks"][0]["clips"]) * fps / 1000)
 
 
 def _troncons_de_plan(clip: Mapping[str, Any], fps: float, duree_max_ms: int) -> list[dict[str, Any]]:

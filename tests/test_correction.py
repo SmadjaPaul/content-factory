@@ -568,6 +568,13 @@ class TestParPhrases(Cas):
         self.assertEqual([9], lu["phrases"][1]["mots_suspects"])
         self.assertTrue(lu["mots"][9]["duree_suspecte"])
 
+    def test_un_mot_douteux_est_signale(self):
+        mots = copy.deepcopy(JEUX)
+        mots[9]["douteux"] = True
+        lu = lire_montage(montage(mots), mots)
+        self.assertEqual([9], lu["phrases"][1]["mots_suspects"])
+        self.assertTrue(lu["mots"][9]["duree_suspecte"])
+
     def test_pas_de_creux_le_mot_conserve_reste_entier(self):
         mots = [{"id": i, "source_id": "cam", "texte": t, "debut_ms": a, "fin_ms": b}
                 for i, (t, a, b) in enumerate((("un", 1010, 1405), ("deux", 1405, 1815), ("trois", 1815, 2230)))]
