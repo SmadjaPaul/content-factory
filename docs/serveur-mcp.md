@@ -61,16 +61,23 @@ Le schéma de `operations` est lu dans `correction.schema`
 - La délégation (existence, agent, espace, expiration, révocation, droits, rôle du délégant)
   est relue à chaque appel.
 - Aucun outil n'approuve, ne délègue, ne règle l'espace ni ne livre une publication.
-- `publier` met seulement en file. Il est refusé si l'espace exige l'approbation, ou si
-  `POSTIZ_URL` et `POSTIZ_API_KEY_<workspace>` manquent au serveur. L'envoi reste fait hors
-  agent ([publication-postiz.md](publication-postiz.md)).
+- `publier` met seulement en file (« en attente du livreur »). Il est refusé si l'espace exige
+  l'approbation ou si la délégation ne le permet pas.
+- **Aucune clé Postiz côté agent.** `POSTIZ_URL` et `POSTIZ_API_KEY_<workspace>` vont au seul
+  livreur (`Atelier.livrer_publications`, hors agent ; [publication-postiz.md](publication-postiz.md)).
+  Le serveur retire toute variable `POSTIZ_*` de son environnement au démarrage, mais ne pas les
+  lui transmettre : l'environnement de départ d'un processus reste lisible par son compte.
 
 ## Travaux longs
 
 Beaucoup de clients coupent un appel après 60 s. `importer`, `monter`, `previsualiser`,
 `exporter` et `preparer_publication` répondent donc au plus tard après 45 s
 (`--attente`) : `{"etat": "en_cours", …}`. Rappeler le même outil avec les mêmes arguments
-donne l'état puis le résultat, sans relancer le travail. Des notifications de progression
+donne l'état puis le résultat, sans relancer le travail.
+
+Si le client ferme le serveur, le même appel avec les mêmes arguments à un nouveau processus
+(même agent) retrouve ce qui est terminé (montage, publication préparée, export) ou refait ce qui
+manque, sans doublon ni version en plus. Des notifications de progression
 sont envoyées pendant l'attente si le client les demande.
 
 ## Erreurs
@@ -80,12 +87,11 @@ panne (moteur, bogue) va sur la sortie d'erreur du serveur.
 
 ## Limites
 
-- Les travaux en cours vivent dans le processus : si le client le ferme, le résultat est
-  perdu. L'outil de rendu déjà lancé continue seul (voir [atelier-local.md](atelier-local.md)) ;
-  rappeler l'outil refait ce qui manque.
+- Un travail en cours s'arrête avec le processus. L'outil de rendu déjà lancé continue seul
+  (voir [atelier-local.md](atelier-local.md)) ; son résultat est jeté.
+- Un import interrompu peut laisser une copie partielle cachée (`originaux/.tmp-*`).
 - Pas d'outil pour lister les fichiers du dépôt : la personne donne le nom du fichier.
 - Pas d'annulation d'un travail lancé.
-- `publier` exige que la clé Postiz soit visible du serveur MCP, pas seulement du livreur.
 - Transport stdio seulement.
 
 ## Essais

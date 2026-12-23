@@ -11,6 +11,7 @@ import argparse
 import copy
 import json
 import logging
+import os
 import re
 import threading
 from concurrent.futures import Future
@@ -24,11 +25,12 @@ from mcp.server.stdio import stdio_server
 
 from . import correction
 from .atelier import PERMISSIONS_AGENT, Atelier
+from .canonical import digest
 from .errors import ContentFactoryError, DependencyMissing, InvalidRequest
 from .hyperframes import RATIOS
 from .identity import AgentPrincipal
 from .moteurs import ErreurMoteur, MakeMyClip
-from .publication import MODES, client_depuis_env
+from .publication import MODES
 from .schema import validate_instance
 
 journal = logging.getLogger("content_factory.mcp")
@@ -116,15 +118,19 @@ def _outils() -> dict[str, tuple[str, dict[str, Any]]]:
                    {"reseau": _TEXTE, "reglages": {"type": "object"}, "date": _TEXTE,
                     "mode": {"type": "string", "enum": list(MODES)}, "ratio": _RATIO})),
         "publier": (
-            "Met en file une publication préparée ; un livreur hors agent l'envoie. Refusé si l'espace "
-            "exige une approbation humaine, si la délégation ne le permet pas ou si Postiz n'est pas "
-            "configuré.",
+            "Met en file une publication préparée ; un livreur hors agent l'envoie plus tard (ce n'est "
+            "pas encore publié). Refusé si l'espace exige une approbation humaine ou si la délégation "
+            "ne le permet pas.",
             _objet({"publication_id": _PUBLICATION})),
         "etat_publication": ("Donne l'état d'une publication.", _objet({"publication_id": _PUBLICATION})),
     }
 
 
 def _executer(atelier: Atelier, nom: str, a: dict[str, Any]) -> dict[str, Any]:
+    # Même agent et mêmes arguments = même demande : après un redémarrage, l'atelier rend le
+    # résultat déjà enregistré au lieu d'un refus ou d'un doublon. L'import et les rendus sont
+    # déjà réutilisés d'après leur empreinte.
+    cle = "mcp:" + digest([atelier.principal.subject, nom, a])
     if nom == "creer_production":
         return atelier.creer_production(a.pop("titre"), **a)
     if nom == "lister_productions":
@@ -132,7 +138,7 @@ def _executer(atelier: Atelier, nom: str, a: dict[str, Any]) -> dict[str, Any]:
     if nom == "importer":
         return atelier.importer(a["production_id"], a["chemin"])
     if nom == "monter":
-        return atelier.monter(a.pop("production_id"), **a)
+        return atelier.monter(a.pop("production_id"), cle=cle, **a)
     if nom == "lire_montage":
         return atelier.lire_montage(a["production_id"], a.get("version"))
     if nom == "corriger":
@@ -155,15 +161,9 @@ def _executer(atelier: Atelier, nom: str, a: dict[str, Any]) -> dict[str, Any]:
         if "reglages" in a:
             cible["settings"] = a["reglages"]
         return atelier.preparer_publication(a["production_id"], a["version"], cible, a["texte"],
-                                            a.get("date"), a.get("mode", "draft"), ratio=a.get("ratio"))
+                                            a.get("date"), a.get("mode", "draft"), ratio=a.get("ratio"), cle=cle)
     if nom == "publier":
-        production_id = atelier.etat_publication(a["publication_id"])["production_id"]
-        atelier._exiger("publication.publish", production_id=production_id,
-                        publication_id=a["publication_id"])  # droits et réglage de l'espace d'abord
-        if client_depuis_env(atelier.workspace_id) is None:
-            raise InvalidRequest("Postiz n'est pas configuré (adresse ou clé absente) : rien n'est mis "
-                                 "en file ni envoyé. La publication reste préparée.")
-        return atelier.publier(a["publication_id"])
+        return {**atelier.publier(a["publication_id"]), "message": "en attente du livreur"}
     return atelier.etat_publication(a["publication_id"])
 
 
@@ -287,6 +287,9 @@ def main(argv: Optional[list[str]] = None, *, moteur: Any = None, sonde: Any = N
     options = lecteur.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="%(name)s %(levelname)s %(message)s")  # stderr
 
+    # Les clés Postiz sont au seul livreur : ce processus et ses outils ne les gardent pas.
+    for variable in [v for v in os.environ if v.upper().startswith("POSTIZ_")]:
+        del os.environ[variable]
     principal = AgentPrincipal(options.agent, scopes=PERMISSIONS_AGENT, delegation_id=options.delegation)
     moteur = moteur or MakeMyClip()
 

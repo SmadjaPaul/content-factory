@@ -96,25 +96,92 @@ class ServeurMcp(Cas):
             publication = await self.ok(appeler, "preparer_publication", production_id=production,
                                         version=3, integration_id="yt-1", texte="Démo")
             identifiant = publication["publication_id"]
-            await self.refus(appeler, "Postiz n'est pas configuré", "publier", publication_id=identifiant)
+            file = await self.ok(appeler, "publier", publication_id=identifiant)
+            self.assertEqual((file["etat"], file["message"]), ("queued", "en attente du livreur"))
+            await self.refus(appeler, "déjà en état", "publier", publication_id=identifiant)
             etat = await self.ok(appeler, "etat_publication", publication_id=identifiant)
-            self.assertEqual(etat["etat"], "draft")
+            self.assertEqual(etat["etat"], "queued")
             revue = await self.ok(appeler, "demander_approbation", production_id=production)
             self.assertEqual(revue["etape"], "review")
 
         self.session(scenario)
 
-    def test_publier_avec_cle_met_en_file_sans_envoyer(self):
-        cle = {"POSTIZ_URL": "https://postiz.invalid/public/v1", f"POSTIZ_API_KEY_{self.ws}": "cle-de-test"}
+    def test_les_cles_postiz_sont_retirees(self):
+        cles = {"POSTIZ_URL": "https://postiz.invalid/public/v1", "POSTIZ_HTTP_HOST": "postiz",
+                "POSTIZ_API_KEY": "secret", f"POSTIZ_API_KEY_{self.ws}": "secret"}
 
         async def scenario(appeler, client):
             production = await self.monte(appeler)
             publication = await self.ok(appeler, "preparer_publication", production_id=production,
                                         version=1, integration_id="yt-1", texte="Démo")
             resultat = await self.ok(appeler, "publier", publication_id=publication["publication_id"])
-            self.assertEqual(resultat["etat"], "queued")
+            self.assertEqual(resultat["message"], "en attente du livreur")
 
-        self.session(scenario, env=cle)
+        self.session(scenario, env=cles)
+        vues = [ligne for ligne in (self.tmp / "appels.txt").read_text().split("\n") if ligne.startswith("postiz=")]
+        self.assertEqual(vues, ["postiz="])
+
+    def tue(self, etape, nom, arguments, production=None):
+        """Un serveur tué (SIGKILL) pendant ``etape`` : l'appel n'aboutit pas."""
+
+        async def scenario(appeler, client):
+            with self.assertRaises(Exception):
+                await appeler(nom, **arguments)
+
+        self.session(scenario, env={"CF_TEST_TUER": etape})
+
+    def test_processus_tue_puis_relance(self):
+        production = self.alice.creer_production("Démo")["production_id"]
+        self.alice.importer(production, "rush.mp4")
+        monter = {"production_id": production}
+        exporter = {"production_id": production, "ratio": "16:9"}
+
+        self.tue("transcrire", "monter", monter)
+        self.assertEqual(self.alice.bus.state.all("EditVersion"), [])
+        self.session(lambda appeler, client: self.ok(appeler, "monter", **monter))
+        self.tue("rendre", "exporter", exporter)
+
+        async def reprise(appeler, client):
+            export = await self.ok(appeler, "exporter", **exporter)
+            self.assertEqual((export["version"], export["reutilise"]), (1, False))
+            self.assertEqual((self.tmp / "racine" / export["fichier"]).read_bytes(), b"MP4 16:9")
+
+        self.session(reprise)
+        etats = sorted(t["state"] for t in self.alice.bus.state.all("Task"))
+        self.assertEqual(etats, ["failed", "succeeded"])
+        self.assertEqual(len(self.alice.bus.state.all("EditVersion")), 1)
+        self.assertEqual(list((self.tmp / "racine").rglob(".tmp-*")), [])
+
+    def test_travail_fini_mais_resultat_perdu(self):
+        """Client parti avant d'avoir lu : un autre processus retrouve le résultat, sans rien refaire."""
+        production = self.alice.creer_production("Démo")["production_id"]
+        self.alice.importer(production, "rush.mp4")
+        appels = [("monter", {"production_id": production}),
+                  ("preparer_publication", {"production_id": production, "version": 1,
+                                            "integration_id": "yt-1", "texte": "Démo"}),
+                  ("exporter", {"production_id": production, "ratio": "16:9"})]
+        for nom, arguments in appels:
+            with self.subTest(nom):
+                async def abandon(appeler, client):
+                    self.assertEqual((await self.ok(appeler, nom, **arguments))["etat"], "en_cours")
+                    await anyio.sleep(1.5)  # le travail finit, personne ne le relit
+
+                self.session(abandon, attente=0, env={"CF_TEST_LENTEUR": "0.3"})
+        transcriptions, rendus = self.appels("transcrire"), self.appels("rendre")
+        publications = self.alice.bus.state.all("Publication")
+        resultats = {}
+
+        async def retrouver(appeler, client):
+            for nom, arguments in appels:
+                resultats[nom] = await self.ok(appeler, nom, **arguments)
+
+        self.session(retrouver)
+        self.assertEqual((self.appels("transcrire"), self.appels("rendre")), (transcriptions, rendus))
+        self.assertEqual(resultats["monter"]["version"], 1)
+        self.assertEqual([p["id"] for p in publications], [resultats["preparer_publication"]["publication_id"]])
+        self.assertEqual(len(self.alice.bus.state.all("Publication")), 1)
+        self.assertEqual(len(self.alice.bus.state.all("EditVersion")), 1)
+        self.assertTrue(resultats["exporter"]["reutilise"])
 
     def test_approbation_obligatoire_et_impossible(self):
         resultat = self.alice.bus.execute(self.alice._enveloppe(
