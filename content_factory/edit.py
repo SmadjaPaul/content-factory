@@ -45,6 +45,12 @@ def _frame_aligned(value: Any, fps: float) -> bool:
     return (value * fps) % 1000 == 0
 
 
+def _pause(clip: Mapping[str, Any]) -> int:
+    """Pause avant le clip ; une valeur mal typée est signalée ailleurs et ne compte pas ici."""
+    valeur = clip.get("pause_avant_ms", 0)
+    return valeur if isinstance(valeur, int) else 0
+
+
 def _clip_length(clip: Mapping[str, Any]) -> int:
     """Durée du clip sur la timeline (prise en compte de la vitesse)."""
     try:
@@ -173,7 +179,7 @@ def _validate_clips(
         vitesse = clip.get("speed")
         if vitesse is not None and (not isinstance(vitesse, (int, float)) or isinstance(vitesse, bool) or vitesse <= 0):
             erreurs.append(f"{prefixe}speed doit être un nombre > 0")
-        for champ in ("in_ms", "out_ms", "start_ms"):
+        for champ in ("in_ms", "out_ms", "start_ms", "pause_avant_ms"):
             if champ in clip and not _frame_aligned(clip.get(champ), fps):
                 erreurs.append(f"{prefixe}{champ}={clip.get(champ)} non aligné ({fps} fps)")
         source = sources.get(clip.get("source_id"))
@@ -203,9 +209,14 @@ def _validate_overlaps(
 ) -> list[str]:
     erreurs: list[str] = []
     tries = sorted(clips, key=lambda clip: clip.get("start_ms", 0))
+    if tries and _pause(tries[0]) > tries[0].get("start_ms", 0):
+        erreurs.append(f"piste {piste}: la pause avant {tries[0].get('id')} commence avant le montage")
     for precedent, suivant in zip(tries, tries[1:]):
         fin = precedent.get("start_ms", 0) + _clip_length(precedent)
         chevauchement = fin - suivant.get("start_ms", 0)
+        pause = _pause(suivant)
+        if pause and pause > -chevauchement:
+            erreurs.append(f"piste {piste}: la pause avant {suivant.get('id')} ({pause} ms) déborde sur {precedent.get('id')}")
         if chevauchement <= 0:
             continue
         transition = transitions.get((precedent.get("id"), suivant.get("id")))

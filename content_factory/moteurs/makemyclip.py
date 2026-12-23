@@ -268,6 +268,9 @@ class MakeMyClip:
             env = {**self.env, "MAKEMYCLIP_FFMPEG_PATH": ffmpeg,
                    "PATH": f"{Path(ffmpeg).parent}{os.pathsep}{self.env.get('PATH', '')}"}
 
+            fichiers = {**fichiers, **self._figer(ffmpeg, travail, composition, fichiers)}
+            groupes = lots(composition)
+
             def exporter(partie: dict[str, Any], destination: Path) -> None:
                 """Un projet MakeMyClip jetable : ses fichiers intermédiaires partent avec lui."""
                 with self._jetable(travail, "lot-") as projet:
@@ -283,6 +286,48 @@ class MakeMyClip:
                 self._assembler(ffmpeg, travail, composition, groupes, exporter, provisoire)
             _publier(provisoire, sortie)
         return sortie
+
+    def _figer(self, ffmpeg: str, travail: Path, composition: Mapping[str, Any],
+               fichiers: Mapping[str, Path]) -> dict[str, Path]:
+        """Un petit média par pause : première image du plan suivant, fond sonore de la pièce.
+
+        Le fond est un silence mesuré de la même source, le plus proche du plan, répété ;
+        sans silence mesuré, la pause est muette.
+        """
+        fps, silences, prepares = composition["fps"], {}, {}
+        for clip in composition["tracks"][0]["clips"]:
+            if not clip.pop("pause", False):
+                continue
+            source, instant, duree = clip["source_id"], clip["sourceInSec"], _duree_ms(clip)
+            if source not in silences:  # une source sans piste son donne une pause muette
+                silences[source] = ([(s["debut_ms"], s["fin_ms"]) for s in self.pauses(fichiers[source])]
+                                    if self._a_du_son(ffmpeg, fichiers[source]) else [])
+            fond = _fond(silences[source], round(instant * 1000))
+            echantillons = round(duree * _FREQUENCE_SORTIE / 1000)
+            if fond:
+                entree = ["-ss", f"{fond[0] / 1000:.3f}", "-t", f"{(fond[1] - fond[0]) / 1000:.3f}",
+                          "-i", str(fichiers[source])]
+                son = (f"[1:a:0]aresample={_FREQUENCE_SORTIE},aformat=channel_layouts=stereo,"
+                       f"aloop=loop=-1:size={(fond[1] - fond[0]) * _FREQUENCE_SORTIE // 1000},")
+            else:
+                entree, son = [], f"anullsrc=r={_FREQUENCE_SORTIE}:cl=stereo,"
+            nom = f"pause-{len(prepares)}"
+            fichier = travail / f"{nom}.mp4"
+            graphe = (f"[0:v:0]trim=end_frame=1,scale=trunc(iw/2)*2:trunc(ih/2)*2,"  # yuv420p : côtés pairs
+                      f"tpad=stop_mode=clone:stop_duration={duree / 1000:.3f},fps={fps}[v];"
+                      f"{son}atrim=end_sample={echantillons}[a]")
+            self._lancer([ffmpeg, "-v", "error", "-nostdin", "-y", "-ss", f"{instant:.3f}",
+                          "-i", str(fichiers[source]), *entree, "-filter_complex", graphe,
+                          "-map", "[v]", "-map", "[a]", "-frames:v", str(round(duree * fps / 1000)),
+                          "-c:v", "libx264", "-preset", "fast", "-crf", "12", "-pix_fmt", "yuv420p",
+                          "-c:a", "aac", "-b:a", "192k", str(fichier)], verrou=True)
+            clip.update(source_id=nom, sourceInSec=0.0, sourceOutSec=duree / 1000)
+            prepares[nom] = fichier
+        return prepares
+
+    def _a_du_son(self, ffmpeg: str, media: Path) -> bool:
+        return bool(self._lancer([str(Path(ffmpeg).with_name("ffprobe")), "-v", "error", "-select_streams", "a",
+                                  "-show_entries", "stream=index", "-of", "csv=p=0", str(media)]).strip())
 
     def _exporter(self, outil: list[str], env: Mapping[str, str], projet: Path, composition: Mapping[str, Any],
                   fichiers: Mapping[str, Path], destination: Path) -> None:
@@ -397,6 +442,12 @@ class MakeMyClip:
         return ["-af", f"{reglage}:measured_I={min(m['input_i'], 0)}:measured_TP={min(m['input_tp'], 99)}"
                        f":measured_LRA={m['input_lra']}:measured_thresh={min(m['input_thresh'], 0)}"
                        f":offset={m['target_offset']}:linear={'false' if fort else 'true'}"]
+
+
+def _fond(silences: Sequence[tuple[int, int]], instant_ms: int) -> Optional[tuple[int, int]]:
+    """Le silence mesuré le plus proche de `instant_ms`, rogné de 20 ms (1 s au plus)."""
+    rognes = [(a + 20, min(b - 20, a + 1020)) for a, b in silences if b - a >= 140]
+    return min(rognes, key=lambda s: max(s[0] - instant_ms, instant_ms - s[1], 0), default=None)
 
 
 def _duree_ms(clip: Mapping[str, Any]) -> int:
@@ -541,6 +592,7 @@ def _composition(document: Mapping[str, Any], ratio: str, cadrage: Optional[Mapp
         if plan.get("speed", 1.0) != 1.0:
             raise InvalidRequest(f"clip {plan['id']} : les changements de vitesse ne sont pas pris en charge")
         debut = plan.get("start_ms", 0)
+        attendu += plan.get("pause_avant_ms", 0)
         if debut != attendu:
             nature = "trou" if debut > attendu else "chevauchement"
             raise InvalidRequest(f"{nature} avant le clip {plan['id']} : début à {debut} ms, attendu {attendu} ms")
@@ -585,6 +637,11 @@ def _composition(document: Mapping[str, Any], ratio: str, cadrage: Optional[Mapp
             raise InvalidRequest(f"clip {plan['id']} : cadrage x et y entre 0 et 1 attendus")
         if fit == "cover" and (px, py) != (0.5, 0.5):
             element["transform"] = {"x": px, "y": py}
+        if pause := plan.get("pause_avant_ms", 0):  # fichier préparé par `rendre` : voir `_figer`
+            clips.append({**element, "id": f"pause_{rang:08x}", "pause": True,
+                          "startSec": (plan["start_ms"] - pause) / 1000,
+                          "sourceOutSec": (plan["in_ms"] + pause) / 1000,
+                          "effects": [e for e in element["effects"] if e["type"] not in ("fadeIn", "fadeOut")]})
         clips.append(element)
 
     pistes_rendu = [{"id": "v0", "kind": "video", "muted": False, "transitions": [], "clips": clips}]
