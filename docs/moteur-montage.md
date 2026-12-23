@@ -40,6 +40,10 @@ libre est vérifié avant de commencer.
 Un plan de plus de 60 s est découpé en tronçons contigus alignés sur l'image, sans fondu entre eux.
 La sortie est écrite d'un seul coup : entière ou absente. `loudness_lufs` : de -30 à -9.
 
+Mesures (M1) : plan unique de 2 min 30 en 16:9 → 3750 images, son continu aux deux jonctions
+(décalage 0 ms), pic du dossier de travail 102 Mo ; 10 plans en 9:16 → 490 images, pic 146 Mo.
+Une source à 29,97 i/s peut donner un lot amputé d'une image : elle est répétée avant l'assemblage.
+
 Mesure (M1, 10 plans, 19,6 s, 1920×1080) : temps d’export sous le verrou 18,0 s d’un seul tenant,
 13,5 s par lots ; pic disque 261 Mo contre 126 Mo. Mêmes 490 images et 940 800 échantillons,
 −14,2 LUFS des deux côtés, aucun décalage de son à chaque début de plan.
