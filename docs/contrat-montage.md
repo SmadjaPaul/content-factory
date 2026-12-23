@@ -108,6 +108,9 @@ sur la timeline :
 }
 ```
 
+`pause_avant_ms` (facultatif) tient la première image du clip avant qu'il joue : un intervalle de cette
+durée précède `start_ms` sur la timeline. Il est aligné sur l'image et ne chevauche pas le clip précédent.
+
 Les millisecondes sont l'unité canonique ; les timecodes `HH:MM:SS:FF` sont la
 forme lisible et doivent **concorder** avec les millisecondes (invariant
 vérifié). La piste sous-titres porte des `cues` (`index`, `in_ms`, `out_ms`,

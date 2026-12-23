@@ -623,6 +623,9 @@ def build_composition(
         anomalies = validate_edit_document(document)
     if anomalies:
         raise InvalidRequest("document de montage non conforme : " + "; ".join(anomalies[:5]))
+    # Rien n'est rendu pendant une pause : mieux vaut refuser que laisser un trou.
+    if any(clip.get("pause_avant_ms") for piste in document["tracks"] for clip in piste.get("clips") or []):
+        raise InvalidRequest("les pauses (pause_avant_ms) ne sont pas prises en charge par HyperFrames")
     nom, largeur, hauteur = _resolve_ratio(document, ratio)
     urls = _media_urls(document, media_urls)
     tokens = style.resolved_tokens()

@@ -380,6 +380,72 @@ else:
                     self.assembler(dossier, ecarts)
 
 
+class Pause(unittest.TestCase):
+    def composition(self):
+        doc = document()
+        for piste in doc["tracks"][:2]:
+            for clip in piste["clips"][1:]:
+                clip["start_ms"] += 600
+                clip["pause_avant_ms"] = 600
+        doc["duration_ms"] = doc["output"]["duration_ms"] = doc["duration_ms"] + 600
+        return doc
+
+    def test_la_pause_devient_un_plan_fige(self):
+        clips = traduire(self.composition(), "16:9")["tracks"][0]["clips"]
+        self.assertEqual([2.0, 0.6, 2.0], [round(c["sourceOutSec"] - c["sourceInSec"], 3) for c in clips])
+        self.assertEqual([0.0, 2.0, 2.6], [c["startSec"] for c in clips])
+
+    def test_un_montage_sans_pause_est_rendu_comme_avant(self):
+        ancien = document()
+        sans = traduire(ancien, "16:9")
+        self.assertNotIn("pause", json.dumps(sans))
+        for piste in ancien["tracks"][:2]:
+            for clip in piste["clips"]:
+                clip["pause_avant_ms"] = 0
+        self.assertEqual(sans, traduire(ancien, "16:9"))
+        moteur = MakeMyClip({})
+        with mock.patch.object(moteur, "_lancer") as lancer:
+            self.assertEqual({}, moteur._figer("ffmpeg", Path("travail"), sans, {}))
+        lancer.assert_not_called()
+
+    def test_un_trou_non_declare_reste_refuse(self):
+        doc = self.composition()
+        for piste in doc["tracks"][:2]:
+            del piste["clips"][1]["pause_avant_ms"]
+        with self.assertRaisesRegex(InvalidRequest, "trou"):
+            traduire(doc, "16:9")
+
+    def figer(self, silences, son=True):
+        moteur, appels = MakeMyClip({}), []
+        composition = traduire(self.composition(), "16:9")
+        source = composition["tracks"][0]["clips"][1]["source_id"]
+        with mock.patch.object(moteur, "pauses", return_value=silences), \
+                mock.patch.object(moteur, "_a_du_son", return_value=son), \
+                mock.patch.object(moteur, "_lancer", side_effect=lambda c, **k: appels.append(c)):
+            prepares = moteur._figer("ffmpeg", Path("travail"), composition, {source: Path("source.mp4")})
+        clip = composition["tracks"][0]["clips"][1]
+        self.assertEqual(("pause-0", 0.0, 0.6), (clip["source_id"], clip["sourceInSec"], clip["sourceOutSec"]))
+        self.assertEqual(["pause-0"], list(prepares))
+        self.assertNotIn("pause", clip)
+        return " ".join(appels[0])
+
+    def test_fond_pris_dans_le_silence_le_plus_proche(self):
+        commande = self.figer([{"debut_ms": 100, "fin_ms": 600}, {"debut_ms": 2500, "fin_ms": 2900}])
+        self.assertIn("-ss 2.520 -t 0.360 -i source.mp4", commande)
+        self.assertIn("aloop=loop=-1", commande)
+        self.assertIn("-frames:v 15", commande)
+
+    def test_cotes_pairs_et_source_sans_son(self):
+        commande = self.figer([{"debut_ms": 100, "fin_ms": 600}], son=False)
+        self.assertIn("scale=trunc(iw/2)*2:trunc(ih/2)*2", commande)
+        self.assertIn("anullsrc", commande)
+
+    def test_sans_silence_mesure_la_pause_est_muette(self):
+        commande = self.figer([{"debut_ms": 100, "fin_ms": 200}])
+        self.assertIn("anullsrc", commande)
+        self.assertEqual(1, commande.count("-i source.mp4"))
+
+
 class Alignement(unittest.TestCase):
     MOTS = [{"texte": t, "debut_ms": a, "fin_ms": b}
             for t, a, b in (("Une", 0, 60), ("mot ?", 60, 900), ("fin", 900, 1500))]
@@ -601,6 +667,44 @@ class RenduReel(unittest.TestCase):
             self.assertEqual((sonde["streams"][0]["width"], sonde["streams"][0]["height"]), (1080, 1920))
             self.assertAlmostEqual(float(sonde["format"]["duration"]), 4.0, delta=0.15)
             self.assertEqual(list(Path(dossier, "t").iterdir()), [])
+
+    def test_pause_au_milieu_images_duree_et_son(self):
+        ffmpeg = os.environ["MAKEMYCLIP_FFMPEG_PATH"]
+        ffprobe = str(Path(ffmpeg).with_name("ffprobe"))
+        for ratio, taille in (("16:9", (1920, 1080)), ("9:16", (1080, 1920))):
+            with self.subTest(ratio), tempfile.TemporaryDirectory() as dossier:
+                # Mire qui change à chaque image ; son fort, sauf un fond faible de 2 à 3 s.
+                media = Path(dossier, "mire.mp4")
+                subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc=s=640x360:r=25:d=6",
+                                "-f", "lavfi", "-i", "sine=f=300:d=6", "-af",
+                                "volume='if(between(t,2,3),0.02,1)':eval=frame", "-shortest",
+                                "-pix_fmt", "yuv420p", str(media)], check=True)
+                doc = document(sha=hashlib.sha256(media.read_bytes()).hexdigest())
+                for piste in doc["tracks"][:2]:
+                    piste["clips"][1].update(start_ms=2600, pause_avant_ms=600)
+                doc["duration_ms"] = doc["output"]["duration_ms"] = 4600
+                sortie = MakeMyClip().rendre(doc, {"src": media}, ratio, Path(dossier, "s.mp4"), Path(dossier, "t"))
+                image, son = json.loads(subprocess.run(
+                    [ffprobe, "-v", "error", "-show_entries", "stream=width,height,nb_frames,duration",
+                     "-of", "json", str(sortie)], check=True, capture_output=True).stdout)["streams"]
+                self.assertEqual((image["width"], image["height"]), taille)
+                self.assertEqual(int(image["nb_frames"]), 115)
+                self.assertAlmostEqual(float(image["duration"]), 4.6, delta=0.001)
+                self.assertAlmostEqual(float(son["duration"]), 4.6, delta=0.03)
+
+                def mesurer(*filtres):
+                    return subprocess.run([ffmpeg, "-hide_banner", "-nostats", "-i", str(sortie), *filtres,
+                                           "-f", "null", "-"], check=True, capture_output=True, text=True).stderr
+
+                def volume(debut):
+                    rapport = mesurer("-af", f"atrim={debut}:{debut + 0.4},volumedetect", "-vn")
+                    return float(rapport.split("mean_volume:")[1].split("dB")[0])
+
+                self.assertLess(volume(2.1), volume(0.5) - 20)  # la pause porte le fond, pas la voix
+                self.assertGreater(volume(2.1), -80)  # et pas un silence numérique
+                fige = mesurer("-vf", "freezedetect=n=-50dB:d=0.4", "-an")
+                self.assertAlmostEqual(float(fige.split("freeze_start:")[1].split()[0]), 2.0, delta=0.08)
+                self.assertEqual(list(Path(dossier, "t").iterdir()), [])
 
     def test_montage_de_plusieurs_lots_garde_images_et_duree(self):
         ffmpeg = os.environ["MAKEMYCLIP_FFMPEG_PATH"]
