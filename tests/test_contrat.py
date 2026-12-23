@@ -55,6 +55,11 @@ class TestSchemasVersionnes(unittest.TestCase):
 
 
 class TestContratDeMontage(unittest.TestCase):
+    def test_une_pause_mal_typee_est_une_erreur_de_validation(self):
+        document = fixture("edit-document")
+        next(p for p in document["tracks"] if p.get("clips"))["clips"][0]["pause_avant_ms"] = "600"
+        self.assertTrue(any("pause_avant_ms" in e for e in validate_edit_document(document)))
+
     def test_les_fixtures_produisent_la_meme_empreinte(self):
         version = fixture("edit-version")
         self.assertEqual(digest(version["document"]), version["digest"])

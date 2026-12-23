@@ -55,6 +55,19 @@ class TestRatios(unittest.TestCase):
             build_composition(document, style_par_defaut(), media_urls=URLS)
 
 
+class TestPauses(unittest.TestCase):
+    def test_un_document_avec_pause_est_refuse_clairement(self):
+        document = fixture("edit-document")
+        for piste in document["tracks"]:
+            for clip in (piste.get("clips") or [])[:1]:
+                clip["pause_avant_ms"] = 600
+                clip["start_ms"] = 600
+                clip["out_ms"] -= 600
+                clip.pop("out_timecode", None)
+        with self.assertRaisesRegex(InvalidRequest, "pause"):
+            build_composition(document, style_par_defaut(), media_urls=URLS)
+
+
 class TestCompositionDeterministe(unittest.TestCase):
     """La composition est reproductible : c'est la base du rendu reproductible."""
 
