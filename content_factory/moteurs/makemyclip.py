@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -29,6 +30,7 @@ from ..edit import assert_valid_edit_document
 from ..errors import ContentFactoryError, DependencyMissing, InvalidRequest
 from ..hyperframes import RATIOS
 from . import audio
+from .aligneur import Aligneur, FuseAlign, appliquer
 from .base import ErreurMoteur
 
 #: Placement des sous-titres par hauteur d'image : (corps, marge latérale, ligne de
@@ -44,6 +46,7 @@ _OCTETS_PAR_PIXEL = 0.15  # mesuré : ~0,11 par intermédiaire sans perte (1,9 G
 MODELE_WHISPER = "ggml-large-v3-turbo-q5_0.bin"
 _POLICE = {"fontFamily": "Arial", "fontWeight": 700}
 _FIT = ("contain", "cover", "blur")
+_journal = logging.getLogger(__name__)
 _BIDI = {0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)}
 
 
@@ -204,8 +207,34 @@ class MakeMyClip:
                     depart = min(debut + mot["debut_ms"], fin - audio.PAS_MS)
                     mots.append({"texte": mot["texte"], "debut_ms": depart,
                                  "fin_ms": max(depart + audio.PAS_MS, min(debut + mot["fin_ms"], fin))})
-        return [{"id": i, "source_id": source_id, **mot}
-                for i, mot in enumerate(audio.recaler(mots, niveaux), premier_id)]
+        mots = self._aligner(pcm, audio.recaler(mots, niveaux), dossier)
+        return [{"id": i, "source_id": source_id, **mot} for i, mot in enumerate(mots, premier_id)]
+
+    def _aligneur(self) -> Optional[Aligneur]:
+        """FuseAlign s'il est désigné ; `None` (dates Whisper) sans rien dire s'il ne l'est pas."""
+        if not (self.env.get("CF_FUSEALIGN") or self.env.get("CF_FUSEALIGN_MODELE")):
+            return None
+        return FuseAlign(self._outil("CF_FUSEALIGN", "fusealign-cli"), self._fichier("CF_FUSEALIGN_MODELE"),
+                         self._lancer)
+
+    def _aligner(self, pcm: bytes, mots: list[dict[str, Any]], dossier: Path) -> list[dict[str, Any]]:
+        """Dates revues par l'aligneur ; en cas d'échec, les dates Whisper, et on le journalise."""
+        if not mots:
+            return mots
+        try:
+            aligneur = self._aligneur()
+            if aligneur is None:
+                return mots
+            with self._jetable(dossier, "alignement-") as travail:
+                son = travail / "source.wav"
+                with wave.open(str(son), "wb") as fichier:
+                    fichier.setparams((1, 2, audio.FREQUENCE, 0, "NONE", ""))
+                    fichier.writeframes(pcm)
+                places = aligneur.placer(son, mots, travail)
+            return appliquer(mots, places, len(pcm) // 2 * 1000 // audio.FREQUENCE)
+        except (DependencyMissing, ErreurMoteur) as echec:
+            _journal.warning("alignement impossible, dates Whisper conservées : %s", echec)
+            return mots
 
     # --- Rendu -------------------------------------------------------------
 

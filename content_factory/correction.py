@@ -248,7 +248,8 @@ class _Montage:
         mot = self.mots[i]
         duree = mot["fin_ms"] - mot["debut_ms"]
         lettres = sum(c.isalnum() for c in mot["texte"])
-        return duree <= MOT_SUSPECT_MS or duree < CARACTERE_SUSPECT_MS * lettres
+        return (bool(mot.get("douteux")) or duree <= MOT_SUSPECT_MS
+                or duree < CARACTERE_SUSPECT_MS * lettres)
 
     def phrases(self) -> list[list[int]]:
         """Phrases dans l'ordre de lecture ; un mot déplacé en ouvre une nouvelle."""

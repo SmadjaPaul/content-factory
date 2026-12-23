@@ -18,6 +18,7 @@ from unittest import mock
 
 from content_factory.errors import ContentFactoryError, DependencyMissing, InvalidRequest
 from content_factory.moteurs import ErreurMoteur, MakeMyClip, audio
+from content_factory.moteurs.aligneur import Placement, appliquer
 from content_factory.moteurs.makemyclip import _publier, lots, mots_de_whisper, traduire
 
 
@@ -349,6 +350,55 @@ else:
             with self.subTest(ecarts), tempfile.TemporaryDirectory() as dossier:
                 with self.assertRaisesRegex(ErreurMoteur, "incomplet"):
                     self.assembler(dossier, ecarts)
+
+
+class Alignement(unittest.TestCase):
+    MOTS = [{"texte": t, "debut_ms": a, "fin_ms": b}
+            for t, a, b in (("Une", 0, 60), ("mot ?", 60, 900), ("fin", 900, 1500))]
+    FACTICE = """#!{python}
+import json, sys, pathlib
+a = sys.argv
+d = json.loads(pathlib.Path(a[a.index("--batch") + 1]).read_text("utf-8"))
+assert d["words"] == ["Une", "mot?", "fin"] and len(d["anchors"]) == 3
+pathlib.Path(a[a.index("-o") + 1]).write_text(json.dumps(
+    {{"clip_id": d["clip_id"], "intervals": [[0.1, 0.404], [0.398, 0.8], None], "presence": [0.99, 0.2, 0.0]}}))
+sys.exit({code})
+"""
+
+    def aligner(self, code=0, **env):
+        with tempfile.TemporaryDirectory() as dossier:
+            programme, modele = Path(dossier, "aligneur"), Path(dossier, "modele.gguf")
+            programme.write_text(self.FACTICE.format(python=sys.executable, code=code), "utf-8")
+            programme.chmod(0o755)
+            modele.write_bytes(b"x")
+            env = {"CF_FUSEALIGN": str(programme), "CF_FUSEALIGN_MODELE": str(modele), **env}
+            moteur = MakeMyClip({c: v for c, v in env.items() if v})
+            mots = moteur._aligner(bytes(2 * 16 * 2000), self.MOTS, Path(dossier, "travail"))
+            self.assertEqual([], list(Path(dossier).glob("travail/*")))
+            return mots
+
+    def test_dates_alignees_et_mots_douteux(self):
+        mots = self.aligner()
+        self.assertEqual([(100, 400), (400, 800), (900, 1500)], [(m["debut_ms"], m["fin_ms"]) for m in mots])
+        self.assertEqual([False, True, True], [m.get("douteux", False) for m in mots])
+        self.assertEqual(["Une", "mot ?", "fin"], [m["texte"] for m in mots])
+
+    def test_sans_reglage_les_dates_whisper(self):
+        self.assertEqual(self.MOTS, self.aligner(CF_FUSEALIGN="", CF_FUSEALIGN_MODELE=""))
+
+    def test_repli_annonce_si_l_outil_manque_ou_echoue(self):
+        for cas in ({"CF_FUSEALIGN": "/absent"}, {"CF_FUSEALIGN_MODELE": "/absent"}, {"code": 1}):
+            with self.subTest(cas), self.assertLogs("content_factory.moteurs.makemyclip", "WARNING") as journal:
+                self.assertEqual(self.MOTS, self.aligner(**cas))
+                self.assertIn("dates Whisper conservées", journal.output[0])
+
+    def test_dates_bornees_et_ordonnees(self):
+        places = [Placement((1.0, 1.0), 1.0), Placement((0.2, 0.3), 1.0), Placement((5.0, 6.0), 1.0)]
+        mots = appliquer(self.MOTS, places, 1500)
+        for avant, apres in zip(mots, mots[1:]):
+            self.assertLessEqual(avant["fin_ms"], apres["debut_ms"])
+        self.assertTrue(all(0 <= m["debut_ms"] < m["fin_ms"] for m in mots))
+        self.assertLess(mots[-1]["debut_ms"], 1500)
 
 
 class Son(unittest.TestCase):

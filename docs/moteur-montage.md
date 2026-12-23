@@ -15,6 +15,8 @@
 | `CF_MAKEMYCLIP_CLI` | `dist/cli.js` de MakeMyClip | `$CF_OUTILS/makemyclip/dist/cli.js` |
 | `CF_WHISPER_PATH` | `whisper-cli`, sans VAD | `whisper-cli` |
 | `MAKEMYCLIP_WHISPER_MODEL` | modèle ggml | `$CF_OUTILS/modeles/ggml-large-v3-turbo-q5_0.bin` |
+| `CF_FUSEALIGN` | `fusealign-cli`, en option (voir « Dates des mots ») | aucun |
+| `CF_FUSEALIGN_MODELE` | son modèle GGUF | aucun |
 | `CF_VERROU` | script qui sérialise transcriptions et exports | aucun |
 
 Le délai (`delai_s`) de chaque sous-processus **comprend l'attente de `CF_VERROU`**.
@@ -48,6 +50,31 @@ Un écart plus grand fait échouer le rendu.
 Mesure (M1, 10 plans, 19,6 s, 1920×1080) : temps d’export sous le verrou 18,0 s d’un seul tenant,
 13,5 s par lots ; pic disque 261 Mo contre 126 Mo. Mêmes 490 images et 940 800 échantillons,
 −14,2 LUFS des deux côtés, aucun décalage de son à chaque début de plan.
+
+## Dates des mots (option)
+
+Les dates de Whisper sont grossières. Si `CF_FUSEALIGN` et `CF_FUSEALIGN_MODELE` sont définis, `transcrire`
+replace les mêmes mots dans le son avec FuseAlign multilingue v2 (Apache-2.0,
+[code](https://github.com/Zyphra/fusealign-multilingual),
+[modèle q8_0](https://huggingface.co/Zyphra/zyphra-fusealign-v2), 515 Mo). Sans ces variables, rien ne change ;
+si l'outil manque ou échoue, les dates Whisper sont gardées et un avertissement est journalisé.
+Un mot non placé (il garde sa date Whisper) ou de présence < 0,5 porte `douteux: true` : `lire_montage`
+le signale (`duree_suspecte`), comme les mots trop courts. Les mots oubliés par Whisper restent absents.
+Une transcription déjà enregistrée n'est pas recalculée.
+
+Compilation sur macOS : commit `3f11097`, `sched_getaffinity` entouré de `#ifdef __linux__` (`vad.cpp`,
+`resample.cpp`), puis `cmake -S ggml -DGGML_OPENMP=OFF -DGGML_METAL=OFF -DBUILD_SHARED_LIBS=OFF`.
+
+Mesures (M1, CPU, 4 fils). Recoupe : le mot est ôté du son, et Whisper dit s'il s'entend encore
+(30 passages à mots très courts, 30 mots ordinaires en témoins ; aucune écoute humaine).
+
+| Vidéo de 5 min 31 | Whisper | FuseAlign |
+|---|---|---|
+| Passages suspects réussis | 1/30 | 8/30 |
+| Témoins réussis | 1/30 | 15/30 |
+| Mots de 60 ms ou moins | 107/1046 | 36/1046 |
+
+Alignement : 186 s, pic mémoire 1,06 Go. Seconde vidéo (2 min 05, sans réglage) : 37 → 15 mots sur 359.
 
 ## Matrice
 
