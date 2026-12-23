@@ -1,0 +1,294 @@
+"use strict";
+// Tout texte venant du serveur passe par textContent : jamais d'innerHTML.
+const $ = (id) => document.getElementById(id);
+let session = null, courante = null, fiche = null, minuterie = null, avant = {};
+
+const ETAPES = { draft: "En attente d'un rush", ingest: "Rush reçu", analysis: "Analyse", edit: "En montage",
+  review: "En relecture", approved: "Validée" };
+const ETATS = { en_attente: "En attente", en_cours: "En cours", fait: "Terminé", echec: "Échec", bloque: "En attente d'un agent" };
+const SORTES = { montage: "Montage", apercu: "Préparation de la vidéo", export: "Export", correction: "Correction" };
+
+function el(balise, texte, attributs = {}) {
+  const e = document.createElement(balise);
+  if (texte != null) e.textContent = texte;
+  for (const [k, v] of Object.entries(attributs)) e.setAttribute(k, v);
+  return e;
+}
+
+function signaler(message) {
+  $("erreur").textContent = message || "";
+  $("erreur").hidden = !message;
+}
+
+async function api(chemin, corps) {
+  const options = corps === undefined ? {} : {
+    method: "POST", body: JSON.stringify(corps),
+    headers: { "Content-Type": "application/json", "X-CSRF": session.csrf } };
+  let reponse;
+  try { reponse = await fetch("/api/" + chemin, options); }
+  catch { throw new Error("Le serveur local ne répond pas. Est-il toujours lancé ?"); }
+  const objet = await reponse.json().catch(() => ({}));
+  if (reponse.status === 401) { await demarrer(); }
+  if (!reponse.ok) throw new Error(objet.erreur || "La demande a échoué.");
+  return objet;
+}
+
+// Une action à la fois par bouton, erreur affichée, puis rafraîchissement.
+async function agir(bouton, action) {
+  signaler("");
+  if (bouton) bouton.disabled = true;
+  try { await action(); } catch (e) { signaler(e.message); }
+  if (bouton) bouton.disabled = false;
+  await rafraichir();
+}
+
+async function demarrer() {
+  session = await (await fetch("/api/session")).json();
+  const connecte = Boolean(session.utilisateur);
+  $("accueil").hidden = connecte;
+  $("espace").hidden = !connecte;
+  $("qui").hidden = !connecte;
+  courante = fiche = null;
+  avant = {};
+  clearTimeout(minuterie);
+  for (const id of ["liste", "lecteur", "video-gauche", "video-droite", "demandes", "exports", "travaux"]) $(id).replaceChildren();
+  $("fiche").hidden = true;
+  $("rien").hidden = false;
+  $("envoi").reset();
+  $("demande").reset();
+  $("envoi").elements.fichier.accept = session.extensions.join(",");
+  $("choix").replaceChildren(...session.utilisateurs.map((u) => {
+    const b = el("button", u.nom, { type: "button" });
+    b.onclick = () => agir(b, async () => { await api("connexion", { utilisateur: u.id }); await demarrer(); });
+    return b;
+  }));
+  if (connecte) {
+    $("nom").textContent = session.utilisateurs.find((u) => u.id === session.utilisateur).nom;
+    await rafraichir();
+  }
+}
+
+async function rafraichir() {
+  if (!session || !session.utilisateur) return;
+  clearTimeout(minuterie);
+  try {
+    const { productions } = await api("productions");
+    $("liste-vide").hidden = productions.length > 0;
+    si("liste", [productions, courante], () => $("liste").replaceChildren(...productions.map((p) => {
+      const b = el("button", p.titre, { type: "button", "aria-current": String(p.production_id === courante) });
+      b.append(el("br"), el("small", `${ETAPES[p.etape] || p.etape} · ${p.ratio}`));
+      b.onclick = () => { ouvrir(p.production_id); };
+      const li = el("li");
+      li.append(b);
+      return li;
+    })));
+    if (courante) {
+      const id = courante;
+      const recu = await api("productions/" + id);
+      if (id !== courante) return;
+      fiche = recu;
+      afficher();
+    }
+  } catch (e) { signaler(e.message); }
+  const actif = fiche && fiche.travaux.some((t) => t.etat === "en_attente" || t.etat === "en_cours");
+  clearTimeout(minuterie);
+  minuterie = setTimeout(rafraichir, actif ? 1500 : 10000);
+}
+
+function ouvrir(id) {
+  courante = id;
+  fiche = null;
+  avant = {};
+  signaler("");
+  for (const x of ["lecteur", "video-gauche", "video-droite"]) $(x).replaceChildren();
+  for (const x of ["version", "gauche", "droite"]) $(x).replaceChildren();
+  $("envoi").reset();
+  $("demande").reset();
+  $("fiche").hidden = true;
+  rafraichir();
+}
+
+// Ne redessine que ce qui a changé : sinon les vidéos et la saisie repartiraient de zéro.
+function si(cle, donnees, dessiner) {
+  const texte = JSON.stringify(donnees);
+  if (avant[cle] !== texte) { avant[cle] = texte; dessiner(); }
+}
+
+const numero = (id) => Number($(id).value);
+const version = (n) => fiche.versions.find((v) => v.version === n);
+const duree = (ms) => `${Math.floor(ms / 60000)} min ${String(Math.round(ms / 1000) % 60).padStart(2, "0")} s`;
+
+function options(select, defaut) {
+  const garde = select.value;
+  select.replaceChildren(...fiche.versions.map((v) => el("option",
+    `Version ${v.version} · ${duree(v.duree_ms)}${v.approuvee ? " · validée" : ""}`, { value: v.version })));
+  select.value = garde || defaut;
+}
+
+function lecteur(zone, n) {
+  const v = version(n);
+  if (!v) { $(zone).replaceChildren(); return; }
+  const travail = fiche.travaux.filter((t) => t.sorte === "apercu" && t.version === n).pop();
+  si(zone, [courante, n, v.video, travail && travail.etat, travail && travail.raison], () => {
+    if (v.video) {
+      $(zone).replaceChildren(el("video", null, { controls: "", preload: "metadata", playsinline: "",
+        src: `/api/productions/${courante}/versions/${n}/video`, "aria-label": `Version ${n}` }));
+      return;
+    }
+    const attente = travail && (travail.etat === "en_attente" || travail.etat === "en_cours");
+    $(zone).replaceChildren(el("p", attente ? "La vidéo se prépare…" : (travail && travail.raison) || "Vidéo pas encore préparée.", { class: "vide" }));
+    if (!attente) {
+      const b = el("button", "Préparer la vidéo", { type: "button", class: "discret" });
+      b.onclick = () => agir(b, () => api(`productions/${courante}/versions/${n}/apercu`, {}));
+      $(zone).append(b);
+    }
+  });
+}
+
+function videos() {
+  lecteur("lecteur", numero("version"));
+  lecteur("video-gauche", numero("gauche"));
+  lecteur("video-droite", numero("droite"));
+  const v = version(numero("version"));
+  if (!v) return;
+  si("resume", v, () => $("resume").replaceChildren(
+    ...[v.message && `Demande : ${v.message}`, ...v.resume].filter(Boolean).map((t) => el("li", t))));
+  const derniere = fiche.versions[fiche.versions.length - 1];
+  $("valider").disabled = v !== derniere || fiche.production.etape === "approved";
+  $("valider").textContent = v.approuvee ? "Version validée" : "Valider cette version";
+  $("revenir").disabled = v === derniere;
+}
+
+function afficher() {
+  const { production, versions, travaux } = fiche;
+  $("rien").hidden = true;
+  $("fiche").hidden = false;
+  $("titre").textContent = production.titre;
+  $("etape").textContent = `${ETAPES[production.etape] || production.etape} · ${production.ratio}`;
+
+  const enCours = travaux.filter((t) => t.etat === "en_attente" || t.etat === "en_cours");
+  const dernierMontage = travaux.filter((t) => t.sorte === "montage").pop();
+  const visibles = [...enCours];
+  if (dernierMontage && dernierMontage.etat === "echec" && !versions.length) visibles.push(dernierMontage);
+  si("travaux", visibles, () => $("travaux").replaceChildren(...visibles.map((t) =>
+    el("p", `${SORTES[t.sorte]} : ${ETATS[t.etat].toLowerCase()}${t.raison ? ". " + t.raison : "…"}`, { class: `travail ${t.etat}` }))));
+
+  const monte = versions.length > 0;
+  $("rush").hidden = monte;
+  $("rush-etat").textContent = production.etape === "draft" ? "Aucun rush pour le moment." : "Rush reçu. Vous pouvez lancer le montage.";
+  $("monter").disabled = production.etape === "draft" || enCours.some((t) => t.sorte === "montage");
+  for (const id of ["video", "correction", "comparer", "export"]) $(id).hidden = !monte;
+  if (!monte) return;
+
+  si("versions", versions.map((v) => [v.version, v.approuvee]), () => {
+    const nouvelle = String(versions.length);
+    const suivait = !$("version").value || Number($("version").value) === $("version").options.length;
+    options($("version"), nouvelle);
+    if (suivait) { $("version").value = nouvelle; }
+    options($("gauche"), String(Math.max(1, versions.length - 1)));
+    options($("droite"), nouvelle);
+    if (versions.length === 2 && !avant.compare) { avant.compare = true; $("gauche").value = "1"; $("droite").value = "2"; }
+  });
+  $("une-seule").hidden = versions.length > 1;
+  $("deux").hidden = versions.length < 2;
+  videos();
+
+  const demandes = travaux.filter((t) => t.sorte === "correction").reverse();
+  $("sans-demande").hidden = demandes.length > 0;
+  si("demandes", demandes, () => $("demandes").replaceChildren(...demandes.map((d) => {
+    const li = el("li");
+    li.append(el("p", d.message));
+    li.append(el("p", ETATS[d.etat] + (d.resultat ? ` : version ${d.resultat} créée` : ""), { class: d.etat }));
+    if (d.raison) li.append(el("p", d.raison, { class: "raison" }));
+    if (d.reponse) li.append(el("p", "Réponse de l'agent : " + d.reponse, { class: "vide" }));
+    if (d.etat === "echec" || d.etat === "bloque") {
+      const b = el("button", "Relancer", { type: "button", class: "discret" });
+      b.onclick = () => agir(b, () => api(`demandes/${d.id}/relancer`, {}));
+      li.append(b);
+    }
+    return li;
+  })));
+
+  const exports = travaux.filter((t) => t.sorte === "export").reverse();
+  $("sans-export").hidden = exports.length > 0;
+  si("exports", exports, () => $("exports").replaceChildren(...exports.map((x) => {
+    const li = el("li", `Version ${x.version} en ${x.ratio} : ${ETATS[x.etat].toLowerCase()} `);
+    if (x.raison) li.append(el("span", x.raison, { class: "raison" }));
+    if (x.etat === "fait") li.append(el("a", `Télécharger (${x.ratio})`, { class: "bouton", href: `/api/exports/${x.id}/fichier`, download: "" }));
+    return li;
+  })));
+}
+
+$("sortir").onclick = () => agir($("sortir"), async () => { await api("deconnexion", {}); await demarrer(); });
+
+$("nouvelle").onsubmit = (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  agir(f.querySelector("button"), async () => {
+    const r = await api("productions", { titre: f.elements.titre.value, ratio: f.elements.ratio.value });
+    f.reset();
+    ouvrir(r.production_id);
+  });
+};
+
+$("envoi").onsubmit = (ev) => {
+  ev.preventDefault();
+  const fichier = ev.target.elements.fichier.files[0], id = courante;
+  if (!fichier) return;
+  agir(ev.target.querySelector("button"), () => new Promise((ok, non) => {
+    if (fichier.size > session.envoi_max) { non(new Error("Fichier trop gros.")); return; }
+    const x = new XMLHttpRequest(), barre = $("avancement");
+    const finir = (erreur) => { barre.hidden = true; if (erreur) non(new Error(erreur)); else { ev.target.reset(); ok(); } };
+    x.open("POST", `/api/productions/${id}/rush`);
+    x.setRequestHeader("Content-Type", "application/octet-stream");
+    x.setRequestHeader("X-CSRF", session.csrf);
+    x.setRequestHeader("X-Nom", encodeURIComponent(fichier.name));
+    barre.hidden = false;
+    barre.value = 0;
+    x.upload.onprogress = (p) => { if (p.lengthComputable) barre.value = 100 * p.loaded / p.total; };
+    x.onload = () => {
+      let r = {};
+      try { r = JSON.parse(x.responseText); } catch { /* réponse illisible */ }
+      finir(x.status < 300 ? null : r.erreur || "L'envoi a échoué.");
+    };
+    x.onerror = () => finir("L'envoi a été interrompu.");
+    x.send(fichier);
+  }));
+};
+
+$("monter").onclick = () => agir($("monter"), () => api(`productions/${courante}/montage`, {}));
+for (const id of ["version", "gauche", "droite"]) $(id).onchange = videos;
+
+$("valider").onclick = () => {
+  const n = numero("version");
+  if (confirm(`Valider la version ${n} ? C'est votre décision : aucun agent ne peut la prendre.`)) {
+    agir($("valider"), () => api(`productions/${courante}/valider`, { version: n }));
+  }
+};
+$("revenir").onclick = () => agir($("revenir"), async () => {
+  const r = await api(`productions/${courante}/revenir`, { version: numero("version"), version_attendue: fiche.versions.length });
+  $("version").value = "";
+  return r;
+});
+
+$("demande").onsubmit = (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  agir(f.querySelector("button"), async () => {
+    await api(`productions/${courante}/demandes`, { message: f.elements.message.value });
+    f.reset();
+  });
+};
+
+for (const b of document.querySelectorAll("[data-ratio]")) {
+  b.onclick = () => agir(b, () => api(`productions/${courante}/versions/${numero("version")}/exports`, { ratio: b.dataset.ratio }));
+}
+
+$("ensemble").onclick = () => {
+  const paire = [...document.querySelectorAll("#deux video")];
+  const lire = paire.every((v) => v.paused);
+  if (lire) paire.forEach((v) => { v.currentTime = paire[0].currentTime; });
+  paire.forEach((v) => (lire ? v.play() : v.pause()));
+};
+
+demarrer().catch(() => signaler("Le serveur local ne répond pas."));
