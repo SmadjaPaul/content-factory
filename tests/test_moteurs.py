@@ -18,7 +18,7 @@ from unittest import mock
 
 from content_factory.errors import ContentFactoryError, DependencyMissing, InvalidRequest
 from content_factory.moteurs import ErreurMoteur, MakeMyClip, audio
-from content_factory.moteurs.makemyclip import lots, mots_de_whisper, traduire
+from content_factory.moteurs.makemyclip import _publier, lots, mots_de_whisper, traduire
 
 
 def document(plans=((0, 2000), (3000, 5000)), sha="0" * 64, cues=()):
@@ -32,7 +32,7 @@ def document(plans=((0, 2000), (3000, 5000)), sha="0" * 64, cues=()):
         "timebase": {"fps": 25, "unit": "ms"}, "duration_ms": depart,
         "ratio": {"name": "16:9", "width": 1920, "height": 1080},
         "sources": [{"id": "src", "media_asset_id": "asset_" + "0" * 32, "sha256": sha,
-                     "object_ref": {"bucket": "b", "key": "k"}, "duration_ms": 10000}],
+                     "object_ref": {"bucket": "b", "key": "k"}, "duration_ms": max(10000, *(b for _, b in plans))}],
         "tracks": [{"id": "v", "kind": "video", "clips": video},
                    {"id": "a", "kind": "audio", "clips": [{**c, "id": "son-" + c["id"]} for c in video]},
                    {"id": "s", "kind": "subtitle", "language": "fr-FR", "cues": list(cues)}],
@@ -229,6 +229,126 @@ class Lots(unittest.TestCase):
             with self.assertRaises(ErreurMoteur):
                 moteur.rendre(doc, {"src": media}, "16:9", Path(dossier, "s.mp4"), Path(dossier, "t"))
             self.assertEqual(list(Path(dossier, "t").iterdir()), [])
+
+
+class PlanLong(unittest.TestCase):
+    def test_decoupe_en_troncons_contigus_alignes(self):
+        cues = [{"index": 1, "in_ms": 49000, "out_ms": 51000, "text": "à cheval"}]
+        comp = traduire(document(((1000, 151000),), cues=cues), "9:16", {"x": 0.7})
+        comp["tracks"][0]["clips"][0]["effects"] = [{"type": "volume", "gain": 0.5},
+                                                    {"type": "fadeIn", "durationSec": 0.5},
+                                                    {"type": "fadeOut", "durationSec": 1.0}]
+        parties = lots(comp)
+        plans = [p["tracks"][0]["clips"][0] for p in parties]
+        self.assertEqual([(c["sourceInSec"], c["sourceOutSec"]) for c in plans], [(1, 51), (51, 101), (101, 151)])
+        self.assertEqual([c["suite"] for c in plans], [False, True, True])
+        self.assertEqual([c["transform"] for c in plans], [{"x": 0.7, "y": 0.5}] * 3)
+        self.assertEqual([[e["type"] for e in c["effects"]] for c in plans],
+                         [["volume", "fadeIn"], ["volume"], ["volume", "fadeOut"]])
+        self.assertEqual([[(t["startSec"], t["durationSec"]) for t in p["tracks"][1]["clips"]]
+                          if len(p["tracks"]) > 1 else [] for p in parties], [[(49, 1)], [(0, 1)], []])
+
+    def test_pas_de_miette_ni_de_demi_image(self):
+        for duree in (60040, 123480, 599960):
+            durees = [round((c["sourceOutSec"] - c["sourceInSec"]) * 1000)
+                      for p in lots(traduire(document(((0, duree),)), "16:9")) for c in p["tracks"][0]["clips"]]
+            self.assertEqual(sum(durees), duree)
+            self.assertTrue(all(30000 <= d <= 60000 and d % 40 == 0 for d in durees), durees)
+
+    def test_volume_cible_borne(self):
+        for cible in (-31, -8, -70, float("nan")):
+            with self.subTest(cible), self.assertRaisesRegex(InvalidRequest, "loudness_lufs"):
+                traduire({**document(), "audio": {"loudness_lufs": cible}}, "16:9")
+        for cible in (-30, -9):
+            doc = {**document(), "audio": {"loudness_lufs": cible}}
+            self.assertEqual(traduire(doc, "16:9")["loudness"], {"targetLufs": cible})
+
+
+class Ecriture(unittest.TestCase):
+    def test_publication_entiere_ou_rien(self):
+        with tempfile.TemporaryDirectory() as dossier:
+            sortie = Path(dossier, "s.mp4")
+            sortie.write_bytes(b"ancien")
+            with self.assertRaises(FileNotFoundError):
+                _publier(Path(dossier, "absent"), sortie)
+            self.assertEqual(sortie.read_bytes(), b"ancien")
+            source = Path(dossier, "neuf")
+            source.write_bytes(b"neuf")
+            _publier(source, sortie)
+            self.assertEqual(sortie.read_bytes(), b"neuf")
+            self.assertEqual(sorted(p.name for p in Path(dossier).iterdir()), ["s.mp4"])
+
+    def test_erreur_disque_devient_erreur_metier(self):
+        with tempfile.TemporaryDirectory() as dossier:
+            fichier = Path(dossier, "f")
+            fichier.write_bytes(b"x")
+            with self.assertRaisesRegex(ErreurMoteur, "écriture ou lecture impossible"):
+                with MakeMyClip({})._jetable(fichier / "sous", "t-"):
+                    pass
+
+    def test_sigterm_entre_deux_sous_processus_nettoie(self):
+        with tempfile.TemporaryDirectory() as dossier:
+            code = ("import os, signal, sys, time\n"
+                    "from content_factory.moteurs.makemyclip import MakeMyClip\n"
+                    "m = MakeMyClip({})\n"
+                    "with m._jetable(sys.argv[1], 'rendu-'), m._jetable(sys.argv[1], 'lot-'):\n"
+                    "    m._lancer(['true'])\n"
+                    "    os.kill(os.getpid(), signal.SIGTERM)\n"
+                    "    time.sleep(5)\n")
+            fin = subprocess.run([sys.executable, "-c", code, dossier], cwd=Path(__file__).parents[1], timeout=30)
+            self.assertEqual((fin.returncode, list(Path(dossier).iterdir())), (143, []))
+
+
+class ImageManquante(unittest.TestCase):
+    """`_assembler` avec de faux ffmpeg et ffprobe : un « média » contient son nombre d'images."""
+
+    FFMPEG = """
+import sys, pathlib
+a = sys.argv[1:]
+sortie = pathlib.Path(a[-1])
+open(__file__ + ".journal", "a").write(" ".join(a) + "\\n")
+if "print_format=json" in " ".join(a):
+    champs = '"input_i":"-inf","input_tp":"-inf","input_lra":"0","input_thresh":"-inf","target_offset":"0"'
+    print("{" + champs + "}", file=sys.stderr)
+elif sortie.suffix == ".pcm":
+    sortie.write_bytes(b"0000")
+elif "concat" in a:
+    liste = pathlib.Path("images.txt").read_text().split("'")[1::2]
+    sortie.write_text(str(sum(int(pathlib.Path(nom).read_text()) for nom in liste)))
+elif "-frames:v" in a:
+    sortie.write_text(a[a.index("-frames:v") + 1])
+else:
+    sortie.write_text(pathlib.Path(a[a.index("-i") + 1]).read_text())
+"""
+
+    def assembler(self, dossier, ecarts):
+        for nom, code in (("ffmpeg", self.FFMPEG), ("ffprobe", "import sys\nprint(open(sys.argv[-1]).read())")):
+            outil = Path(dossier, nom)
+            outil.write_text(f"#!{sys.executable}\n{code}\n")
+            outil.chmod(0o755)
+        composition = traduire(document(tuple((i * 600, i * 600 + 400) for i in range(14))), "16:9")
+        attendues = iter(n + e for n, e in zip((60, 60, 20), ecarts))
+        travail = Path(dossier, "travail")
+        travail.mkdir()
+        MakeMyClip({})._assembler(str(Path(dossier, "ffmpeg")), travail, composition, lots(composition),
+                                  lambda partie, lot: lot.write_text(str(next(attendues))), travail / "export.mp4")
+        journal = Path(dossier, "ffmpeg.journal").read_text().splitlines()
+        return (travail / "export.mp4").read_text(), [ligne for ligne in journal if ligne.endswith(".image.mp4")]
+
+    def test_seul_le_lot_ampute_est_complete_a_la_longueur_attendue(self):
+        with tempfile.TemporaryDirectory() as dossier:
+            total, images = self.assembler(dossier, (-1, 0, -1))
+        self.assertEqual(total, "140")
+        self.assertEqual(["-c copy" in ligne for ligne in images], [False, True, False])
+        for ligne, n in ((images[0], 60), (images[2], 20)):
+            self.assertIn("-vf fps=25:start_time=0,tpad=stop_mode=clone:stop_duration=1", ligne)
+            self.assertIn(f"-frames:v {n} ", ligne)
+
+    def test_tout_autre_ecart_est_refuse(self):
+        for ecarts in ((-2, 0, 0), (0, -30, 0), (0, 0, 1)):
+            with self.subTest(ecarts), tempfile.TemporaryDirectory() as dossier:
+                with self.assertRaisesRegex(ErreurMoteur, "incomplet"):
+                    self.assembler(dossier, ecarts)
 
 
 class Son(unittest.TestCase):
