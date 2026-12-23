@@ -60,6 +60,34 @@ print("Fait.")
 '''
 
 
+#: Agent simulé qui passe par le vrai serveur MCP, comme la CLI.
+AGENT_MCP = '''
+import json, sys, anyio
+from pathlib import Path
+from mcp import Client, StdioServerParameters
+serveur = json.loads(Path(sys.argv[1]).read_text())["mcpServers"]["content_factory"]
+autre = sys.stdin.read().split("--- DEMANDE ---\\n", 1)[1].strip()
+visee = serveur["args"][serveur["args"].index("--production") + 1]
+async def jouer():
+    async with Client(StdioServerParameters(**serveur)) as client:
+        async def appeler(nom, **arguments):
+            try:
+                r = await client.call_tool(nom, arguments)
+                return [bool(r.is_error), r.content[0].text]
+            except Exception as erreur:
+                return [True, str(erreur)]
+        retire = dict(version_attendue=1, message="coupe",
+                      operations=[{"op": "supprimer_mots", "premier_mot": 0, "dernier_mot": 0}])
+        trace = {"outils": sorted(t.name for t in (await client.list_tools()).tools),
+                 "ailleurs": await appeler("corriger", production_id=autre, **retire),
+                 "creer": await appeler("creer_production", titre="x"),
+                 "ici": await appeler("corriger", production_id=visee, **retire)}
+        Path(sys.argv[2]).write_text(json.dumps(trace))
+anyio.run(jouer)
+print("Fait.")
+'''
+
+
 class Client:
     def __init__(self, port):
         self.port, self.cookie, self.csrf = port, None, None
@@ -606,6 +634,21 @@ class Retours(Cas):
         d = self.demander(a, visee, f"ailleurs {autre}")
         self.assertEqual(d["etat"], "echec")
         self.assertIn("« Autre »", d["raison"])
+
+    @unittest.skipUnless(web._mcp_disponible(), "serveur MCP (PRD-213) ou paquet « mcp » absent")
+    def test_2_le_vrai_serveur_mcp_borne_l_agent(self):
+        a = self.client()
+        visee, autre = self.production(a, "Visée"), self.production(a, "Autre", contenu=b"autre rush")
+        (self.tmp / "agent.py").write_text(AGENT_MCP)
+        d = self.demander(a, visee, autre)
+        trace = json.loads(self.trace_agent.read_text())
+        self.assertEqual((d["etat"], d["resultat"]), ("fait", 2), (d, trace))
+        self.assertTrue(set(web.OUTILS_AGENT) <= set(trace["outils"]), trace["outils"])
+        self.assertFalse({"publier", "exporter", "creer_production", "importer"} & set(trace["outils"]))
+        self.assertTrue(trace["ailleurs"][0] and trace["creer"][0], trace)
+        self.assertFalse(trace["ici"][0], trace)
+        self.assertEqual(len(self.detail(a, autre)["versions"]), 1)
+        self.assertEqual(self.detail(a, visee)["versions"][-1]["resume"], ["Paroles retirées : « bonjour »."])
 
     def test_3_cli_connexion_mcp_et_postiz(self):
         dossier = self.faux_claude("false")
