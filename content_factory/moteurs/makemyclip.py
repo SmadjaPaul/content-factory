@@ -66,7 +66,6 @@ def _publier(source: Path, sortie: Path) -> None:
     os.close(descripteur)
     try:
         shutil.move(source, nom)  # copie si le dossier de travail est sur un autre disque
-        os.chmod(nom, 0o644)
         os.replace(nom, sortie)
     finally:
         Path(nom).unlink(missing_ok=True)
@@ -265,7 +264,10 @@ class MakeMyClip:
 
             provisoire = travail / "export.mp4"
             if len(groupes) == 1:
-                exporter(composition, provisoire)
+                brut = travail / "lot.mp4"
+                exporter(composition, brut)
+                n = _nombre_images(composition, composition["fps"])
+                self._completer(ffmpeg, brut, provisoire, n, composition["fps"], son=True)
             else:
                 self._assembler(ffmpeg, travail, composition, groupes, exporter, provisoire)
             _publier(provisoire, sortie)
@@ -309,8 +311,7 @@ class MakeMyClip:
             for rang, partie in enumerate(groupes):
                 lot, image, pcm = (travail / f"{rang}{suffixe}" for suffixe in (".mp4", ".image.mp4", ".pcm"))
                 exporter(partie, lot)
-                duree = sum(_duree_ms(c) for c in partie["tracks"][0]["clips"])
-                n = round(duree * fps / 1000)
+                n = _nombre_images(partie, fps)
                 images += n
                 echantillons = round(n * _FREQUENCE_SORTIE / fps)
                 # Longueur exacte (l'AAC ajoute une amorce et un reste), et le même
@@ -325,16 +326,7 @@ class MakeMyClip:
                 with pcm.open("rb") as morceau:
                     shutil.copyfileobj(morceau, son)
                 # Image seule : la durée du son décalerait sinon le lot suivant.
-                # MakeMyClip peut rendre une image de moins (recherche dans une source à 29,97 i/s) :
-                # on la comble en répétant la voisine, sans masquer un écart plus grand.
-                rendues = self._images(ffmpeg, lot)
-                if rendues not in (n - 1, n):  # seul écart connu : une image au début
-                    raise ErreurMoteur(f"lot {rang + 1} incomplet : {rendues} images au lieu de {n}")
-                reencodage = ["-vf", f"fps={fps}:start_time=0,tpad=stop_mode=clone:stop_duration=1",
-                              "-frames:v", str(n), *_ENCODAGE_IMAGE]
-                self._lancer([*base, "-i", str(lot), "-map", "0:v:0",
-                              *(["-c", "copy"] if rendues == n else reencodage), str(image)],
-                             verrou=rendues != n)
+                self._completer(ffmpeg, lot, image, n, fps, rang=rang + 1)
                 lot.unlink()
                 pcm.unlink()
                 liste.append(f"file '{image.name}'\n")
@@ -350,6 +342,25 @@ class MakeMyClip:
                       "-movflags", "+faststart", str(destination)], cwd=travail, verrou=True)
         if (rendues := self._images(ffmpeg, destination)) != images:
             raise ErreurMoteur(f"assemblage incomplet : {rendues} images au lieu de {images}")
+
+    def _completer(self, ffmpeg: str, lot: Path, destination: Path, n: int, fps: float, *,
+                   son: bool = False, rang: int = 1) -> None:
+        """Écrit dans `destination` les `n` images attendues d'un export (avec son son si `son`).
+
+        MakeMyClip peut rendre une image de moins (recherche dans une source à 29,97 i/s) : l'image
+        est alors réencodée, la voisine répétée. Tout autre écart est refusé.
+        """
+        rendues = self._images(ffmpeg, lot)
+        if rendues not in (n - 1, n):  # seul écart connu : une image au début
+            raise ErreurMoteur(f"lot {rang} incomplet : {rendues} images au lieu de {n}")
+        if rendues == n and son:
+            os.replace(lot, destination)
+            return
+        reencodage = ["-vf", f"fps={fps}:start_time=0,tpad=stop_mode=clone:stop_duration=1",
+                      "-frames:v", str(n), *_ENCODAGE_IMAGE]
+        pistes = ["-map", "0:v:0", *(["-map", "0:a:0", "-c:a", "copy", "-movflags", "+faststart"] if son else [])]
+        self._lancer([ffmpeg, "-v", "error", "-nostdin", "-y", "-i", str(lot), *pistes,
+                      *(["-c", "copy"] if rendues == n else reencodage), str(destination)], verrou=rendues != n)
 
     def _images(self, ffmpeg: str, media: Path) -> int:
         sonde = self._lancer([str(Path(ffmpeg).with_name("ffprobe")), "-v", "error", "-select_streams", "v:0",
@@ -379,6 +390,10 @@ class MakeMyClip:
 
 def _duree_ms(clip: Mapping[str, Any]) -> int:
     return round((clip["sourceOutSec"] - clip["sourceInSec"]) * 1000)
+
+
+def _nombre_images(composition: Mapping[str, Any], fps: float) -> int:
+    return round(sum(_duree_ms(c) for c in composition["tracks"][0]["clips"]) * fps / 1000)
 
 
 def _troncons_de_plan(clip: Mapping[str, Any], fps: float, duree_max_ms: int) -> list[dict[str, Any]]:

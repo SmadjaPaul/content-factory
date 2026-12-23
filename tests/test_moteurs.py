@@ -279,6 +279,17 @@ class Ecriture(unittest.TestCase):
             self.assertEqual(sortie.read_bytes(), b"neuf")
             self.assertEqual(sorted(p.name for p in Path(dossier).iterdir()), ["s.mp4"])
 
+    def test_la_publication_suit_le_umask(self):
+        with tempfile.TemporaryDirectory() as dossier:
+            ancien = os.umask(0o027)
+            try:
+                source = Path(dossier, "neuf")
+                source.write_bytes(b"neuf")
+                _publier(source, Path(dossier, "s.mp4"))
+            finally:
+                os.umask(ancien)
+            self.assertEqual(Path(dossier, "s.mp4").stat().st_mode & 0o777, 0o640)
+
     def test_erreur_disque_devient_erreur_metier(self):
         with tempfile.TemporaryDirectory() as dossier:
             fichier = Path(dossier, "f")
@@ -344,6 +355,23 @@ else:
         for ligne, n in ((images[0], 60), (images[2], 20)):
             self.assertIn("-vf fps=25:start_time=0,tpad=stop_mode=clone:stop_duration=1", ligne)
             self.assertIn(f"-frames:v {n} ", ligne)
+
+    def test_l_export_d_un_seul_tenant_est_controle_de_meme(self):
+        with tempfile.TemporaryDirectory() as dossier:
+            self.assembler(dossier, (0, 0, 0))
+            ffmpeg, lot, sortie = (str(Path(dossier, "ffmpeg")), Path(dossier, "lot.mp4"), Path(dossier, "s.mp4"))
+            completer = MakeMyClip({})._completer
+            lot.write_text("49")
+            completer(ffmpeg, lot, sortie, 50, 25, son=True)
+            self.assertEqual(sortie.read_text(), "50")
+            ligne = Path(dossier, "ffmpeg.journal").read_text().splitlines()[-1]
+            self.assertIn("-map 0:a:0 -c:a copy", ligne)
+            lot.write_text("50")
+            completer(ffmpeg, lot, sortie, 50, 25, son=True)
+            self.assertFalse(lot.exists())
+            lot.write_text("48")
+            with self.assertRaisesRegex(ErreurMoteur, "incomplet"):
+                completer(ffmpeg, lot, sortie, 50, 25, son=True)
 
     def test_tout_autre_ecart_est_refuse(self):
         for ecarts in ((-2, 0, 0), (0, -30, 0), (0, 0, 1)):

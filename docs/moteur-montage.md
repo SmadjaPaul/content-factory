@@ -44,8 +44,9 @@ La sortie est écrite d'un seul coup : entière ou absente. `loudness_lufs` : de
 
 Mesures (M1) : plan unique de 2 min 30 en 16:9 → 3750 images, son continu aux deux jonctions
 (décalage 0 ms), pic du dossier de travail 102 Mo ; 10 plans en 9:16 → 490 images, pic 146 Mo.
-Une source à 29,97 i/s peut donner un lot amputé d'une image : elle est répétée avant l'assemblage.
-Un écart plus grand fait échouer le rendu.
+Une source à 29,97 i/s peut donner un export amputé d'une image, par lots ou d'un seul tenant : dans ce
+seul cas il est réencodé, l'image voisine étant répétée. Un export complet n'est pas retouché ; un écart
+plus grand fait échouer le rendu.
 
 Mesure (M1, 10 plans, 19,6 s, 1920×1080) : temps d’export sous le verrou 18,0 s d’un seul tenant,
 13,5 s par lots ; pic disque 261 Mo contre 126 Mo. Mêmes 490 images et 940 800 échantillons,
