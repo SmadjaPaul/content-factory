@@ -14,12 +14,12 @@
 | `CF_NODE` | Node 24 | `node` |
 | `CF_MAKEMYCLIP_CLI` | `dist/cli.js` de MakeMyClip | `$CF_OUTILS/makemyclip/dist/cli.js` |
 | `CF_WHISPER_PATH` | `whisper-cli`, sans VAD | `whisper-cli` |
-| `MAKEMYCLIP_WHISPER_MODEL` | modèle ggml (`small` essayé) | obligatoire |
+| `MAKEMYCLIP_WHISPER_MODEL` | modèle ggml | `$CF_OUTILS/modeles/ggml-large-v3-turbo-q5_0.bin` |
 | `CF_VERROU` | script qui sérialise transcriptions et exports | aucun |
 
 ## Comment ça marche
 
-- `transcrire` : PCM 16 kHz, morceaux de 10 à 28 s coupés dans les pauses, un seul processus
+- `transcrire` : PCM 16 kHz, morceaux de 15 à 28 s coupés dans les pauses, un seul processus
   Whisper, puis recalage de chaque mot sur l'énergie du son (fenêtres de 10 ms).
 - `pauses` : silences d'au moins 200 ms. `parole_non_transcrite` : son audible sans mot
   (hésitation, mot oublié), à ne pas couper comme une pause.
@@ -42,17 +42,30 @@
 
 ## Mesures (M1, 8 Go, vidéo française de 5 min 31, 720p)
 
-- Transcription : environ 40 s machine au repos, 85 à 105 s machine chargée ; 0,93 Go.
+- Transcription (`large-v3-turbo-q5_0`) : 60 s ; 0,92 Go.
 - Export d’environ 25 s : 16 à 28 s par format (jusqu’à 120 s machine chargée) ; 0,7 Go. -14,5 LUFS, crête -1,5 dBFS.
-- Dates des mots, échantillon de 60 mots réécoutés seuls : **20/60** avec le fichier entier
-  et le VAD, **41/60** avec les morceaux sans VAD. La mesure sous-estime (un extrait très
-  court est parfois mal reconnu). Le DTW de whisper.cpp n'aide pas (essai TTS : 111 ms
-  d'erreur moyenne après recalage, contre 3 ms, et incompatible avec le VAD).
+
+## Choix du modèle
+
+Morceaux sans VAD. « Dates » : mots sur 60 retrouvés en réécoutant seul l'extrait à leur date,
+vérificateur `large-v3-turbo`. « Passages » : les deux passages oubliés par `small`
+(« ce matin pour en parler », « puis par la suite ») et la phrase qu'il invente vers 43 s.
+
+| Modèle, coupe minimale | Dates | Passages | Temps | Mémoire |
+|---|---|---|---|---|
+| `small`, 10 s | 52 | 0/2 oubliés retrouvés, 1 phrase inventée | 54 s | 0,93 Go |
+| `small` + DTW, 10 s | 54 | 0/2, 1 inventée | 75 s | 1,0 Go |
+| turbo, 10 s | 55 | 1/2, aucune | 97 s | 0,92 Go |
+| turbo + DTW, 10 s | 56 | 1/2, aucune | 124 s | 0,96 Go |
+| **turbo, 15 s (défaut)** | **57** | **2/2, aucune** | 60 s | 0,92 Go |
+| turbo, 20 s | 50 | 2/2, aucune | 57 s | 0,93 Go |
+
+Les temps varient avec la charge de la machine. Le DTW (qui coupe la « flash attention »)
+n'apporte rien de net : il n'est pas utilisé. Une seule vidéo a servi à ce choix.
 
 ## Limites
 
-- Whisper peut inventer une phrase (vu une fois) ou en oublier (vu deux fois sur les passages exportés).
-- Réécoute de l’export : 66 mots sur 73 communs avec les sous-titres.
+- Whisper peut encore se tromper sur un mot, en inventer ou en oublier : relire la transcription.
 - Les « euh » ne sont pas transcrits.
 - Une coupe entre deux mots enchaînés sans pause tombe dans la voix.
 - `validate_edit_document` aligne les temps sur une image : à 30 i/s, le pas est de 100 ms ;

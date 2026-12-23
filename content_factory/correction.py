@@ -304,17 +304,24 @@ class _Montage:
         """[entrée, sortie, mots] de chaque sous-titre : sans chevauchement, et lisible.
 
         Un sous-titre trop bref prend la place libre après puis avant lui ; sinon
-        il rejoint la ligne voisine. Les regroupements précèdent le choix du texte,
+        il rejoint une ligne voisine, seulement si le tout tient en 42 caractères
+        (de la transcription) ; sinon il reste bref. Les regroupements précèdent le choix du texte,
         pour qu'une correction à cheval sur deux lignes regroupées s'affiche.
         """
+        def tient(*morceaux: Sequence[tuple[int, int, int]]) -> bool:
+            return len(" ".join(self.mots[i]["texte"].strip() for m in morceaux for i, _, _ in m)) <= LIGNE_MAX
+
         places: list[list[Any]] = []
         for bloc in blocs:
             fin_precedente = places[-1][1] if places else 0
             entree = max(self._bas(bloc[0][1]), fin_precedente)
             sortie = min(max(self._haut(bloc[-1][2]), entree + self.pas), duree)
-            if sortie <= entree:  # plus de place : rattaché au sous-titre précédent
-                places[-1][2] += bloc
-                continue
+            if sortie <= entree:  # plus de place à la toute fin du montage
+                precedent = places[-1]
+                if tient(precedent[2], bloc) or precedent[1] - precedent[0] <= self.pas:
+                    precedent[2] += bloc
+                    continue
+                entree = precedent[1] = sortie - self.pas
             places.append([entree, sortie, list(bloc)])
         minimum, k = self._haut(SOUS_TITRE_MIN_MS), 0
         while k < len(places):
@@ -326,13 +333,20 @@ class _Montage:
             if sortie - entree >= minimum or len(places) == 1:
                 k += 1
                 continue
-            # On rejoint la voisine dont la parole est la plus proche.
-            avant = places[k - 1] if k else None
-            apres = places[k + 1] if k + 1 < len(places) else None
-            if avant and (not apres or bloc[0][1] - avant[2][-1][2] <= apres[2][0][1] - bloc[-1][2]):
-                avant[1], avant[2] = sortie, avant[2] + bloc
+            # On rejoint, si la ligne reste assez courte, la voisine dont la parole est la plus proche.
+            voisines = []
+            if k and tient(places[k - 1][2], bloc):
+                voisines.append((bloc[0][1] - places[k - 1][2][-1][2], k - 1))
+            if k + 1 < len(places) and tient(bloc, places[k + 1][2]):
+                voisines.append((places[k + 1][2][0][1] - bloc[-1][2], k + 1))
+            if not voisines:  # deux lignes, dont une brève
+                k += 1
+                continue
+            _, choisie = min(voisines)
+            if choisie < k:
+                places[choisie][1], places[choisie][2] = sortie, places[choisie][2] + bloc
             else:
-                apres[0], apres[2] = entree, bloc + apres[2]
+                places[choisie][0], places[choisie][2] = entree, bloc + places[choisie][2]
             del places[k]
         return places
 

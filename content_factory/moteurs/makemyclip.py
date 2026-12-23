@@ -33,6 +33,7 @@ from .base import ErreurMoteur
 _SOUS_TITRES_VERTICAL = (1 / 30, 0.08, 0.75)
 _SOUS_TITRES_HORIZONTAL = (1 / 20, 0.10, 0.90)
 _LIGNES_MAX = 3
+MODELE_WHISPER = "ggml-large-v3-turbo-q5_0.bin"
 _POLICE = {"fontFamily": "Arial", "fontWeight": 700}
 _FIT = ("contain", "cover", "blur")
 
@@ -110,7 +111,8 @@ class MakeMyClip:
                    langue: str = "fr") -> list[dict[str, Any]]:
         # Pas de VAD (donc pas MAKEMYCLIP_WHISPER_PATH, qui l'ajoute) : il décale les dates des mots.
         whisper = self._outil("CF_WHISPER_PATH", "whisper-cli")
-        modele = self._fichier("MAKEMYCLIP_WHISPER_MODEL")
+        modele = self._fichier("MAKEMYCLIP_WHISPER_MODEL",
+                               f"{self.env.get('CF_OUTILS', '')}/modeles/{MODELE_WHISPER}")
         pcm = self._pcm(media, "-", "-f", "s16le")
         niveaux = audio.energies(pcm)
         morceaux = audio.troncons(niveaux)
