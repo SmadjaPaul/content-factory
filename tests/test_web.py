@@ -874,6 +874,21 @@ esac
             self.assertEqual(self.demander(a, pid, "lent")["etat"], "echec")
         self.assertFalse(vivant(lances[0]))
 
+    def test_apercu_hors_de_la_limite_de_file(self):
+        a = self.client()
+        pid = self.production(a)
+        demandes = [a.json("POST", f"/api/productions/{pid}/demandes", {"message": f"coupe {i}"})[1]["id"]
+                    for i in range(web.TRAVAUX_EN_ATTENTE_MAX)]
+        self.assertEqual(a.json("POST", f"/api/productions/{pid}/demandes", {"message": "de trop"})[0], 429)
+        self.app.traiter_un(("correction",))
+        premiere = a.json("GET", f"/api/demandes/{demandes[0]}")[1]
+        self.assertEqual((premiere["etat"], premiere["resultat"], premiere["raison"]), ("fait", 2, None))
+        self.assertEqual(a.json("POST", f"/api/demandes/{demandes[0]}/relancer")[0], 409)
+        # File de nouveau pleine : le retour crée bien sa version et ne répond pas « trop de travaux ».
+        self.assertEqual(a.json("POST", f"/api/productions/{pid}/demandes", {"message": "encore"})[0], 202)
+        statut, objet = a.json("POST", f"/api/productions/{pid}/revenir", {"version": 1, "version_attendue": 2})
+        self.assertEqual((statut, objet.get("version")), (201, 3), objet)
+
     def test_8_textes(self):
         page, script = (web.PAGE / "index.html").read_text(), (web.PAGE / "app.js").read_text()
         self.assertNotIn('$("rush").hidden', script)

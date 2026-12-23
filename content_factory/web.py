@@ -266,7 +266,8 @@ class Application:
     # -- Travaux ---------------------------------------------------------------
 
     def ajouter(self, utilisateur: str, production: str, sorte: str, *, version: Optional[int] = None,
-                ratio: Optional[str] = None, message: Optional[str] = None) -> str:
+                ratio: Optional[str] = None, message: Optional[str] = None, borne: bool = True) -> str:
+        """``borne=False`` : travail que le serveur ajoute lui-même, hors de la limite de la file."""
         with self._sql_verrou:
             if sorte != "correction":
                 for t in self.sql("select id from travaux where utilisateur=? and production=? and sorte=? and "
@@ -274,8 +275,8 @@ class Application:
                                   utilisateur, production, sorte, version, ratio):
                     return t["id"]
             attente = self.sql("select count(*) from travaux where utilisateur=? and "
-                               "etat in ('en_attente','en_cours')", utilisateur)[0][0]
-            if attente >= TRAVAUX_EN_ATTENTE_MAX:
+                               "sorte != 'apercu' and etat in ('en_attente','en_cours')", utilisateur)[0][0]
+            if borne and attente >= TRAVAUX_EN_ATTENTE_MAX:
                 raise Refus(429, "Trop de travaux en attente : patientez.")
             prefixe = {"correction": "dem", "export": "exp"}.get(sorte, "tra")
             identifiant = f"{prefixe}_{uuid.uuid4().hex}"
@@ -350,12 +351,17 @@ class Application:
                 self._finir(t["id"], "echec", raison=raison)
 
     def ajouter_apercu(self, utilisateur: str, production: str, version: int) -> None:
-        atelier = self.atelier(utilisateur)
+        """Suite d'un travail déjà réussi : ni la limite ni une erreur ici ne doit le faire échouer.
+        La page propose « Préparer la vidéo » si l'aperçu manque."""
         try:
-            ratio = next(p["ratio"] for p in atelier.lister_productions() if p["production_id"] == production)
-        finally:
-            atelier.fermer()
-        self.ajouter(utilisateur, production, "apercu", version=version, ratio=ratio)
+            atelier = self.atelier(utilisateur)
+            try:
+                ratio = next(p["ratio"] for p in atelier.lister_productions() if p["production_id"] == production)
+            finally:
+                atelier.fermer()
+            self.ajouter(utilisateur, production, "apercu", version=version, ratio=ratio, borne=False)
+        except Exception as erreur:
+            print(f"aperçu non ajouté : {type(erreur).__name__}: {erreur}", file=sys.stderr)
 
     # -- Travailleur -----------------------------------------------------------
 
