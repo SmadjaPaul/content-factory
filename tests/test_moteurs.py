@@ -299,6 +299,36 @@ class Ecriture(unittest.TestCase):
             self.assertEqual((fin.returncode, list(Path(dossier).iterdir())), (143, []))
 
 
+class Alignement(unittest.TestCase):
+    def test_bornes_elargies_jusqu_aux_pauses_et_duree_minimale(self):
+        niveaux = audio.energies(pcm((500, 0), (1000, 8000), (400, 0), (600, 8000), (500, 0)))
+        portees = [{"texte": t, "debut_ms": a, "fin_ms": b}
+                   for t, a, b in [("un", 520, 640), ("à", 1000, 1020), ("deux", 1040, 1400), ("trois", 1960, 2300)]]
+        mots = audio.borner(portees, niveaux)
+        self.assertEqual([m["texte"] for m in mots], ["un", "à", "deux", "trois"])
+        self.assertTrue(all(m["fin_ms"] - m["debut_ms"] >= 80 for m in mots), mots)
+        self.assertTrue(all(a["fin_ms"] <= b["debut_ms"] for a, b in zip(mots, mots[1:])), mots)
+        self.assertEqual((mots[2]["fin_ms"], mots[3]["debut_ms"]), (1500, 1900))
+
+    def test_zones_suspectes_mot_etire_ou_voix_sans_mot(self):
+        niveaux = audio.energies(pcm((6000, 8000)))
+        mots = [{"texte": "oui", "debut_ms": 0, "fin_ms": 2000}, {"texte": "non", "debut_ms": 3500, "fin_ms": 3800}]
+        self.assertEqual(audio.zones_suspectes(mots, niveaux), [(0, 2000), (2000, 3500)])
+
+    def test_reprise_cachee_sous_un_mot_etire(self):
+        avant = "Comment ? comment vous préparez".split()
+        entendu = "comment vous préparez justement pour".split()
+        self.assertEqual(audio.reprise_dans_portee(avant, ["justement"], entendu), entendu[:3])
+        self.assertEqual(audio.reprise_dans_portee(avant, ["justement"], ["autre", "chose", "justement"]), [])
+
+    def test_mots_avales_repetition_ou_double_ecoute(self):
+        connus = "alors il a dit oui".split()
+        self.assertEqual(audio.mots_avales(connus, [(0, "alors il a il a dit oui".split())]), {1: ["il", "a"]})
+        ajout = "alors il a vraiment très bien dit oui".split()  # ne répète rien
+        self.assertEqual(audio.mots_avales(connus, [(0, ajout)]), {})
+        self.assertEqual(audio.mots_avales(connus, [(0, ajout), (0, ajout)]), {3: ["vraiment", "très", "bien"]})
+
+
 class Son(unittest.TestCase):
     #: silence 1 s, voix 1 s, silence 1 s, voix 1 s, silence 1 s
     NIVEAUX = audio.energies(pcm((1000, 0), (1000, 8000), (1000, 0), (1000, 8000), (1000, 0)))
