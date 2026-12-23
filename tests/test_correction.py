@@ -2,8 +2,10 @@
 
 import copy
 import json
+import os
 import random
 import unittest
+from pathlib import Path
 
 from content_factory.correction import appliquer, document_initial, lire_montage, schema
 from content_factory.edit import validate_edit_document
@@ -70,6 +72,28 @@ class Cas(unittest.TestCase):
             appliquer(document, mots, list(operations))
         self.assertEqual(original, document)
 
+    def coherent(self, document, mots):
+        """Ni son répété, ni scission perdue, ni texte corrigé ignoré, sous-titres dans l'ordre."""
+        self.assertEqual([], validate_edit_document(document))
+        clips = sorted(piste(document, "video")["clips"], key=lambda c: (c["source_id"], c["in_ms"]))
+        for a, b in zip(clips, clips[1:]):
+            if a["source_id"] == b["source_id"]:
+                self.assertLessEqual(a["out_ms"], b["in_ms"], f"source répétée : {a['id']} et {b['id']}")
+        plans = lire_montage(document, mots)["plans"]
+        lecture = [i for plan in plans for i in plan["mots"]]
+        self.assertEqual(len(lecture), len(set(lecture)), "mot entendu deux fois")
+        premiers = {plan["mots"][0] for plan in plans if plan["mots"]}
+        self.assertFalse(set(document["correction"]["scissions"]) & set(lecture) - premiers, "scission perdue")
+        if not document["subtitles"]["burn_in"]:
+            return
+        cues = piste(document, "subtitle")["cues"]
+        self.assertEqual(lecture, [w["id"] for c in cues for w in c["words"]])
+        affiche = " ".join(c["text"] for c in cues)
+        for zone in document["correction"]["texte"]:
+            places = [lecture.index(i) for i in zone["mots"] if i in lecture]
+            if len(places) == len(zone["mots"]) and places == list(range(places[0], places[0] + len(places))):
+                self.assertIn(zone["texte"], affiche, "texte corrigé ignoré")
+
     def invariants(self, document, mots):
         self.assertEqual([], validate_edit_document(document))
         pas = {25: 40, 50: 20}[document["timebase"]["fps"]]
@@ -83,6 +107,7 @@ class Cas(unittest.TestCase):
             if len(cues) > 1 and cue["out_ms"] - cue["in_ms"] < 700:  # brève : aucune voisine ne pouvait l'accueillir
                 for voisine in origine[max(0, k - 1):k] + origine[k + 1:k + 2]:
                     self.assertGreater(len(voisine) + 1 + len(origine[k]), 42, (voisine, origine[k]))
+        self.coherent(document, mots)
         clips = piste(document, "video")["clips"]
         self.assertEqual(len(clips), len({c["id"] for c in clips}))
         depart = 0
@@ -396,8 +421,8 @@ class TestRelecture(Cas):
         self.appliquer(self.document, {"op": "corriger_sous_titre", "sous_titre_id": 0, "texte": "a" * 200})
 
 
-# « les Jeux palais | américains. » : le nom est à cheval sur deux lignes.
-JEUX = transcription([(1000, "Pas pour ces Jeux-ci, les Jeux palais américains."),
+# « les projets inter | nationaux. » : le mot est à cheval sur deux lignes.
+JEUX = transcription([(1000, "Ceci vaut pour tous les projets inter nationaux."),
                       (6000, "Merci beaucoup à vous.")])
 
 
@@ -411,14 +436,14 @@ class TestParPhrases(Cas):
         return nouveau, resume
 
     def test_corriger_a_cheval_sur_deux_lignes(self):
-        self.assertEqual("américains.", textes(self.document)[1])
-        operation = {"op": "corriger_texte", "premier_mot": 5, "dernier_mot": 7, "texte": "Jeux panaméricains."}
+        self.assertEqual("nationaux.", textes(self.document)[1])
+        operation = {"op": "corriger_texte", "premier_mot": 5, "dernier_mot": 7, "texte": "projets internationaux."}
         nouveau, _ = self.appliquer_resume(self.document, operation)
-        self.assertEqual("Pas pour ces Jeux-ci, les Jeux panaméricains.", " ".join(textes(nouveau)[:-1]))
+        self.assertEqual("Ceci vaut pour tous les projets internationaux.", " ".join(textes(nouveau)[:-1]))
         self.assertTrue(all(len(t) <= 42 for t in textes(nouveau)))
         self.assertEqual(textes(self.document)[-1], textes(nouveau)[-1])
         coupe, resume = self.appliquer_resume(nouveau, {"op": "supprimer_mots", "premier_mot": 7, "dernier_mot": 7})
-        self.assertIn("palais", " ".join(textes(coupe)))
+        self.assertIn("inter", textes(coupe)[0].split() + textes(coupe)[1].split())
         self.assertIn("entamée", resume[0])
         rendu, _ = self.appliquer_resume(coupe, {"op": "retablir_mots", "premier_mot": 7, "dernier_mot": 7})
         self.assertEqual(textes(nouveau), textes(rendu))
@@ -428,16 +453,16 @@ class TestParPhrases(Cas):
 
     def test_une_zone_deja_corrigee_se_corrige_en_entier(self):
         nouveau = self.appliquer(self.document, {"op": "corriger_texte", "premier_mot": 6, "dernier_mot": 7,
-                                                 "texte": "panaméricains."}, mots=JEUX)
+                                                 "texte": "internationaux."}, mots=JEUX)
         self.refuse(nouveau, {"op": "corriger_texte", "premier_mot": 7, "dernier_mot": 8, "texte": "x"},
                     mots=JEUX, motif="toute cette zone")
         rendu = self.appliquer(nouveau, {"op": "corriger_texte", "premier_mot": 6, "dernier_mot": 7,
-                                         "texte": "palais américains."}, mots=JEUX)
+                                         "texte": "inter nationaux."}, mots=JEUX)
         self.assertEqual(textes(self.document), textes(rendu))
 
     def test_ligne_partielle_signalee(self):
         _, resume = self.appliquer_resume(self.document, {"op": "corriger_sous_titre", "sous_titre_id": 0,
-                                                          "texte": "Pas pour les jeux."})
+                                                          "texte": "Cela vaut pour tous."})
         self.assertIn("corriger_texte", resume[0])
         _, resume = self.appliquer_resume(self.document, {"op": "corriger_sous_titre", "sous_titre_id": 8,
                                                           "texte": "Merci à vous."})
@@ -491,6 +516,126 @@ class TestParPhrases(Cas):
         self.assertLessEqual(entree, 1815)
         self.assertIn("Pas de creux", resume[0])
         self.assertIn("mot retiré", resume[0])
+
+
+REEL = json.loads((Path(__file__).parent / "fixtures" / "v1" / "mots-dates-reelles.json").read_text("utf-8"))
+
+
+def reels(depart=0, nombre=None):
+    """Extrait des mots réels, renumérotés à partir de 0, et son montage initial.
+
+    La fixture garde les dates et les longueurs, pas le texte. La variable
+    CF_MOTS_REELS peut désigner le `mots.json` d'origine, jamais commité.
+    """
+    local = os.environ.get("CF_MOTS_REELS")
+    if local and Path(local).is_file():
+        tous = [(m["texte"], m["debut_ms"], m["fin_ms"]) for m in json.loads(Path(local).read_text("utf-8"))]
+    else:
+        tous = REEL["mots"]
+    extrait = tous[depart:None if nombre is None else depart + nombre]
+    mots = [{"id": i, "source_id": "src-1", "texte": t, "debut_ms": a, "fin_ms": b}
+            for i, (t, a, b) in enumerate(extrait)]
+    pauses = [{"debut_ms": a, "fin_ms": b} for a, b in REEL["pauses"]]
+    return mots, document_initial(mots, [source("src-1", REEL["duree_ms"])], pauses, production_id=PRODUCTION)
+
+
+def mots_op(nom, premier, dernier, **champs):
+    return {"op": nom, "premier_mot": premier, "dernier_mot": dernier, **champs}
+
+
+def bord_op(nom, clip_id, bord, ms):
+    return {"op": nom, "clip_id": clip_id, "bord": bord, "ms": ms}
+
+
+class TestSequencesReelles(Cas):
+    """Séquences de la relecture, sur les dates de mots d'une vraie transcription."""
+
+    def rejouer(self, depart, nombre, *appels):
+        """Chaque appel passe en gardant les invariants, ou est refusé avec un message."""
+        mots, document = reels(depart, nombre)
+        refus = []
+        for operations in appels:
+            try:
+                nouveau, _ = appliquer(document, mots, operations)
+            except InvalidRequest as erreur:
+                self.assertNotIn("mal formée", str(erreur))
+                refus.append(str(erreur))
+                continue
+            self.coherent(nouveau, mots)
+            document = nouveau
+        return mots, document, refus
+
+    def test_scission_au_bon_mot(self):
+        mots, document = reels()
+        lecture = [i for p in lire_montage(document, mots)["plans"] for i in p["mots"]]
+        for i in (105, 675, 871):
+            for mot, avant in ((i, None), (0, i)):
+                nouveau = self.appliquer(document, mots_op("deplacer_mots", mot, mot, avant_mot=avant), mots=mots)
+                attendu = [x for x in lecture if x != mot]
+                attendu.insert(len(attendu) if avant is None else attendu.index(avant), mot)
+                self.assertEqual(attendu, [x for p in lire_montage(nouveau, mots)["plans"] for x in p["mots"]])
+
+    def test_texte_corrige_apres_deplacement(self):
+        phrase = "une phrase nettement plus longue que les autres pour déborder la ligne"
+        _, document, refus = self.rejouer(271, 15, [mots_op("deplacer_mots", 6, 10, avant_mot=2)],
+                                          [mots_op("corriger_texte", 2, 11, texte=phrase)])
+        self.assertEqual([], refus)
+        self.assertIn(phrase, " ".join(textes(document)))
+        _, document, refus = self.rejouer(613, 30, [{"op": "scinder_plan", "avant_mot": 23}],
+                                          [{"op": "deplacer_plan", "clip_id": "plan-2", "position": 1}],
+                                          [mots_op("corriger_texte", 0, 29, texte="un autre texte")])
+        self.assertEqual([], refus)
+        self.assertIn("un autre texte", " ".join(textes(document)))
+        _, _, refus = self.rejouer(
+            572, 30,
+            [{"op": "cadrer", "clip_id": "plan-1", "x": 0.2, "y": 0.5}, mots_op("supprimer_mots", 16, 18),
+             mots_op("deplacer_mots", 25, 25, avant_mot=29)],
+            [bord_op("raccourcir", "plan-1", "fin", 2000)], [mots_op("deplacer_mots", 25, 29, avant_mot=21)],
+            [{"op": "corriger_sous_titre", "sous_titre_id": 29, "texte": "Prénom Nom,"}],
+            [mots_op("supprimer_mots", 3, 3)])
+
+    def test_aucun_son_repete(self):
+        self.rejouer(
+            609, 60,
+            [mots_op("deplacer_mots", 22, 25, avant_mot=32), {"op": "volume", "clip_id": "plan-1", "gain_db": 3},
+             {"op": "scinder_plan", "avant_mot": 4}],
+            [mots_op("deplacer_mots", 26, 30, avant_mot=36), {"op": "volume", "clip_id": "plan-3", "gain_db": -3},
+             bord_op("raccourcir", "plan-3", "fin", 500)],
+            [{"op": "supprimer_plan", "clip_id": "plan-4"}], [mots_op("retablir_mots", 18, 57)])
+        self.rejouer(
+            747, 30,
+            [{"op": "corriger_sous_titre", "sous_titre_id": 29, "texte": "un autre texte"},
+             bord_op("raccourcir", "plan-2", "debut", 500), mots_op("supprimer_mots", 4, 5)],
+            [{"op": "deplacer_plan", "clip_id": "plan-1", "position": 2}], [mots_op("retablir_mots", 1, 29)])
+        self.rejouer(
+            39, 30,
+            [mots_op("deplacer_mots", 8, 18, avant_mot=None), bord_op("raccourcir", "plan-1", "debut", 100),
+             mots_op("supprimer_mots", 12, 22)], [mots_op("retablir_mots", 11, 27)])
+
+    def test_scission_conservee_apres_suppressions_et_retablissements(self):
+        _, document, _ = self.rejouer(
+            17, 60,
+            [bord_op("raccourcir", "plan-1", "debut", 1), mots_op("deplacer_mots", 25, 26, avant_mot=28),
+             mots_op("corriger_texte", 59, 59, texte="A B C D E F")],
+            [mots_op("supprimer_mots", 26, 28)], [mots_op("retablir_mots", 27, 27)],
+            [mots_op("retablir_mots", 25, 30)])
+        self.assertTrue(document["correction"]["scissions"])
+        mots = [{"id": i, "source_id": "cam", "texte": t, "debut_ms": a, "fin_ms": b} for i, (t, a, b) in
+                enumerate((("un", 1000, 1400), ("deux", 1400, 1810), ("trois", 1815, 2200), ("quatre", 2200, 2600)))]
+        document = self.appliquer(montage(mots), {"op": "scinder_plan", "avant_mot": 2}, mots=mots)
+        for premier, dernier in ((1, 1), (2, 2), (1, 2)):
+            coupe = self.appliquer(document, mots_op("supprimer_mots", premier, dernier), mots=mots)
+            for i in range(premier, dernier + 1):
+                coupe = self.appliquer(coupe, mots_op("retablir_mots", i, i), mots=mots)
+            self.assertEqual([b[1:] for b in bornes(document)], [b[1:] for b in bornes(coupe)])
+
+    def test_rallonger_s_arrete_au_plan_voisin(self):
+        document = montage(couper_ms=1000, marge_ms=320)
+        for clip_id, bord in (("plan-2", "debut"), ("plan-1", "fin")):
+            nouveau, resume = appliquer(document, MOTS, [bord_op("rallonger", clip_id, bord, 5000)])
+            self.invariants(nouveau, MOTS)
+            self.assertIn("borné au plan voisin", resume[0])
+            self.refuse(nouveau, bord_op("rallonger", clip_id, bord, 40), motif="voisin|rallongé")
 
 
 class TestDepot(unittest.TestCase):
@@ -590,6 +735,15 @@ class TestAleatoire(Cas):
         else:
             autres = [b for b in bornes(avant) if b[0] != champs["clip_id"]]
             self.assertEqual(autres, [b for b in bornes(apres) if b[0] != champs["clip_id"]])
+        ordre = [[i for p in lire_montage(d, mots)["plans"] for i in p["mots"]] for d in (avant, apres)]
+        if nom == "deplacer_mots":
+            bloc = [i for i in ordre[0] if champs["premier_mot"] <= i <= champs["dernier_mot"]]
+            reste = [i for i in ordre[0] if i not in bloc]
+            k = len(reste) if champs["avant_mot"] is None else reste.index(champs["avant_mot"])
+            self.assertEqual(reste[:k] + bloc + reste[k:], ordre[1])
+        elif nom != "deplacer_plan":
+            self.assertEqual([i for i in ordre[0] if i in ordre[1]], [i for i in ordre[1] if i in ordre[0]])
+        self.assertTrue(set(avant["correction"]["scissions"]) <= set(apres["correction"]["scissions"]))
         textes_avant, textes_apres = avant["correction"]["texte"], apres["correction"]["texte"]
         if nom not in ("corriger_sous_titre", "corriger_texte"):
             self.assertEqual(textes_avant, textes_apres)
