@@ -668,6 +668,44 @@ class RenduReel(unittest.TestCase):
             self.assertAlmostEqual(float(sonde["format"]["duration"]), 4.0, delta=0.15)
             self.assertEqual(list(Path(dossier, "t").iterdir()), [])
 
+    def test_pause_au_milieu_images_duree_et_son(self):
+        ffmpeg = os.environ["MAKEMYCLIP_FFMPEG_PATH"]
+        ffprobe = str(Path(ffmpeg).with_name("ffprobe"))
+        for ratio, taille in (("16:9", (1920, 1080)), ("9:16", (1080, 1920))):
+            with self.subTest(ratio), tempfile.TemporaryDirectory() as dossier:
+                # Mire qui change à chaque image ; son fort, sauf un fond faible de 2 à 3 s.
+                media = Path(dossier, "mire.mp4")
+                subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc=s=640x360:r=25:d=6",
+                                "-f", "lavfi", "-i", "sine=f=300:d=6", "-af",
+                                "volume='if(between(t,2,3),0.02,1)':eval=frame", "-shortest",
+                                "-pix_fmt", "yuv420p", str(media)], check=True)
+                doc = document(sha=hashlib.sha256(media.read_bytes()).hexdigest())
+                for piste in doc["tracks"][:2]:
+                    piste["clips"][1].update(start_ms=2600, pause_avant_ms=600)
+                doc["duration_ms"] = doc["output"]["duration_ms"] = 4600
+                sortie = MakeMyClip().rendre(doc, {"src": media}, ratio, Path(dossier, "s.mp4"), Path(dossier, "t"))
+                image, son = json.loads(subprocess.run(
+                    [ffprobe, "-v", "error", "-show_entries", "stream=width,height,nb_frames,duration",
+                     "-of", "json", str(sortie)], check=True, capture_output=True).stdout)["streams"]
+                self.assertEqual((image["width"], image["height"]), taille)
+                self.assertEqual(int(image["nb_frames"]), 115)
+                self.assertAlmostEqual(float(image["duration"]), 4.6, delta=0.001)
+                self.assertAlmostEqual(float(son["duration"]), 4.6, delta=0.03)
+
+                def mesurer(*filtres):
+                    return subprocess.run([ffmpeg, "-hide_banner", "-nostats", "-i", str(sortie), *filtres,
+                                           "-f", "null", "-"], check=True, capture_output=True, text=True).stderr
+
+                def volume(debut):
+                    rapport = mesurer("-af", f"atrim={debut}:{debut + 0.4},volumedetect", "-vn")
+                    return float(rapport.split("mean_volume:")[1].split("dB")[0])
+
+                self.assertLess(volume(2.1), volume(0.5) - 20)  # la pause porte le fond, pas la voix
+                self.assertGreater(volume(2.1), -80)  # et pas un silence numérique
+                fige = mesurer("-vf", "freezedetect=n=-50dB:d=0.4", "-an")
+                self.assertAlmostEqual(float(fige.split("freeze_start:")[1].split()[0]), 2.0, delta=0.08)
+                self.assertEqual(list(Path(dossier, "t").iterdir()), [])
+
     def test_montage_de_plusieurs_lots_garde_images_et_duree(self):
         ffmpeg = os.environ["MAKEMYCLIP_FFMPEG_PATH"]
         with tempfile.TemporaryDirectory() as dossier:

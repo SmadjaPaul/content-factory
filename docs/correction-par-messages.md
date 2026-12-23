@@ -60,7 +60,8 @@ schema  # schéma JSON des arguments {"operations": [...]}
 scindé au besoin, et le clip qui commence à `avant_mot` porte `pause_avant_ms`. Au rendu, sa première
 image est figée pendant cette durée, avec le fond sonore de la pièce (le silence mesuré le plus proche,
 répété) ou un silence s'il n'y en a pas. `start_ms` et les sous-titres suivants sont décalés d'autant ;
-une ligne à cheval reste affichée pendant la pause. Quand les deux mots s'enchaînent sans creux, la
+une ligne à cheval reste affichée pendant la pause. Une ligne dite d'un seul côté ne
+déborde pas sur la pause, quitte à rester brève. Quand les deux mots s'enchaînent sans creux, la
 coupe tombe dans la voix (le résumé le dit) et les lignes voisines peuvent perdre une image ou se
 regrouper autrement, comme avec `scinder_plan`.
 
