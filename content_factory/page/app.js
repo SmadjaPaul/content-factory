@@ -132,6 +132,7 @@ function lecteur(zone, n) {
   si(zone, [courante, n, v.video, travail && travail.etat, travail && travail.raison], () => {
     if (v.video) {
       $(zone).replaceChildren(el("video", null, { controls: "", preload: "metadata", playsinline: "",
+        class: fiche.production.ratio === "9:16" ? "vertical" : "horizontal",
         src: `/api/productions/${courante}/versions/${n}/video`, "aria-label": `Version ${n}` }));
       return;
     }

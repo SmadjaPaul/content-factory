@@ -34,6 +34,8 @@ button:disabled { opacity: .45; cursor: default; }
 .vide { color: var(--doux); }
 .pastille { display: inline-block; margin: 0; padding: .15rem .7rem; border: 1px solid var(--ligne); border-radius: 99px; font-size: .9rem; }
 video { display: block; width: 100%; max-height: 70vh; background: #000; border-radius: 8px; margin-top: .5rem; }
+video.horizontal { aspect-ratio: 16 / 9; }
+video.vertical { aspect-ratio: 9 / 16; }
 progress { width: 100%; margin-top: .5rem; }
 .deux { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin-bottom: .75rem; }
 .travail { margin: .75rem 0 0; padding: .6rem .8rem; border-left: 4px solid var(--accent); background: var(--carte); border-radius: 6px; }

@@ -85,6 +85,11 @@ shell). `{mcp_config}` y désigne le fichier de configuration MCP ; les variable
 Au redémarrage, un travail interrompu passe en échec (sauf une demande qui avait
 déjà créé sa version) et les demandes en attente d'agent repartent.
 
+La CLI `claude` doit être connectée (`claude` puis `/login` dans un terminal) et la
+page lancée depuis ce terminal : un programme lancé depuis une session de
+l'application Claude n'utilise pas sa connexion. La page affiche alors « agent non
+connecté ».
+
 La validation reste un geste humain dans la page : aucun outil d'agent ne l'offre.
 
 ## Tests

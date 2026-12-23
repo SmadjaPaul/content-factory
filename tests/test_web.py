@@ -33,6 +33,8 @@ o = dict(zip(args[::2], args[1::2]))
 Path(sys.argv[2]).write_text(json.dumps({"message": message, "args": o, "argv": sys.argv}))
 if message == "echec":
     print("detail " + o["--racine"], file=sys.stderr); sys.exit(3)
+if message == "deconnecte":
+    print("Not logged in"); sys.exit(1)
 if message == "lent":
     time.sleep(60)
 if message == "rien":
@@ -237,6 +239,10 @@ class Parcours(Cas):
         self.assertIn("sans créer de nouvelle version", d["raison"])
         self.assertIn("[chemin]", d["reponse"])
         self.assertNotIn(str(self.tmp), d["reponse"])
+        with mock.patch("sys.stderr"):
+            d = self.demander(a, pid, "deconnecte")
+        self.assertEqual(d["etat"], "bloque")
+        self.assertIn("/login", d["raison"])
         self.app.delai_agent_s = 0.5
         debut = time.monotonic()
         with mock.patch("sys.stderr"):

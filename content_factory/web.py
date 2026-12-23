@@ -333,6 +333,9 @@ class Application:
                 self.ajouter_apercu(utilisateur, production, version)
             elif code is None:
                 self._finir(identifiant, "echec", raison=f"L'agent a dépassé le délai de {self.delai_agent_s:g} s.")
+            elif code and "Not logged in" in sortie:
+                self._finir(identifiant, "bloque", raison="L'agent n'est pas connecté : dans un terminal, "
+                            "lancez « claude » puis « /login », et relancez la demande.")
             elif code:
                 self._finir(identifiant, "echec", raison=f"L'agent a échoué (code {code}). "
                             "Détail dans le terminal du serveur.")
