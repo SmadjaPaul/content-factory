@@ -91,10 +91,10 @@ class Traduction(unittest.TestCase):
         self.assertFalse(any("transform" in c for c in meme_forme))
 
     def test_troncons_coupent_dans_les_pauses(self):
-        niveaux = audio.energies(pcm((12000, 8000), (1000, 0), (12000, 8000), (1000, 0), (40000, 8000)))
+        niveaux = audio.energies(pcm((16000, 8000), (1000, 0), (16000, 8000), (1000, 0), (40000, 8000)))
         morceaux = audio.troncons(niveaux)
-        self.assertEqual(morceaux[:2], [(0, 12500), (12500, 25500)])
-        self.assertEqual(morceaux[-1][1], 66000)
+        self.assertEqual(morceaux[:2], [(0, 16500), (16500, 33500)])
+        self.assertEqual(morceaux[-1][1], 74000)
         self.assertTrue(all(b - a <= 28000 for a, b in morceaux))
         self.assertEqual(audio.troncons(audio.energies(pcm((3000, 0)))), [])
 

@@ -58,9 +58,9 @@ def silences(niveaux: Sequence[float], minimum_ms: int = CREUX_MS) -> list[tuple
     return plages
 
 
-def troncons(niveaux: Sequence[float], minimum_ms: int = 10_000,
+def troncons(niveaux: Sequence[float], minimum_ms: int = 15_000,
              maximum_ms: int = 28_000) -> list[tuple[int, int]]:
-    """Découpe en morceaux de 10 à 28 s, au milieu des pauses.
+    """Découpe en morceaux de 15 à 28 s, au milieu des pauses.
 
     Sur un fichier entier, Whisper dérive de plusieurs secondes ; par morceaux,
     l'erreur reste bornée. Les morceaux sans voix sont écartés.
