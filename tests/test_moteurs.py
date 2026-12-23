@@ -18,7 +18,7 @@ from unittest import mock
 
 from content_factory.errors import ContentFactoryError, DependencyMissing, InvalidRequest
 from content_factory.moteurs import ErreurMoteur, MakeMyClip, audio
-from content_factory.moteurs.makemyclip import lots, mots_de_whisper, traduire
+from content_factory.moteurs.makemyclip import _publier, lots, mots_de_whisper, traduire
 
 
 def document(plans=((0, 2000), (3000, 5000)), sha="0" * 64, cues=()):
@@ -32,7 +32,7 @@ def document(plans=((0, 2000), (3000, 5000)), sha="0" * 64, cues=()):
         "timebase": {"fps": 25, "unit": "ms"}, "duration_ms": depart,
         "ratio": {"name": "16:9", "width": 1920, "height": 1080},
         "sources": [{"id": "src", "media_asset_id": "asset_" + "0" * 32, "sha256": sha,
-                     "object_ref": {"bucket": "b", "key": "k"}, "duration_ms": 10000}],
+                     "object_ref": {"bucket": "b", "key": "k"}, "duration_ms": max(10000, *(b for _, b in plans))}],
         "tracks": [{"id": "v", "kind": "video", "clips": video},
                    {"id": "a", "kind": "audio", "clips": [{**c, "id": "son-" + c["id"]} for c in video]},
                    {"id": "s", "kind": "subtitle", "language": "fr-FR", "cues": list(cues)}],
@@ -229,6 +229,74 @@ class Lots(unittest.TestCase):
             with self.assertRaises(ErreurMoteur):
                 moteur.rendre(doc, {"src": media}, "16:9", Path(dossier, "s.mp4"), Path(dossier, "t"))
             self.assertEqual(list(Path(dossier, "t").iterdir()), [])
+
+
+class PlanLong(unittest.TestCase):
+    def test_decoupe_en_troncons_contigus_alignes(self):
+        cues = [{"index": 1, "in_ms": 49000, "out_ms": 51000, "text": "à cheval"}]
+        comp = traduire(document(((1000, 151000),), cues=cues), "9:16", {"x": 0.7})
+        comp["tracks"][0]["clips"][0]["effects"] = [{"type": "volume", "gain": 0.5},
+                                                    {"type": "fadeIn", "durationSec": 0.5},
+                                                    {"type": "fadeOut", "durationSec": 1.0}]
+        parties = lots(comp)
+        plans = [p["tracks"][0]["clips"][0] for p in parties]
+        self.assertEqual([(c["sourceInSec"], c["sourceOutSec"]) for c in plans], [(1, 51), (51, 101), (101, 151)])
+        self.assertEqual([c["suite"] for c in plans], [False, True, True])
+        self.assertEqual([c["transform"] for c in plans], [{"x": 0.7, "y": 0.5}] * 3)
+        self.assertEqual([[e["type"] for e in c["effects"]] for c in plans],
+                         [["volume", "fadeIn"], ["volume"], ["volume", "fadeOut"]])
+        self.assertEqual([[(t["startSec"], t["durationSec"]) for t in p["tracks"][1]["clips"]]
+                          if len(p["tracks"]) > 1 else [] for p in parties], [[(49, 1)], [(0, 1)], []])
+
+    def test_pas_de_miette_ni_de_demi_image(self):
+        for duree in (60040, 123480, 599960):
+            durees = [round((c["sourceOutSec"] - c["sourceInSec"]) * 1000)
+                      for p in lots(traduire(document(((0, duree),)), "16:9")) for c in p["tracks"][0]["clips"]]
+            self.assertEqual(sum(durees), duree)
+            self.assertTrue(all(30000 <= d <= 60000 and d % 40 == 0 for d in durees), durees)
+
+    def test_volume_cible_borne(self):
+        for cible in (-31, -8, -70, float("nan")):
+            with self.subTest(cible), self.assertRaisesRegex(InvalidRequest, "loudness_lufs"):
+                traduire({**document(), "audio": {"loudness_lufs": cible}}, "16:9")
+        for cible in (-30, -9):
+            doc = {**document(), "audio": {"loudness_lufs": cible}}
+            self.assertEqual(traduire(doc, "16:9")["loudness"], {"targetLufs": cible})
+
+
+class Ecriture(unittest.TestCase):
+    def test_publication_entiere_ou_rien(self):
+        with tempfile.TemporaryDirectory() as dossier:
+            sortie = Path(dossier, "s.mp4")
+            sortie.write_bytes(b"ancien")
+            with self.assertRaises(FileNotFoundError):
+                _publier(Path(dossier, "absent"), sortie)
+            self.assertEqual(sortie.read_bytes(), b"ancien")
+            source = Path(dossier, "neuf")
+            source.write_bytes(b"neuf")
+            _publier(source, sortie)
+            self.assertEqual(sortie.read_bytes(), b"neuf")
+            self.assertEqual(sorted(p.name for p in Path(dossier).iterdir()), ["s.mp4"])
+
+    def test_erreur_disque_devient_erreur_metier(self):
+        with tempfile.TemporaryDirectory() as dossier:
+            fichier = Path(dossier, "f")
+            fichier.write_bytes(b"x")
+            with self.assertRaisesRegex(ErreurMoteur, "écriture ou lecture impossible"):
+                with MakeMyClip({})._jetable(fichier / "sous", "t-"):
+                    pass
+
+    def test_sigterm_entre_deux_sous_processus_nettoie(self):
+        with tempfile.TemporaryDirectory() as dossier:
+            code = ("import os, signal, sys, time\n"
+                    "from content_factory.moteurs.makemyclip import MakeMyClip\n"
+                    "m = MakeMyClip({})\n"
+                    "with m._jetable(sys.argv[1], 'rendu-'), m._jetable(sys.argv[1], 'lot-'):\n"
+                    "    m._lancer(['true'])\n"
+                    "    os.kill(os.getpid(), signal.SIGTERM)\n"
+                    "    time.sleep(5)\n")
+            fin = subprocess.run([sys.executable, "-c", code, dossier], cwd=Path(__file__).parents[1], timeout=30)
+            self.assertEqual((fin.returncode, list(Path(dossier).iterdir())), (143, []))
 
 
 class Son(unittest.TestCase):

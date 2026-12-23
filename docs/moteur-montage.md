@@ -37,6 +37,8 @@ Au-delà de 6 plans (ou 60 s), `rendre` exporte par lots : MakeMyClip réencode 
 à chaque plan, ce qui coûte en temps et en disque le carré du nombre de plans. ffmpeg assemble
 les lots : image copiée, son réuni en PCM, volume normalisé et encodé une seule fois. L'espace
 libre est vérifié avant de commencer.
+Un plan de plus de 60 s est découpé en tronçons contigus alignés sur l'image, sans fondu entre eux.
+La sortie est écrite d'un seul coup : entière ou absente. `loudness_lufs` : de -30 à -9.
 
 Mesure (M1, 10 plans, 19,6 s, 1920×1080) : temps d’export sous le verrou 18,0 s d’un seul tenant,
 13,5 s par lots ; pic disque 261 Mo contre 126 Mo. Mêmes 490 images et 940 800 échantillons,

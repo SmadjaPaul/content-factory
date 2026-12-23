@@ -47,6 +47,28 @@ _BIDI = {0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)}
 
 
 @contextmanager
+def _erreurs_disque() -> Iterator[None]:
+    """Disque plein, copie ou déplacement impossible : une erreur métier, pas une trace."""
+    try:
+        yield
+    except OSError as echec:
+        raise ErreurMoteur(f"écriture ou lecture impossible : {echec}") from None
+
+
+def _publier(source: Path, sortie: Path) -> None:
+    """Écrit `sortie` d'un seul coup : elle est entière ou inchangée."""
+    sortie.parent.mkdir(parents=True, exist_ok=True)
+    descripteur, nom = tempfile.mkstemp(prefix=".", suffix=".partiel", dir=sortie.parent)
+    os.close(descripteur)
+    try:
+        shutil.move(source, nom)  # copie si le dossier de travail est sur un autre disque
+        os.chmod(nom, 0o644)
+        os.replace(nom, sortie)
+    finally:
+        Path(nom).unlink(missing_ok=True)
+
+
+@contextmanager
 def _arret_sur_sigterm() -> Iterator[None]:
     """SIGTERM devient une exception, pour que le groupe lancé soit arrêté.
 
@@ -116,12 +138,14 @@ class MakeMyClip:
 
     @contextmanager
     def _jetable(self, dossier: Path, prefixe: str) -> Iterator[Path]:
-        Path(dossier).mkdir(parents=True, exist_ok=True)
-        travail = Path(tempfile.mkdtemp(prefix=prefixe, dir=Path(dossier).resolve()))
-        try:
-            yield travail
-        finally:
-            shutil.rmtree(travail, ignore_errors=True)
+        # SIGTERM reste intercepté entre deux sous-processus : le dossier est toujours retiré.
+        with _erreurs_disque(), _arret_sur_sigterm():
+            Path(dossier).mkdir(parents=True, exist_ok=True)
+            travail = Path(tempfile.mkdtemp(prefix=prefixe, dir=Path(dossier).resolve()))
+            try:
+                yield travail
+            finally:
+                shutil.rmtree(travail, ignore_errors=True)
 
     # --- Son ---------------------------------------------------------------
 
@@ -214,8 +238,7 @@ class MakeMyClip:
                 exporter(composition, provisoire)
             else:
                 self._assembler(ffmpeg, travail, composition, groupes, exporter, provisoire)
-            sortie.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(provisoire, sortie)
+            _publier(provisoire, sortie)
         return sortie
 
     def _exporter(self, outil: list[str], env: Mapping[str, str], projet: Path, composition: Mapping[str, Any],
@@ -234,6 +257,7 @@ class MakeMyClip:
         chemin = projet / "composition.json"
         base = json.loads(chemin.read_text("utf-8"))
         for element in composition["tracks"][0]["clips"]:
+            element.pop("suite", None)
             element["mediaId"] = ids[element.pop("source_id")]
         chemin.write_text(json.dumps({**base, **composition}, ensure_ascii=False), "utf-8")
         clip("export", str(destination), verrou=True)
@@ -262,9 +286,10 @@ class MakeMyClip:
                 # Longueur exacte (l'AAC ajoute une amorce et un reste), et le même
                 # court fondu qu'à toute coupe franche entre deux lots.
                 filtres = ["apad", f"atrim=end_sample={echantillons}"]
-                if rang:
+                # Pas de fondu à l'intérieur d'un même plan découpé : le son y est continu.
+                if rang and not partie["tracks"][0]["clips"][0].get("suite"):
                     filtres.append(f"afade=t=in:st=0:d={_FONDU_COUPE_S}")
-                if rang < len(groupes) - 1:
+                if rang < len(groupes) - 1 and not groupes[rang + 1]["tracks"][0]["clips"][0].get("suite"):
                     filtres.append(f"afade=t=out:st={n / fps - _FONDU_COUPE_S:.6f}:d={_FONDU_COUPE_S}")
                 self._lancer([*base, "-i", str(lot), "-map", "0:a:0", "-af", ",".join(filtres), *brut, str(pcm)])
                 with pcm.open("rb") as morceau:
@@ -311,6 +336,25 @@ def _duree_ms(clip: Mapping[str, Any]) -> int:
     return round((clip["sourceOutSec"] - clip["sourceInSec"]) * 1000)
 
 
+def _troncons_de_plan(clip: Mapping[str, Any], fps: float, duree_max_ms: int) -> list[dict[str, Any]]:
+    """Un plan trop long devient des tronçons contigus, égaux à une image près."""
+    total = _duree_ms(clip)
+    if total <= duree_max_ms:
+        return [dict(clip)]
+    nombre = math.ceil(total / duree_max_ms)
+    images = round(total * fps / 1000)
+    bornes = [round(round(images * k / nombre) * 1000 / fps) for k in range(nombre)] + [total]
+    depart, entree = round(clip["startSec"] * 1000), round(clip["sourceInSec"] * 1000)
+    fondus = {"fadeIn": 0, "fadeOut": nombre - 1}
+    if any(e["durationSec"] * 1000 > min(b - a for a, b in zip(bornes, bornes[1:]))
+           for e in clip["effects"] if e["type"] in fondus):
+        raise InvalidRequest("fondu trop long pour un plan de cette durée")
+    return [{**clip, "id": f"{clip['id']}_{k}", "suite": k > 0, "startSec": (depart + a) / 1000,
+             "sourceInSec": (entree + a) / 1000, "sourceOutSec": (entree + b) / 1000,
+             "effects": [e for e in clip["effects"] if fondus.get(e["type"], k) == k]}
+            for k, (a, b) in enumerate(zip(bornes, bornes[1:]))]
+
+
 def lots(composition: Mapping[str, Any], plans_max: int = 6, duree_max_ms: int = 60_000) -> list[dict[str, Any]]:
     """Découpe une composition en petits montages indépendants, temps repartant de zéro.
 
@@ -319,7 +363,7 @@ def lots(composition: Mapping[str, Any], plans_max: int = 6, duree_max_ms: int =
     """
     image, *textes = composition["tracks"]
     groupes: list[list[dict[str, Any]]] = [[]]
-    for clip in image["clips"]:
+    for clip in (t for c in image["clips"] for t in _troncons_de_plan(c, composition["fps"], duree_max_ms)):
         courant = groupes[-1]
         if courant and (len(courant) >= plans_max
                         or sum(map(_duree_ms, courant)) + _duree_ms(clip) > duree_max_ms):
@@ -485,8 +529,8 @@ def _composition(document: Mapping[str, Any], ratio: str, cadrage: Optional[Mapp
         pistes_rendu.append({"id": "captions", "kind": "video", "muted": False, "transitions": [], "clips": textes})
 
     cible = melange.get("loudness_lufs")
-    if cible is not None and not _entre(cible, -70, -5):
-        raise InvalidRequest("loudness_lufs entre -70 et -5 attendu")
+    if cible is not None and not _entre(cible, -30, -9):
+        raise InvalidRequest("loudness_lufs entre -30 et -9 attendu")
     return {"width": largeur, "height": hauteur, "fps": document["timebase"]["fps"], "fit": fit,
             "loudness": {"targetLufs": -14 if cible is None else cible}, "tracks": pistes_rendu}
 
