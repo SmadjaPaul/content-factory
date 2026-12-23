@@ -222,7 +222,7 @@ function afficher() {
     if (d.raison) li.append(el("p", d.raison, { class: "raison" }));
     const impossible = d.etat === "non_realisable";
     if (d.reponse) li.append(el("p", (impossible ? "Rien n'a changé. " : "Réponse de l'agent : ") + d.reponse, { class: impossible ? "explication" : "vide" }));
-    if (d.etat === "echec" || d.etat === "bloque" || impossible) {
+    if (!d.resultat && (d.etat === "echec" || d.etat === "bloque" || impossible)) {
       const b = el("button", "Relancer", { type: "button", class: "discret" });
       b.onclick = () => agir(b, () => api(`demandes/${d.id}/relancer`, {}));
       li.append(b);

@@ -267,16 +267,17 @@ class Application:
 
     def ajouter(self, utilisateur: str, production: str, sorte: str, *, version: Optional[int] = None,
                 ratio: Optional[str] = None, message: Optional[str] = None, borne: bool = True) -> str:
-        """``borne=False`` : travail que le serveur ajoute lui-même, hors de la limite de la file."""
+        """``borne=False`` : suite ajoutée par le serveur, hors de la limite (sauf les aperçus)."""
         with self._sql_verrou:
             if sorte != "correction":
                 for t in self.sql("select id from travaux where utilisateur=? and production=? and sorte=? and "
                                   "version is ? and ratio is ? and etat in ('en_attente','en_cours')",
                                   utilisateur, production, sorte, version, ratio):
                     return t["id"]
-            attente = self.sql("select count(*) from travaux where utilisateur=? and "
-                               "sorte != 'apercu' and etat in ('en_attente','en_cours')", utilisateur)[0][0]
-            if borne and attente >= TRAVAUX_EN_ATTENTE_MAX:
+            # Les aperçus sont comptés à part, et bornés même quand le serveur les ajoute.
+            attente = self.sql("select count(*) from travaux where utilisateur=? and (sorte = 'apercu') = ? "
+                               "and etat in ('en_attente','en_cours')", utilisateur, sorte == "apercu")[0][0]
+            if (borne or sorte == "apercu") and attente >= TRAVAUX_EN_ATTENTE_MAX:
                 raise Refus(429, "Trop de travaux en attente : patientez.")
             prefixe = {"correction": "dem", "export": "exp"}.get(sorte, "tra")
             identifiant = f"{prefixe}_{uuid.uuid4().hex}"
@@ -295,7 +296,9 @@ class Application:
         return lignes[0]
 
     def relancer(self, utilisateur: str, identifiant: str) -> None:
-        if self.travail(utilisateur, identifiant, "correction")["etat"] not in ("bloque", "echec", "non_realisable"):
+        demande = self.travail(utilisateur, identifiant, "correction")
+        # Une version existe déjà : relancer appliquerait la correction deux fois.
+        if demande["etat"] not in ("bloque", "echec", "non_realisable") or demande["resultat"] is not None:
             raise Refus(409, "Cette demande n'est pas à relancer.")
         self.sql("update travaux set etat='en_attente', raison=null, reponse=null where id=?", identifiant)
         self._reveiller()

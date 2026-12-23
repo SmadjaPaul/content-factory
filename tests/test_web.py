@@ -20,6 +20,7 @@ from pathlib import Path
 from unittest import mock
 
 from content_factory import web
+from content_factory.errors import ContentFactoryError
 from content_factory.moteurs.base import ErreurMoteur
 from tests.test_atelier import FauxMoteur, sonde
 
@@ -888,6 +889,31 @@ esac
         self.assertEqual(a.json("POST", f"/api/productions/{pid}/demandes", {"message": "encore"})[0], 202)
         statut, objet = a.json("POST", f"/api/productions/{pid}/revenir", {"version": 1, "version_attendue": 2})
         self.assertEqual((statut, objet.get("version")), (201, 3), objet)
+
+    def test_apercus_en_attente_bornes(self):
+        a = self.client()
+        pid = self.production(a)
+        self.demander(a, pid, "coupe")
+        maximum = web.TRAVAUX_EN_ATTENTE_MAX
+        for courante in range(2, maximum + 8):  # « Revenir » en boucle, sans laisser rendre
+            corps = {"version": 1 if courante % 2 == 0 else 2, "version_attendue": courante}
+            statut, objet = a.json("POST", f"/api/productions/{pid}/revenir", corps)
+            self.assertEqual((statut, objet.get("version")), (201, courante + 1), objet)
+        attente = "select count(*) from travaux where sorte='apercu' and etat='en_attente'"
+        self.assertEqual(self.app.sql(attente)[0][0], maximum)
+        self.assertEqual(a.json("POST", f"/api/productions/{pid}/versions/{courante + 1}/apercu")[0], 429)
+        self.assertEqual(self.app.sql(attente)[0][0], maximum)
+
+    def test_pas_de_relance_d_une_correction_deja_faite(self):
+        a = self.client()
+        pid = self.production(a)
+        panne = ContentFactoryError("révocation impossible")
+        with mock.patch.object(web.Atelier, "revoquer", side_effect=panne):
+            d = self.demander(a, pid, "coupe")
+        self.assertEqual((d["etat"], d["resultat"]), ("echec", 2), d)
+        self.assertEqual(a.json("POST", f"/api/demandes/{d['id']}/relancer")[0], 409)
+        self.travailler()
+        self.assertEqual(len(self.detail(a, pid)["versions"]), 2)
 
     def test_8_textes(self):
         page, script = (web.PAGE / "index.html").read_text(), (web.PAGE / "app.js").read_text()

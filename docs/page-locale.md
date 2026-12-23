@@ -91,6 +91,9 @@ shell). `{mcp_config}` y désigne le fichier de configuration MCP ; les variable
 | Non réalisable | l'agent a fini sans rien changer ; son explication est affichée |
 | Échec | panne : erreur, délai dépassé, outils absents, ni version ni explication, ou autre vidéo touchée ; la raison est affichée |
 
+Une demande qui a déjà créé une version ne se relance pas. Au plus 10 travaux et, à part,
+10 aperçus attendent par utilisateur ; au-delà, « Préparer la vidéo » se refait plus tard.
+
 La page vérifie la connexion avec `claude auth status` et affiche la commande
 `… auth login` à taper. Elle ne se connecte jamais elle-même.
 
