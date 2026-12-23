@@ -80,6 +80,10 @@ class ServeurMcp(Cas):
             self.assertEqual([p["production_id"] for p in liste["productions"]], [production])
             montage = await self.ok(appeler, "lire_montage", production_id=production)
             self.assertEqual(len(montage["mots"]), len(TEXTES))
+            essai = await self.ok(appeler, "corriger", production_id=production, version_attendue=1,
+                                  message="retire le bonjour", simuler=True,
+                                  operations=[{"op": "supprimer_mots", "premier_mot": 0, "dernier_mot": 0}])
+            self.assertEqual((essai["simulation"], essai["version"]), (True, 1))
             corrige = await self.ok(appeler, "corriger", production_id=production, version_attendue=1,
                                     message="retire le bonjour",
                                     operations=[{"op": "supprimer_mots", "premier_mot": 0, "dernier_mot": 0}])

@@ -78,6 +78,7 @@ def _schema_corriger() -> dict[str, Any]:
     schema = copy.deepcopy(correction.schema)
     schema["properties"].update(production_id=_PRODUCTION, version_attendue=_VERSION_LUE,
                                 message=_borne(2000, "la demande d'origine, telle qu'écrite"))
+    schema["properties"]["simuler"] = {"type": "boolean", "description": "true : montre le résultat sans rien créer"}
     schema["required"] = [*schema["required"], "production_id", "message", "version_attendue"]
     return schema
 
@@ -99,13 +100,20 @@ def _outils() -> dict[str, tuple[str, dict[str, Any]]]:
             "sous-titres. Long (plusieurs minutes possibles).",
             _objet(production, {"message": _borne(2000)})),
         "lire_montage": (
-            "Lit le montage : plans, mots (avec « visible ») et sous-titres, chacun avec son identifiant, "
-            "et le numéro de version. À appeler avant toute correction. " + DONNEES,
+            "Lit le montage : phrases, plans, mots (avec « visible ») et sous-titres, avec leurs identifiants, "
+            "et le numéro de version. « parole_non_transcrite » : son audible sans aucun mot (bornes en ms "
+            "dans la source) ; ne pas lui inventer de texte. Pour la retirer au milieu d'un plan : "
+            "scinder_plan avant « mot_apres », puis raccourcir la fin du plan de gauche "
+            "(ms = son out_ms moins debut_ms de la zone ; simuler d’abord). "
+            "À appeler avant toute correction. " + DONNEES,
             _objet(production, {"version": _VERSION})),
         "corriger": (
             "Applique des opérations typées à la version courante et crée une nouvelle version. "
             "Tout ou rien. Les identifiants viennent de lire_montage ; « position » commence à 1. "
-            "Traduire soi-même la demande de la personne en opérations et la recopier dans « message ».",
+            "Traduire soi-même la demande de la personne en opérations et la recopier dans « message ». "
+            "Dès qu'une demande comporte un choix, essayer d'abord avec « simuler »: true (même résumé et "
+            "mêmes avertissements, partie touchée relue, aucune version), puis enregistrer une seule fois : "
+            "une demande = une version. " + DONNEES,
             _schema_corriger()),
         "revenir_a": (
             "Annule : crée une nouvelle version identique à une version antérieure.",
@@ -161,7 +169,8 @@ def _executer(atelier: Atelier, nom: str, a: dict[str, Any]) -> dict[str, Any]:
     if nom == "lire_montage":
         return atelier.lire_montage(a["production_id"], a.get("version"))
     if nom == "corriger":
-        return atelier.corriger(a["production_id"], a["operations"], a["message"], a["version_attendue"])
+        return atelier.corriger(a["production_id"], a["operations"], a["message"], a["version_attendue"],
+                                simuler=a.get("simuler", False))
     if nom == "revenir_a":
         return atelier.revenir_a(a.pop("production_id"), a.pop("version"), **a)
     if nom in ("previsualiser", "exporter"):

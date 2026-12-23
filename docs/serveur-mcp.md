@@ -121,3 +121,16 @@ panne (moteur, bogue) va sur la sortie d'erreur du serveur.
   corriger, exporter en 16:9 (19 s). Aucun appel n'a dépassé 45 s : la réponse `en_cours`
   n'est essayée qu'avec le moteur factice.
 - Non essayé : clients Claude, Hermes ou Rakazo ; Postiz réel.
+
+## Essai à blanc et parole non transcrite
+
+- `corriger` avec `simuler: true` applique les mêmes validations et rend le même
+  résumé, plus la partie touchée relue (phrases, sous-titres, plans et pauses
+  aux bords, avant et après). Aucune version, aucun événement, aucun rendu.
+  Une demande = une version.
+- `lire_montage` donne `parole_non_transcrite` : au moins 400 ms sans mot et
+  hors pause mesurée, encore audibles. Le résumé de `corriger` le signale quand
+  une coupe change ce qu'on en entend. Retrait au milieu d'un plan :
+  `scinder_plan` avant `mot_apres`, puis `raccourcir` la fin du plan de gauche.
+- Limite : la détection dépend des mots et pauses mesurés ; un son sans parole
+  (musique, bruit) est signalé aussi.

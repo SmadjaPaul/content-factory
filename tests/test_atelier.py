@@ -504,6 +504,51 @@ class BasePleine(Cas):
         self.alice.creer_production("après")
 
 
+class Essai(Cas):
+    def test_simuler_ne_cree_rien(self):
+        agent = self.agent()
+        production = self.monte(agent)
+        evenements = len(self.alice.bus.audit.events)
+        essai = agent.corriger(production, supprimer(0, 1), "coupe", 1, simuler=True)
+        self.assertEqual((essai["version"], essai["simulation"]), (1, True))
+        self.assertLess(essai["duree_ms"]["apres"], essai["duree_ms"]["avant"])
+        self.assertNotEqual(essai["phrases"]["avant"], essai["phrases"]["apres"])
+        self.assertTrue(essai["plans"])
+        with self.assertRaises(InvalidRequest):
+            agent.corriger(production, supprimer(0, 99), "impossible", 1, simuler=True)
+        with self.assertRaises(ConflictError):
+            agent.corriger(production, supprimer(0, 1), "coupe", 2, simuler=True)
+        self.assertEqual(len(self.alice.lister_versions(production)), 1)
+        self.assertEqual(len(self.alice.bus.audit.events), evenements)
+        self.assertEqual(self.appels("rendre"), 0)
+        self.assertEqual(agent.corriger(production, supprimer(0, 1), "coupe", 1)["resume"], essai["resume"])
+
+    def test_parole_non_transcrite_signalee_et_retirable(self):
+        class Moteur(FauxMoteur):
+            def transcrire(self, *args, **kwargs):
+                # Le mot 3 manque : on l'entend, la transcription ne l'a pas.
+                mots = super().transcrire(*args, **kwargs)
+                return [m for m in mots if m["id"] != 3]
+
+        self.alice.moteur = Moteur(self.tmp / "appels.txt")
+        production = self.monte()
+        montage = self.alice.lire_montage(production)
+        [zone] = montage["parole_non_transcrite"]
+        self.assertEqual((zone["debut_ms"], zone["fin_ms"], zone["mot_avant"], zone["mot_apres"]),
+                         (1800, 2600, 2, 3))
+        self.assertNotIn("texte", zone)
+        [plan] = montage["plans"]
+        coupe = self.alice.corriger(production, supprimer(0, 0), "début", 1, simuler=True)
+        self.assertFalse(any("non transcrite" in r for r in coupe["resume"]))  # zone intacte
+        operations = [{"op": "scinder_plan", "avant_mot": 3},
+                      {"op": "raccourcir", "clip_id": plan["id"], "bord": "fin", "ms": 640}]
+        partiel = [operations[0], {**operations[1], "ms": 300}]
+        essai = self.alice.corriger(production, partiel, "un bout", 1, simuler=True)
+        self.assertTrue(any("non transcrite encore entendue" in r for r in essai["resume"]), essai["resume"])
+        self.alice.corriger(production, operations, "retire le passage", 1)
+        self.assertEqual(self.alice.lire_montage(production)["parole_non_transcrite"], [])
+
+
 class Droits(Cas):
     def test_agent_n_approuve_pas(self):
         agent = self.agent()
