@@ -157,8 +157,10 @@ function lecteur(zone, n) {
 
 function videos() {
   lecteur("lecteur", numero("version"));
-  lecteur("video-gauche", numero("gauche"));
-  lecteur("video-droite", numero("droite"));
+  if (fiche.versions.length > 1) {
+    lecteur("video-gauche", numero("gauche"));
+    lecteur("video-droite", numero("droite"));
+  }
   const v = version(numero("version"));
   if (!v) return;
   // Seule une version de l'agent répond à une demande écrite.
