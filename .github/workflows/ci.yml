@@ -26,5 +26,11 @@ jobs:
           persist-credentials: false
       - name: Fichiers d'entrée agent
         run: test -s AGENTS.md && test -s CLAUDE.md
+      - name: Extra optionnel du serveur MCP
+        # Sans lui, les tests du serveur MCP sont ignorés.
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet ".[mcp]"
       - name: Tests du dépôt
-        run: python3 -m unittest discover -s tests -t .
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s tests -t .
