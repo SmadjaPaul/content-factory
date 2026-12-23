@@ -474,6 +474,22 @@ class ServeurMcp(Cas):
         self.session(scenario, env={"CF_TEST_LENTEUR": "1.5"}, attente=0.3)
         self.assertEqual(self.appels("rendre") - avant, 1)  # les rappels n'ont rien relancé
 
+    def test_rendu_sans_version_converge_malgre_une_nouvelle_version(self):
+        async def scenario(appeler, client):
+            production = await self.monte_patient(appeler)
+            premier = await self.ok(appeler, "exporter", production_id=production, ratio="16:9")
+            self.assertEqual((premier["etat"], premier["version"]), ("en_cours", 1))
+            await self.ok(appeler, "corriger", production_id=production, version_attendue=1, message="pendant",
+                          operations=[{"op": "activer_sous_titres", "actif": False}])
+            export = await self.patienter(appeler, "exporter", production_id=production, ratio="16:9")
+            self.assertEqual(export["version"], 1)
+            suivant = await self.patienter(appeler, "exporter", production_id=production, ratio="16:9")
+            self.assertEqual(suivant["version"], 2)  # une nouvelle demande reprend la version courante
+
+        avant = self.appels("rendre")
+        self.session(scenario, env={"CF_TEST_LENTEUR": "1.5"}, attente=0.3)
+        self.assertEqual(self.appels("rendre") - avant, 2)
+
     async def patienter(self, appeler, nom, **arguments):
         while True:
             resultat = await self.ok(appeler, nom, **arguments)

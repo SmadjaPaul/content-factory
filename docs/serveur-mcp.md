@@ -122,6 +122,13 @@ panne (moteur, bogue) va sur la sortie d'erreur du serveur.
   n'est essayée qu'avec le moteur factice.
 - Non essayé : clients Claude, Hermes ou Rakazo ; Postiz réel.
 
+## Rendu demandé sans version
+
+`exporter` et `previsualiser` sans `version` la fixent au premier appel et la
+rendent dans la réponse « en_cours ». Les rappels identiques suivent ce rendu,
+même si d'autres versions sont créées entre-temps. Une fois le résultat rendu,
+l'appel suivant reprend la version courante.
+
 ## Essai à blanc et parole non transcrite
 
 - `corriger` avec `simuler: true` applique les mêmes validations et rend le même

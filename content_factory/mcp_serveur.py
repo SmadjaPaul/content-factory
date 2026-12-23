@@ -213,6 +213,8 @@ class Serveur:
         self.dossiers = dossiers  # jamais cités dans une erreur
         #: Travaux en cours ou finis. La clé porte ce qui peut changer le résultat.
         self.travaux: dict[str, Future] = {}
+        #: Rendus demandés sans « version » : demande -> (version figée au premier appel, clé du travail).
+        self.figees: dict[str, tuple[int, str]] = {}
 
     def outils(self) -> dict[str, tuple[str, dict[str, Any]]]:
         """Les outils de ce lancement : ce qui n'y est pas ne peut pas être appelé."""
@@ -259,10 +261,21 @@ class Serveur:
                     arguments["ratio"] = next(
                         (p["ratio"] for p in atelier.lister_productions()
                          if p["production_id"] == arguments["production_id"]), "16:9")
-            elif nom in ("previsualiser", "exporter") and "version" not in arguments:
-                versions = atelier.lister_versions(arguments["production_id"])
-                if versions:
-                    arguments["version"] = versions[-1]["version"]
+            demande = None
+            if nom in ("previsualiser", "exporter") and "version" not in arguments:
+                # Sans cela, chaque nouvelle version créée pendant le rendu en relancerait un autre.
+                demande = json.dumps([nom, arguments], sort_keys=True)
+                version, ancienne = self.figees.get(demande, (None, ""))
+                travail = self.travaux.get(ancienne)
+                if travail and travail.done() and time.monotonic() - travail.fini > 2 * self.attente_s:
+                    version = None  # résultat jamais relu : la demande repart de la version courante
+                if version is None:
+                    versions = atelier.lister_versions(arguments["production_id"])
+                    version = versions[-1]["version"] if versions else None
+                if version is None:
+                    demande = None
+                else:
+                    arguments["version"] = version
             fichier = None
             if nom == "importer" and atelier.depot is not None:
                 try:  # un fichier remplacé sous le même nom est une autre demande
@@ -270,7 +283,10 @@ class Serveur:
                     fichier = [etat.st_ino, etat.st_size, etat.st_mtime_ns]
                 except (OSError, ValueError):
                     pass
-            return json.dumps([nom, arguments, fichier], sort_keys=True)
+            cle = json.dumps([nom, arguments, fichier], sort_keys=True)
+            if demande:
+                self.figees[demande] = (arguments["version"], cle)
+            return cle
 
         return self._avec_atelier(cle)
 
@@ -315,8 +331,10 @@ class Serveur:
                 signale = anyio.current_time()
                 await progres(signale - debut, message=f"{nom} : en cours")
         if not travail.done():
-            return {"etat": "en_cours", "message": SUITE}
+            figee = {"version": arguments["version"]} if nom in ("previsualiser", "exporter") else {}
+            return {"etat": "en_cours", "message": SUITE, **figee}
         self.travaux.pop(cle, None)
+        self.figees = {d: f for d, f in self.figees.items() if f[1] != cle}
         return travail.result()
 
 
