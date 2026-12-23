@@ -14,10 +14,11 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from content_factory.errors import ContentFactoryError, DependencyMissing, InvalidRequest
 from content_factory.moteurs import ErreurMoteur, MakeMyClip, audio
-from content_factory.moteurs.makemyclip import mots_de_whisper, traduire
+from content_factory.moteurs.makemyclip import lots, mots_de_whisper, traduire
 
 
 def document(plans=((0, 2000), (3000, 5000)), sha="0" * 64, cues=()):
@@ -180,6 +181,56 @@ class Traduction(unittest.TestCase):
                 MakeMyClip({}).rendre(document(), {"src": media}, "16:9", Path(dossier, "s.mp4"), Path(dossier))
 
 
+class Lots(unittest.TestCase):
+    def composition(self, plans=14):
+        clips = tuple((i * 600, i * 600 + 400) for i in range(plans))
+        cues = [{"index": 1, "in_ms": 2000, "out_ms": 3000, "text": "à cheval"},
+                {"index": 2, "in_ms": 5200, "out_ms": 5400, "text": "fin"}][:2 if plans > 7 else 0]
+        return traduire(document(clips, cues=cues), "16:9")
+
+    def test_images_sous_titres_et_volume(self):
+        comp = self.composition()
+        parties = lots(comp)
+        self.assertEqual([len(p["tracks"][0]["clips"]) for p in parties], [6, 6, 2])
+        for partie in parties:
+            self.assertIsNone(partie["loudness"])
+            self.assertEqual(partie["tracks"][0]["clips"][0]["startSec"], 0)
+        total = sum(c["sourceOutSec"] - c["sourceInSec"] for p in parties for c in p["tracks"][0]["clips"])
+        self.assertAlmostEqual(total, 14 * 0.4)
+        textes = [[(t["text"], t["startSec"], t["durationSec"]) for t in p["tracks"][1]["clips"]]
+                  if len(p["tracks"]) > 1 else [] for p in parties]
+        # Le sous-titre à cheval (2,0 à 3,0 s, jonction à 2,4 s) est partagé sans trou.
+        self.assertEqual(textes, [[("à cheval", 2.0, 0.4)], [("à cheval", 0.0, 0.6)], [("fin", 0.4, 0.2)]])
+
+    def test_petit_montage_inchange_et_lot_borne_en_duree(self):
+        comp = self.composition(3)
+        self.assertEqual(lots(comp), [comp])
+        self.assertEqual(len(lots(comp, duree_max_ms=800)), 2)
+
+    def test_disque_plein_refuse_avant_tout_lancement(self):
+        with tempfile.TemporaryDirectory() as dossier:
+            media = Path(dossier, "m.mp4")
+            media.write_bytes(b"x")
+            faux = shutil.which("false")
+            moteur = MakeMyClip({"CF_NODE": faux, "CF_MAKEMYCLIP_CLI": faux, "MAKEMYCLIP_FFMPEG_PATH": faux})
+            doc = document(sha=hashlib.sha256(b"x").hexdigest())
+            with mock.patch("shutil.disk_usage", return_value=shutil._ntuple_diskusage(10**9, 10**9, 1000)), \
+                    self.assertRaisesRegex(ErreurMoteur, "espace disque insuffisant"):
+                moteur.rendre(doc, {"src": media}, "16:9", Path(dossier, "s.mp4"), Path(dossier, "t"))
+            self.assertEqual(list(Path(dossier, "t").iterdir()), [])
+
+    def test_echec_d_un_lot_ne_laisse_rien(self):
+        with tempfile.TemporaryDirectory() as dossier:
+            media = Path(dossier, "m.mp4")
+            media.write_bytes(b"x")
+            faux = shutil.which("false")
+            moteur = MakeMyClip({"CF_NODE": faux, "CF_MAKEMYCLIP_CLI": str(media), "MAKEMYCLIP_FFMPEG_PATH": faux})
+            doc = document(tuple((i * 600, i * 600 + 400) for i in range(14)), sha=hashlib.sha256(b"x").hexdigest())
+            with self.assertRaises(ErreurMoteur):
+                moteur.rendre(doc, {"src": media}, "16:9", Path(dossier, "s.mp4"), Path(dossier, "t"))
+            self.assertEqual(list(Path(dossier, "t").iterdir()), [])
+
+
 class Son(unittest.TestCase):
     #: silence 1 s, voix 1 s, silence 1 s, voix 1 s, silence 1 s
     NIVEAUX = audio.energies(pcm((1000, 0), (1000, 8000), (1000, 0), (1000, 8000), (1000, 0)))
@@ -303,6 +354,24 @@ class RenduReel(unittest.TestCase):
                 check=True, capture_output=True).stdout)
             self.assertEqual((sonde["streams"][0]["width"], sonde["streams"][0]["height"]), (1080, 1920))
             self.assertAlmostEqual(float(sonde["format"]["duration"]), 4.0, delta=0.15)
+            self.assertEqual(list(Path(dossier, "t").iterdir()), [])
+
+    def test_montage_de_plusieurs_lots_garde_images_et_duree(self):
+        ffmpeg = os.environ["MAKEMYCLIP_FFMPEG_PATH"]
+        with tempfile.TemporaryDirectory() as dossier:
+            media = Path(dossier, "mire.mp4")
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc=s=320x180:r=25:d=10", "-f", "lavfi",
+                            "-i", "sine=f=300:d=10", "-shortest", "-pix_fmt", "yuv420p", str(media)], check=True)
+            doc = document(tuple((i * 1000, i * 1000 + 440) for i in range(8)),
+                           sha=hashlib.sha256(media.read_bytes()).hexdigest(), cues=[CUE])
+            sortie = MakeMyClip().rendre(doc, {"src": media}, "16:9", Path(dossier, "s.mp4"), Path(dossier, "t"))
+            sonde = json.loads(subprocess.run(
+                [str(Path(ffmpeg).with_name("ffprobe")), "-v", "error", "-show_entries",
+                 "stream=nb_frames,duration", "-of", "json", str(sortie)], check=True, capture_output=True).stdout)
+            image, son = sonde["streams"]
+            self.assertEqual(int(image["nb_frames"]), 88)
+            self.assertAlmostEqual(float(image["duration"]), 3.52, delta=0.001)
+            self.assertAlmostEqual(float(son["duration"]), 3.52, delta=0.03)
             self.assertEqual(list(Path(dossier, "t").iterdir()), [])
 
 

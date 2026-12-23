@@ -121,17 +121,18 @@ def recaler(mots: Sequence[Mapping[str, Any]], niveaux: Sequence[float]) -> list
             apres = mots[i + 1]["debut_ms"] if i + 1 < len(mots) else duree
             debut = a if debut <= a or (debut - a <= RACCORD_MS and avant <= a) else debut
             fin = b if fin >= b or (b - fin <= RACCORD_MS and apres >= b) else fin
-        elif reprise := next(((a, b) for a, b in voix if a >= debut), None):
-            # Tout le mot est dans un silence : Whisper l'a daté avant la reprise.
-            a, b = reprise
-            debut, fin = a, min(b, a + max(fin - debut, PAS_MS))
-        else:
-            a, b = voix[-1]
+        else:  # tout le mot est dans un silence
+            reprise = next(((a, b) for a, b in voix if a >= debut), None)
+            a, b = reprise or voix[-1]
             occupe = max([a, *(m["fin_ms"] for k, m in enumerate(resultat[:i]) if k not in ecartes)])
-            if b - occupe < MOT_MIN_MS:
+            if b - occupe < MOT_MIN_MS:  # aucune place : on l'écarte plutôt que d'écraser les autres
                 ecartes.add(i)
                 continue
-            debut, fin = max(occupe, b - max(fin - debut, MOT_MIN_MS)), b
+            duree_mot = max(fin - debut, MOT_MIN_MS)
+            if reprise:  # Whisper l'a daté avant la reprise de la voix
+                debut, fin = occupe, min(b, occupe + duree_mot)
+            else:  # après la dernière voix : collé à sa fin
+                debut, fin = max(occupe, b - duree_mot), b
         mot["debut_ms"], mot["fin_ms"] = debut, fin
     resultat = [mot for i, mot in enumerate(resultat) if i not in ecartes]
     for precedent, mot in zip(resultat, resultat[1:]):

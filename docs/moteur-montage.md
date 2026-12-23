@@ -33,6 +33,11 @@ dans un serveur à plusieurs fils, l'arrêt est à gérer par l'appelant.
   le texte est long ; un mot trop large est coupé. `subtitles.burn_in: false` : aucun texte gravé. Loudness : -14 LUFS par défaut.
   Cadrage par plan : `correction.cadrage[clip_id] = {x, y}` (recadrage `cover` seulement).
 
+Au-delà de 6 plans (ou 60 s), `rendre` exporte par lots : MakeMyClip réencode tout le montage
+à chaque plan, ce qui coûte en temps et en disque le carré du nombre de plans. ffmpeg assemble
+les lots : image copiée, son réuni en PCM, volume normalisé et encodé une seule fois. L'espace
+libre est vérifié avant de commencer.
+
 ## Matrice
 
 | Fonction | État |

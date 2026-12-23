@@ -37,6 +37,9 @@ from .base import ErreurMoteur
 _SOUS_TITRES_VERTICAL = (1 / 30, 0.08, 0.75)
 _SOUS_TITRES_HORIZONTAL = (1 / 20, 0.10, 0.90)
 _LIGNES_MAX = 3
+_FREQUENCE_SORTIE = 48_000
+_FONDU_COUPE_S = 0.008  # comme MakeMyClip à chaque coupe franche
+_OCTETS_PAR_PIXEL = 0.35  # intermédiaires H.264 sans perte, estimation prudente
 MODELE_WHISPER = "ggml-large-v3-turbo-q5_0.bin"
 _POLICE = {"fontFamily": "Arial", "fontWeight": 700}
 _FIT = ("contain", "cover", "blur")
@@ -85,7 +88,7 @@ class MakeMyClip:
         return chemin
 
     def _lancer(self, commande: list[str], *, cwd: Optional[Path] = None, verrou: bool = False,
-                env: Optional[Mapping[str, str]] = None) -> bytes:
+                env: Optional[Mapping[str, str]] = None, journal: bool = False) -> bytes:
         nom = Path(commande[0]).name
         if verrou and self.env.get("CF_VERROU"):
             commande = [self._fichier("CF_VERROU"), *commande]
@@ -109,7 +112,7 @@ class MakeMyClip:
         if processus.returncode:
             detail = (erreur or sortie).decode("utf-8", "replace").strip()[-1500:]
             raise ErreurMoteur(f"{nom} a échoué (code {processus.returncode}) : {detail}")
-        return sortie
+        return erreur if journal else sortie
 
     @contextmanager
     def _jetable(self, dossier: Path, prefixe: str) -> Iterator[Path]:
@@ -195,30 +198,166 @@ class MakeMyClip:
         if sortie.exists() and any(Path(m).exists() and os.path.samefile(sortie, m) for m in medias.values()):
             raise InvalidRequest("la sortie désigne un des médias : il serait écrasé")
         sortie = sortie.resolve()
+        groupes = lots(composition)
         with self._jetable(dossier, "rendu-") as travail:
-            env = {**self.env, "MAKEMYCLIP_WORKSPACE": str(travail), "MAKEMYCLIP_FFMPEG_PATH": ffmpeg,
+            _verifier_espace(composition, groupes, travail)
+            env = {**self.env, "MAKEMYCLIP_FFMPEG_PATH": ffmpeg,
                    "PATH": f"{Path(ffmpeg).parent}{os.pathsep}{self.env.get('PATH', '')}"}
 
-            def clip(*arguments: str, verrou: bool = False) -> bytes:
-                return self._lancer([node, cli, "timeline", *arguments], cwd=travail, env=env, verrou=verrou)
+            def exporter(partie: dict[str, Any], destination: Path) -> None:
+                """Un projet MakeMyClip jetable : ses fichiers intermédiaires partent avec lui."""
+                with self._jetable(travail, "lot-") as projet:
+                    self._exporter([node, cli], env, projet, partie, fichiers, destination)
 
-            clip("new", "--width", str(composition["width"]), "--height", str(composition["height"]),
-                 "--fps", str(composition["fps"]))
-            # `add-media` enregistre le média (session.json) et donne son identifiant.
-            ids = {source: json.loads(clip("add-media", str(chemin)))["mediaId"]
-                   for source, chemin in fichiers.items()}
-            chemin_composition = travail / "composition.json"
-            base = json.loads(chemin_composition.read_text("utf-8"))
-            for element in composition["tracks"][0]["clips"]:
-                element["mediaId"] = ids[element.pop("source_id")]
-            chemin_composition.write_text(json.dumps({**base, **composition}, ensure_ascii=False), "utf-8")
             provisoire = travail / "export.mp4"
-            clip("export", str(provisoire), verrou=True)
-            if not provisoire.is_file() or not provisoire.stat().st_size:
-                raise ErreurMoteur("MakeMyClip n'a produit aucun fichier")
+            if len(groupes) == 1:
+                exporter(composition, provisoire)
+            else:
+                self._assembler(ffmpeg, travail, composition, groupes, exporter, provisoire)
             sortie.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(provisoire, sortie)
         return sortie
+
+    def _exporter(self, outil: list[str], env: Mapping[str, str], projet: Path, composition: Mapping[str, Any],
+                  fichiers: Mapping[str, Path], destination: Path) -> None:
+        env = {**env, "MAKEMYCLIP_WORKSPACE": str(projet)}
+        composition = json.loads(json.dumps(composition))  # copie : les `mediaId` y sont écrits
+
+        def clip(*arguments: str, verrou: bool = False) -> bytes:
+            return self._lancer([*outil, "timeline", *arguments], cwd=projet, env=env, verrou=verrou)
+
+        clip("new", "--width", str(composition["width"]), "--height", str(composition["height"]),
+             "--fps", str(composition["fps"]))
+        # `add-media` enregistre le média (session.json) et donne son identifiant.
+        utiles = dict.fromkeys(c["source_id"] for c in composition["tracks"][0]["clips"])
+        ids = {source: json.loads(clip("add-media", str(fichiers[source])))["mediaId"] for source in utiles}
+        chemin = projet / "composition.json"
+        base = json.loads(chemin.read_text("utf-8"))
+        for element in composition["tracks"][0]["clips"]:
+            element["mediaId"] = ids[element.pop("source_id")]
+        chemin.write_text(json.dumps({**base, **composition}, ensure_ascii=False), "utf-8")
+        clip("export", str(destination), verrou=True)
+        if not destination.is_file() or not destination.stat().st_size:
+            raise ErreurMoteur("MakeMyClip n'a produit aucun fichier")
+
+    def _assembler(self, ffmpeg: str, travail: Path, composition: Mapping[str, Any],
+                   groupes: list[dict[str, Any]], exporter: Any, destination: Path) -> None:
+        """Exporte lot par lot puis assemble : image copiée, son réuni en PCM et encodé une seule fois.
+
+        MakeMyClip réencode tout le montage à chaque plan ajouté : sans lots, le temps
+        et le disque croissent avec le carré du nombre de plans.
+        """
+        fps = composition["fps"]
+        base = [ffmpeg, "-v", "error", "-nostdin", "-y"]
+        brut = ["-f", "s16le", "-ar", str(_FREQUENCE_SORTIE), "-ac", "2"]
+        images, liste = 0, []
+        with (travail / "son.pcm").open("wb") as son:
+            for rang, partie in enumerate(groupes):
+                lot, image, pcm = (travail / f"{rang}{suffixe}" for suffixe in (".mp4", ".image.mp4", ".pcm"))
+                exporter(partie, lot)
+                duree = sum(_duree_ms(c) for c in partie["tracks"][0]["clips"])
+                n = round(duree * fps / 1000)
+                images += n
+                echantillons = round(n * _FREQUENCE_SORTIE / fps)
+                # Longueur exacte (l'AAC ajoute une amorce et un reste), et le même
+                # court fondu qu'à toute coupe franche entre deux lots.
+                filtres = ["apad", f"atrim=end_sample={echantillons}"]
+                if rang:
+                    filtres.append(f"afade=t=in:st=0:d={_FONDU_COUPE_S}")
+                if rang < len(groupes) - 1:
+                    filtres.append(f"afade=t=out:st={n / fps - _FONDU_COUPE_S:.6f}:d={_FONDU_COUPE_S}")
+                self._lancer([*base, "-i", str(lot), "-map", "0:a:0", "-af", ",".join(filtres), *brut, str(pcm)])
+                with pcm.open("rb") as morceau:
+                    shutil.copyfileobj(morceau, son)
+                # Image seule : la durée du son décalerait sinon le lot suivant.
+                self._lancer([*base, "-i", str(lot), "-map", "0:v:0", "-c", "copy", str(image)])
+                lot.unlink()
+                pcm.unlink()
+                liste.append(f"file '{image.name}'\n")
+        (travail / "images.txt").write_text("".join(liste), "utf-8")
+        cible = composition["loudness"]["targetLufs"]
+        filtre = self._loudnorm(ffmpeg, travail, brut, cible)
+        self._lancer([*base, "-f", "concat", "-i", "images.txt", *brut, "-i", "son.pcm",
+                      "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", *filtre,
+                      "-c:a", "aac", "-b:a", "192k", "-ar", str(_FREQUENCE_SORTIE),
+                      "-movflags", "+faststart", str(destination)], cwd=travail, verrou=True)
+        sonde = self._lancer([str(Path(ffmpeg).with_name("ffprobe")), "-v", "error", "-select_streams", "v:0",
+                              "-show_entries", "stream=nb_frames", "-of", "csv=p=0", str(destination)])
+        if sonde.strip() != str(images).encode():
+            raise ErreurMoteur(f"assemblage incomplet : {sonde.strip().decode()} images au lieu de {images}")
+
+    def _loudnorm(self, ffmpeg: str, travail: Path, brut: list[str], cible: float) -> list[str]:
+        """Filtre `loudnorm` en deux passes, avec les réglages de MakeMyClip, sur tout le son."""
+        reglage = f"loudnorm=I={cible}:TP=-1.5:LRA=11"
+        rapport = self._lancer([ffmpeg, "-hide_banner", "-nostats", "-nostdin", *brut, "-i", "son.pcm",
+                                "-af", f"{reglage}:print_format=json", "-f", "null", "-"],
+                               cwd=travail, journal=True)
+        bloc = next((b for b in re.findall(rb"\{[^{}]*\}", rapport) if b'"input_i"' in b), None)
+        if bloc is None:
+            raise ErreurMoteur("mesure du volume illisible")
+        m = {cle: float(valeur) for cle, valeur in json.loads(bloc).items() if cle != "normalization_type"}
+        if not all(math.isfinite(m[c]) for c in ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")):
+            return []  # silence : rien à normaliser
+        fort = m["input_i"] > 0 or m["input_thresh"] > 0 or m["input_tp"] > 99
+        return ["-af", f"{reglage}:measured_I={min(m['input_i'], 0)}:measured_TP={min(m['input_tp'], 99)}"
+                       f":measured_LRA={m['input_lra']}:measured_thresh={min(m['input_thresh'], 0)}"
+                       f":offset={m['target_offset']}:linear={'false' if fort else 'true'}"]
+
+
+def _duree_ms(clip: Mapping[str, Any]) -> int:
+    return round((clip["sourceOutSec"] - clip["sourceInSec"]) * 1000)
+
+
+def lots(composition: Mapping[str, Any], plans_max: int = 6, duree_max_ms: int = 60_000) -> list[dict[str, Any]]:
+    """Découpe une composition en petits montages indépendants, temps repartant de zéro.
+
+    Les sous-titres à cheval sur deux lots sont partagés ; la normalisation du
+    volume est retirée des lots : elle se fait une fois, sur l'ensemble.
+    """
+    image, *textes = composition["tracks"]
+    groupes: list[list[dict[str, Any]]] = [[]]
+    for clip in image["clips"]:
+        courant = groupes[-1]
+        if courant and (len(courant) >= plans_max
+                        or sum(map(_duree_ms, courant)) + _duree_ms(clip) > duree_max_ms):
+            groupes.append(courant := [])
+        courant.append(clip)
+    if len(groupes) == 1:
+        return [dict(composition)]
+    parties, depart = [], 0
+    for plans in groupes:
+        fin = depart + sum(map(_duree_ms, plans))
+        clips, instant = [], 0
+        for clip in plans:
+            clips.append({**clip, "startSec": instant / 1000})
+            instant += _duree_ms(clip)
+        pistes = [{**image, "clips": clips}]
+        for piste in textes:
+            dedans = []
+            for texte in piste["clips"]:
+                a = round(texte["startSec"] * 1000)
+                b = min(a + round(texte["durationSec"] * 1000), fin)
+                a = max(a, depart)
+                if b > a:
+                    dedans.append({**texte, "startSec": (a - depart) / 1000, "durationSec": (b - a) / 1000})
+            if dedans:
+                pistes.append({**piste, "clips": dedans})
+        parties.append({**composition, "tracks": pistes, "loudness": None})
+        depart = fin
+    return parties
+
+
+def _verifier_espace(composition: Mapping[str, Any], groupes: list[dict[str, Any]], dossier: Path) -> None:
+    """Refuse de commencer un rendu que le disque ne pourra pas finir."""
+    durees = [sum(map(_duree_ms, g["tracks"][0]["clips"])) / 1000 for g in groupes]
+    pixels_par_s = composition["width"] * composition["height"] * composition["fps"]
+    # Intermédiaires sans perte du plus gros lot (plans, puis deux replis), puis
+    # les lots gardés, le son PCM et le fichier final.
+    besoin = int(pixels_par_s * _OCTETS_PAR_PIXEL * max(durees) * 3 + sum(durees) * 2_500_000 + 200_000_000)
+    libre = shutil.disk_usage(dossier).free
+    if libre < besoin:
+        raise ErreurMoteur(f"espace disque insuffisant : environ {besoin / 1e9:.1f} Go nécessaires, "
+                           f"{libre / 1e9:.1f} Go libres sur le disque de {dossier}")
 
 
 def mots_de_whisper(brut: Mapping[str, Any]) -> list[dict[str, Any]]:
