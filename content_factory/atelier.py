@@ -7,6 +7,7 @@ vivent sous ``<racine>/<workspace>/<production>/``. Voir ``docs/atelier-local.md
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import functools
 import hashlib
@@ -36,11 +37,13 @@ from .errors import (
 from .hyperframes import RATIOS
 from .identity import AgentPrincipal, HumanPrincipal, Principal
 from .media import FfmpegToolchain
+from .moteurs.base import ErreurMoteur
 from .persistance import BusPersistant, creer_prive
 from .publication import MODES, Livreur, client_depuis_env, verifier_texte
 
 BASE = "atelier.sqlite3"
 MESSAGE_MAX = 2000
+DISQUE_PLEIN = "espace disque insuffisant : libérer de la place puis réessayer"
 EXTENSIONS = frozenset({".mp4", ".mov", ".m4v", ".mkv", ".webm"})
 #: Commandes qu'un humain peut déléguer à l'agent de l'atelier (aucune décision humaine).
 PERMISSIONS_AGENT = tuple(sorted(
@@ -66,7 +69,7 @@ class CommandeRefusee(ContentFactoryError):
 
 
 def _erreurs_claires(fonction: Callable) -> Callable:
-    """Une entrée illisible ou une base occupée donne une erreur métier, pas une trace."""
+    """Entrée illisible, base occupée, disque plein : une erreur métier, pas une trace."""
 
     @functools.wraps(fonction)
     def appel(*args: Any, **kwargs: Any) -> Any:
@@ -83,7 +86,18 @@ def _erreurs_claires(fonction: Callable) -> Callable:
                     raise InvalidRequest("entrée illisible : octet nul interdit")
         try:
             return fonction(*args, **kwargs)
+        except OSError as erreur:
+            if erreur.errno in (errno.ENOSPC, errno.EDQUOT):
+                raise ContentFactoryError(DISQUE_PLEIN) from None
+            raise
+        except ErreurMoteur as erreur:
+            # L'outil de montage ne rend que le texte de ffmpeg ou de whisper.
+            if "No space left on device" in str(erreur):
+                raise ContentFactoryError(DISQUE_PLEIN) from None
+            raise
         except sqlite3.OperationalError as erreur:
+            if "disk is full" in str(erreur):
+                raise ContentFactoryError(DISQUE_PLEIN) from None
             if "locked" in str(erreur) or "busy" in str(erreur):
                 raise ConflictError("base occupée par une autre opération : réessayer") from None
             raise ContentFactoryError("base de données inaccessible") from None
@@ -183,6 +197,9 @@ class Atelier:
         self.bus = BusPersistant(self.racine / BASE)
         self.workspace_id = workspace_id or self._workspace_du_principal()
         self._acces()
+        with self._verrou_lourd(attendre=False) as libre:
+            if libre:
+                self._effacer_restes()
 
     def fermer(self) -> None:
         self.bus.base.fermer()
@@ -366,12 +383,19 @@ class Atelier:
         return courante
 
     @contextmanager
-    def _verrou_lourd(self) -> Iterator[None]:
-        """Un seul rendu ou une seule transcription à la fois pour toute la racine."""
+    def _verrou_lourd(self, *, attendre: bool = True) -> Iterator[bool]:
+        """Un seul rendu ou une seule transcription à la fois pour toute la racine.
+
+        ``attendre=False`` : ne bloque pas et donne ``False`` si le verrou est pris.
+        """
         creer_prive(self.racine / "verrou-lourd")
         with open(self.racine / "verrou-lourd", "a") as verrou:
-            fcntl.flock(verrou, fcntl.LOCK_EX)
-            yield
+            try:
+                fcntl.flock(verrou, fcntl.LOCK_EX | (0 if attendre else fcntl.LOCK_NB))
+            except BlockingIOError:
+                yield False
+                return
+            yield True
 
     @contextmanager
     def _provisoire(self, dossier: Path, suffixe: str) -> Iterator[Path]:
@@ -485,7 +509,8 @@ class Atelier:
                 fichier = dossier / f"{sha}.json"
                 if not fichier.is_file():
                     with tempfile.TemporaryDirectory(dir=self.racine, prefix="travail-") as travail:
-                        contenu = {"mots": self.moteur.transcrire(original, Path(travail), source_id=identifiant),
+                        contenu = {"mots": self.moteur.transcrire(original, Path(travail), source_id=identifiant,
+                                                                   premier_id=len(transcriptions)),
                                    "pauses": self.moteur.pauses(original)}
                     with self._provisoire(dossier, ".json") as copie:
                         creer_prive(copie)
@@ -595,13 +620,18 @@ class Atelier:
             if tache["kind"] == "render":
                 yield from tache.get("output_refs") or []
 
-    def _solder_interrompus(self) -> None:
-        """Sous le verrou lourd, aucun rendu n'est en cours : ce qui reste vient d'un processus tué."""
+    def _effacer_restes(self) -> None:
+        """Sous le verrou lourd : ces fichiers viennent d'un processus arrêté."""
         for reste in self.racine.glob("travail-*"):
             shutil.rmtree(reste, ignore_errors=True)
-        for production in self.bus.state.find("Production", workspace_id=self.workspace_id):
-            for reste in (self._dossier(production["id"]) / "rendus").glob(".tmp-*"):
+        for motif in ("ws_*/prod_*/rendus/.tmp-*", "ws_*/prod_*/transcriptions/.tmp-*"):
+            for reste in self.racine.glob(motif):
                 reste.unlink(missing_ok=True)
+
+    def _solder_interrompus(self) -> None:
+        """Sous le verrou lourd, aucun rendu n'est en cours : ce qui reste vient d'un processus tué."""
+        self._effacer_restes()
+        for production in self.bus.state.find("Production", workspace_id=self.workspace_id):
             for tache in self.bus.state.find("Task", production_id=production["id"], state="pending"):
                 if tache["kind"] == "render":
                     self._commande("task.complete", task_id=tache["id"], state="failed",

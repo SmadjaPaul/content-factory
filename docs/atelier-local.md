@@ -72,7 +72,9 @@ puis le contenu exact : `approuver(prod, 2, publication_id=…)`.
 ## Processus tué pendant un rendu
 
 Le verrou est libéré par le système. Le rendu suivant passe la tâche restée
-`pending` en `failed`, efface les fichiers partiels et recommence. L'outil de
+`pending` en `failed`, efface les fichiers partiels et recommence. Au démarrage,
+un `Atelier` efface aussi ces fichiers si aucun rendu ni aucune transcription
+n'est en cours. Un disque plein donne « espace disque insuffisant ». L'outil de
 rendu lancé par le processus tué (node, ffmpeg) continue seul jusqu'à sa fin :
 avec `CF_VERROU`, le rendu suivant l'attend ; sans lui, les deux se chevauchent.
 

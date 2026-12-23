@@ -1,3 +1,4 @@
+import errno
 import json
 import multiprocessing
 import os
@@ -22,6 +23,7 @@ from content_factory.errors import (
 )
 from content_factory.identity import AgentPrincipal, HumanPrincipal
 from content_factory.media import MediaInfo
+from content_factory.moteurs.base import ErreurMoteur
 from content_factory.publication import PostizClient
 
 FUTUR = "2999-01-01T00:00:00.000Z"
@@ -38,9 +40,10 @@ class FauxMoteur:
         with self.trace.open("a") as flux:
             flux.write(ligne + "\n")
 
-    def transcrire(self, media, dossier, *, source_id="src-1"):
+    def transcrire(self, media, dossier, *, source_id="src-1", premier_id=0):
         self._noter("transcrire")
-        return [{"id": i, "source_id": source_id, "texte": t, "debut_ms": 200 + 600 * i, "fin_ms": 600 + 600 * i}
+        self._noter(f"premier={premier_id}")
+        return [{"id": premier_id + i, "source_id": source_id, "texte": t, "debut_ms": 200 + 600 * i, "fin_ms": 600 + 600 * i}
                 for i, t in enumerate(TEXTES)]
 
     def pauses(self, media):
@@ -285,8 +288,15 @@ class Interruption(Cas):
             time.sleep(0.05)
         # Une correction passe pendant le rendu.
         self.assertEqual(self.alice.corriger(production, supprimer(0, 0), "pendant", 1)["version"], 2)
+        racine = self.tmp / "racine"
+        # Rendu en cours : un nouveau démarrage n'efface rien.
+        self.atelier(humain("alice"))
+        self.assertEqual(len(list(racine.glob("travail-*"))), 1)
         processus.kill()
         processus.join(30)
+        self.atelier(humain("alice"))
+        self.assertEqual(list(racine.glob("travail-*")), [])
+        self.assertEqual(list(racine.glob("ws_*/prod_*/rendus/*")), [])
         self.assertEqual([t["state"] for t in self.alice.bus.state.all("Task")], ["pending"])
         self.assertFalse(self.alice.exporter(production, "16:9", version=1)["reutilise"])
         self.assertEqual([t["state"] for t in self.alice.bus.state.all("Task")], ["failed", "succeeded"])
@@ -425,6 +435,60 @@ class Relecture(Cas):
         for depot in (self.tmp, racine, racine / self.ws):
             with self.assertRaisesRegex(InvalidRequest, "imbriqués"):
                 Atelier(racine, FauxMoteur(self.tmp / "t"), humain("alice"), depot=depot, sonde=sonde)
+
+
+class DeuxSources(Cas):
+    def test_deux_medias_dans_une_production(self):
+        (self.tmp / "depot" / "deux.mp4").write_bytes(b"second rush")
+        production = self.alice.creer_production("x")["production_id"]
+        self.alice.importer(production, "rush.mp4")
+        self.alice.importer(production, "deux.mp4")
+        self.alice.monter(production)
+        n = len(TEXTES)
+        self.assertEqual(self.appels("premier=0"), 1)
+        self.assertEqual(self.appels(f"premier={n}"), 1)
+        montage = self.alice.lire_montage(production)
+        self.assertEqual([m["id"] for m in montage["mots"]], list(range(2 * n)))
+        self.assertEqual({p["source_id"] for p in montage["plans"]}, {"src-1", "src-2"})
+        # Une coupe dans la seconde source ne touche pas la première.
+        self.alice.corriger(production, supprimer(n, n + 1), "coupe la seconde", 1)
+        visibles = [m["visible"] for m in self.alice.lire_montage(production)["mots"]]
+        self.assertEqual(visibles, [True] * n + [False, False] + [True] * (n - 2))
+        cas = self
+
+        class Moteur(FauxMoteur):
+            def rendre(self, document, medias, ratio, sortie, dossier):
+                cas.assertEqual(sorted(medias), ["src-1", "src-2"])
+                return super().rendre(document, medias, ratio, sortie, dossier)
+
+        self.alice.moteur = Moteur(self.tmp / "appels.txt")
+        self.assertFalse(self.alice.exporter(production, "16:9")["reutilise"])
+
+
+class Pannes(Cas):
+    def test_volume_hors_bornes(self):
+        production = self.monte()
+        for gain in (-61, 21):
+            with self.assertRaisesRegex(InvalidRequest, "gain_db"):
+                self.alice.corriger(production, [{"op": "volume", "clip_id": None, "gain_db": gain}], "fort", 1)
+        self.assertEqual(len(self.alice.lister_versions(production)), 1)
+
+    def test_disque_plein(self):
+        production = self.alice.creer_production("x")["production_id"]
+        with mock.patch("content_factory.atelier.shutil.copyfileobj", side_effect=OSError(errno.ENOSPC, "plein")):
+            with self.assertRaisesRegex(ContentFactoryError, "espace disque insuffisant"):
+                self.alice.importer(production, "rush.mp4")
+        self.alice.importer(production, "rush.mp4")
+        self.alice.monter(production)
+
+        class Moteur(FauxMoteur):
+            def rendre(self, *args):
+                raise ErreurMoteur("ffmpeg a échoué (code 1) : No space left on device")
+
+        self.alice.moteur = Moteur(self.tmp / "appels.txt")
+        with self.assertRaisesRegex(ContentFactoryError, "espace disque insuffisant"):
+            self.alice.exporter(production, "16:9")
+        self.assertEqual([t["state"] for t in self.alice.bus.state.all("Task")], ["failed"])
 
 
 class Droits(Cas):
