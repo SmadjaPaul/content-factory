@@ -38,6 +38,10 @@ Au-delà de 6 plans (ou 60 s), `rendre` exporte par lots : MakeMyClip réencode 
 les lots : image copiée, son réuni en PCM, volume normalisé et encodé une seule fois. L'espace
 libre est vérifié avant de commencer.
 
+Mesure (M1, 10 plans, 19,6 s, 1920×1080) : temps d’export sous le verrou 18,0 s d’un seul tenant,
+13,5 s par lots ; pic disque 261 Mo contre 126 Mo. Mêmes 490 images et 940 800 échantillons,
+−14,2 LUFS des deux côtés, aucun décalage de son à chaque début de plan.
+
 ## Matrice
 
 | Fonction | État |

@@ -277,6 +277,9 @@ class MakeMyClip:
         (travail / "images.txt").write_text("".join(liste), "utf-8")
         cible = composition["loudness"]["targetLufs"]
         filtre = self._loudnorm(ffmpeg, travail, brut, cible)
+        if filtre:  # `loudnorm` rend des blocs de 100 ms : on revient à la longueur exacte
+            total = round(images * _FREQUENCE_SORTIE / fps)
+            filtre[1] += f",aresample={_FREQUENCE_SORTIE},atrim=end_sample={total},asetpts=N/SR/TB"
         self._lancer([*base, "-f", "concat", "-i", "images.txt", *brut, "-i", "son.pcm",
                       "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", *filtre,
                       "-c:a", "aac", "-b:a", "192k", "-ar", str(_FREQUENCE_SORTIE),
