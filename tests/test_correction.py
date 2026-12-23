@@ -182,6 +182,22 @@ class TestMontageInitial(Cas):
         self.invariants(document, mots)
         self.assertEqual(["cam", "cam", "cam", "b"], [c["source_id"] for c in piste(document, "video")["clips"]])
 
+    def test_source_entierement_retiree_revient_a_sa_place(self):
+        mots = transcription([(1000, "a b c.")]) + transcription([(1000, "d e f.")], "autre", 10)
+        document = montage(mots, [source(), source("autre", numero=2)])
+        for premier in (0, 10):
+            coupe = self.appliquer(document, mots_op("supprimer_mots", premier, premier + 2), mots=mots)
+            rendu = self.appliquer(coupe, mots_op("retablir_mots", premier, premier + 2), mots=mots)
+            self.assertEqual([b[1:] for b in bornes(document)], [b[1:] for b in bornes(rendu)])
+            self.assertEqual(textes(document), textes(rendu))
+
+    def test_marges_qui_se_touchent_sans_son_repete(self):
+        mots = [{"id": i, "source_id": "cam", "texte": "mot", "debut_ms": a, "fin_ms": b}
+                for i, (a, b) in enumerate(((1000, 1310), (1630, 2000), (2000, 2400)))]
+        document = montage(mots, couper_ms=320, marge_ms=160)
+        self.coherent(document, mots)
+        self.appliquer(document, {"op": "supprimer_mots", "premier_mot": 2, "dernier_mot": 2}, mots=mots)
+
     def test_entrees_invalides(self):
         for mots, options in (([], {}), (MOTS[::-1], {}), ([MOTS[0], MOTS[0]], {}),
                               (MOTS, {"ratio": "1:1"}), (MOTS, {"marge_ms": 500}), (MOTS, {"fps": 29.97}),
@@ -468,6 +484,25 @@ class TestParPhrases(Cas):
         _, resume = self.appliquer_resume(coupe, {"op": "corriger_sous_titre", "sous_titre_id": 6, "texte": "Autre."})
         self.assertIn("« internationaux. » (mots 6 à 7), déjà masquée, abandonnée", resume[0])
 
+    def test_recorriger_apres_une_coupe_ou_un_deplacement(self):
+        nouveau = self.appliquer(self.document, {"op": "corriger_texte", "premier_mot": 3, "dernier_mot": 6,
+                                                 "texte": "du neuf"}, mots=JEUX)
+        coupe = self.appliquer(nouveau, mots_op("supprimer_mots", 6, 6), mots=JEUX)
+        deplace = self.appliquer(nouveau, mots_op("deplacer_mots", 6, 6, avant_mot=0), mots=JEUX)
+        for document in (coupe, deplace):
+            for premier, dernier in ((3, 5), (4, 5)):
+                refait, resume = self.appliquer_resume(document, mots_op("corriger_texte", premier, dernier,
+                                                                         texte="autre chose"))
+                self.assertIn("autre chose", " ".join(textes(refait)))
+                self.assertIn("déjà masquée, abandonnée", resume[0])
+
+    def test_mot_retabli_dans_une_zone_corrigee(self):
+        coupe = self.appliquer(self.document, mots_op("supprimer_mots", 1, 1), mots=JEUX)
+        corrige = self.appliquer(coupe, mots_op("corriger_texte", 0, 2, texte="XX YY"), mots=JEUX)
+        rendu, resume = self.appliquer_resume(corrige, mots_op("retablir_mots", 1, 1))
+        self.assertIn("« XX YY » entamée ou séparée", resume[0])
+        self.assertEqual(textes(self.document), textes(rendu))
+
     def test_ligne_partielle_signalee(self):
         _, resume = self.appliquer_resume(self.document, {"op": "corriger_sous_titre", "sous_titre_id": 0,
                                                           "texte": "Cela vaut pour tous."})
@@ -643,6 +678,7 @@ class TestSequencesReelles(Cas):
             nouveau, resume = appliquer(document, MOTS, [bord_op("rallonger", clip_id, bord, 5000)])
             self.invariants(nouveau, MOTS)
             self.assertIn("borné au plan voisin", resume[0])
+            self.assertRegex(resume[0], r"\d+ ms ajoutées sur 5000 demandées")
             self.refuse(nouveau, bord_op("rallonger", clip_id, bord, 40), motif="voisin|rallongé")
 
 

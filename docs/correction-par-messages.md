@@ -57,10 +57,10 @@ schema  # schéma JSON des arguments {"operations": [...]}
 
 Sinon la demande est refusée : aucun mot entendu deux fois, ordre de lecture inchangé sauf
 déplacement demandé, aucune plage de la source jouée deux fois (`rallonger` s'arrête au plan
-voisin et le dit), chaque scission conservée (`correction.scissions` : ids des mots qui ouvrent un
+voisin et dit la durée obtenue), chaque scission conservée (`correction.scissions` : ids des mots qui ouvrent un
 plan). Un texte corrigé s'affiche ; une coupe ou un déplacement qui le sépare est dit dans le
 résumé, et les mots reprennent leur texte d'origine. Corriger ensuite une ligne qui touche cette
-correction masquée l'abandonne en entier ; le résumé le dit aussi.
+correction masquée, ou `corriger_texte` sur ces mots, l'abandonne en entier ; le résumé le dit aussi.
 
 Un fuzz vérifie ces contrôles avec un oracle à part, sur les dates d'une vraie transcription
 (fixture sans texte réel) : `python3 -m tests.test_correction_fuzz 2400`. La suite en joue 40
@@ -88,7 +88,7 @@ qui le fait.
   deux lignes restent, dont une brève). Un texte invisible (espaces de largeur nulle) est refusé.
 - Une correction de sous-titre garde seulement les zones qui diffèrent de la transcription
   (`document["correction"]["texte"]` : `{"mots": [ids], "texte"}`). Une zone s'affiche si tous ses
-  mots sont montés. Si une coupe l'entame, les mots restants reprennent leur texte d'origine et le
+  mots sont montés et se suivent. Si une coupe l'entame, les mots restants reprennent leur texte d'origine et le
   résumé le dit ; rétablir les mots ramène la correction. Une parole montée a toujours un
   sous-titre.
 - Texte corrigé : 200 caractères au plus, sans caractère de contrôle ni marque de direction.
@@ -103,7 +103,7 @@ qui le fait.
 - Les bords suivent les dates de la transcription : un mot mal daté reste mal coupé.
 - Seuls les documents faits par `document_initial` sont corrigeables : ni transitions, ni
   overlays, ni vitesse modifiée.
-- La limite de 42 caractères par ligne ne s'applique pas à un texte corrigé.
+- La limite de 42 caractères par ligne ne s'applique pas à un texte corrigé, qui peut donc rester à l'écran plus de 6 s.
 - `rallonger` ne répète ni un mot ni une image déjà montés, et ne traverse pas une scission.
 - `retablir_mots` recoupe les silences d'au moins `couper_ms`, même gardés au départ grâce aux
   `pauses`.

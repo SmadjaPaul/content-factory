@@ -13,16 +13,28 @@ import unittest
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 
-from content_factory.correction import _OPERATIONS, appliquer, lire_montage
+from content_factory.correction import _OPERATIONS, appliquer, document_initial, lire_montage
 from content_factory.edit import validate_edit_document
 from content_factory.errors import InvalidRequest
-from tests.test_correction import REEL, piste, reels
+from tests.test_correction import PRODUCTION, REEL, piste, source
 
 GRAINES, PAS = 40, 25
 
 
 class Ecart(AssertionError):
     pass
+
+
+def extrait(hasard, nombre):
+    """Mots réels, d'une ou deux sources, ids non contigus ; montage à 25 ou 50 images/s."""
+    depart, pas = hasard.randrange(len(REEL["mots"]) - nombre + 1), hasard.choice([1, 3])
+    coupe = hasard.choice([nombre, nombre // 2])
+    mots = [{"id": 2 + pas * k, "source_id": "src-1" if k < coupe else "src-2", "texte": t, "debut_ms": a, "fin_ms": b}
+            for k, (t, a, b) in enumerate(REEL["mots"][depart:depart + nombre])]
+    sources = [source(f"src-{n}", REEL["duree_ms"], n) for n in (1, 2)]
+    pauses = [{"source_id": s["id"], "debut_ms": a, "fin_ms": b} for s in sources for a, b in REEL["pauses"]]
+    return mots, document_initial(mots, sources, hasard.choice([pauses, None]), production_id=PRODUCTION,
+                                  fps=hasard.choice([25, 50]))
 
 
 def exige(condition, message):
@@ -36,7 +48,8 @@ class Vue:
     def __init__(self, document, mots):
         lu = lire_montage(document, mots)
         self.document, self.mots = document, mots
-        self.plans = [(p["id"], p["in_ms"], p["out_ms"], p["mots"]) for p in lu["plans"]]
+        self.plans = [(p["id"], p["in_ms"], p["out_ms"], p["mots"], p["source_id"]) for p in lu["plans"]]
+        self.source = {m["id"]: m["source_id"] for m in mots}
         self.reglages = {i: (p["gain_db"], p["x"], p["y"]) for p in lu["plans"] for i in p["mots"]}
         self.actifs = document["subtitles"]["burn_in"]
         self.zones = {tuple(z["mots"]): z["texte"] for z in document["correction"]["texte"]}
@@ -44,27 +57,27 @@ class Vue:
         self.textes = {w["id"]: w["text"] for c in self.cues for w in c["words"]}
         # L'ordre entendu est recalculé depuis les seules bornes des clips.
         self.ordre = [m["id"] for c in piste(document, "video")["clips"] for m in mots
-                      if c["in_ms"] <= (m["debut_ms"] + m["fin_ms"]) / 2 < c["out_ms"]]
+                      if c["source_id"] == m["source_id"] and c["in_ms"] <= (m["debut_ms"] + m["fin_ms"]) / 2 < c["out_ms"]]
 
     def dit(self, ids):
         return " ".join(self.textes[i] for i in ids if self.textes[i])
 
     def sons(self):
         plages = []
-        for debut, fin in sorted(p[1:3] for p in self.plans):
-            if plages and plages[-1][1] == debut:
-                plages[-1][1] = fin
+        for clef, debut, fin in sorted((p[4], *p[1:3]) for p in self.plans):
+            if plages and plages[-1][0] == clef and plages[-1][2] == debut:
+                plages[-1][2] = fin
             else:
-                plages.append([debut, fin])
+                plages.append([clef, debut, fin])
         return plages
 
     def controler(self):
         exige(not validate_edit_document(self.document), "document invalide")
         exige(len(self.ordre) == len(set(self.ordre)), "mot doublé")
         exige(self.ordre == [i for p in self.plans for i in p[3]], "lecture différente du son monté")
-        bornes = sorted(p[1:3] for p in self.plans)
-        exige(all(a < b for a, b in bornes), "plan vide")
-        exige(all(a[1] <= b[0] for a, b in zip(bornes, bornes[1:])), "intervalle de la source répété")
+        bornes = sorted((p[4], *p[1:3]) for p in self.plans)
+        exige(all(a < b for _, a, b in bornes), "plan vide")
+        exige(all(a[0] != b[0] or a[2] <= b[1] for a, b in zip(bornes, bornes[1:])), "intervalle de la source répété")
         depart = 0
         for clip, son in zip(piste(self.document, "video")["clips"], piste(self.document, "audio")["clips"]):
             exige(clip["start_ms"] == son["start_ms"] == depart, "trou ou chevauchement")
@@ -88,7 +101,7 @@ class Vue:
 def comparer(avant, apres, operation, resume):
     """L'effet obtenu est l'effet demandé, et rien d'autre."""
     nom, ordre, obtenu = operation["op"], avant.ordre, apres.ordre
-    plage = set(range(operation.get("premier_mot", 0), operation.get("dernier_mot", -1) + 1))
+    plage = set(range(operation.get("premier_mot", 0), operation.get("dernier_mot", -1) + 1)) & set(avant.source)
     bloc = [i for i in ordre if i in plage]
     if nom == "supprimer_mots":
         exige(obtenu == [i for i in ordre if i not in plage], "suppression : ordre ou mots faux")
@@ -97,6 +110,7 @@ def comparer(avant, apres, operation, resume):
     elif nom == "retablir_mots":
         exige(set(obtenu) == set(ordre) | plage, "rétablissement : mot perdu ou en trop")
         exige([i for i in obtenu if i in ordre] == ordre, "rétablissement : ordre changé")
+        exige(ordre != sorted(ordre) or obtenu == sorted(obtenu), "rétablissement : mots remis au mauvais endroit")
     elif nom == "deplacer_mots":
         reste = [i for i in ordre if i not in plage]
         k = len(reste) if operation["avant_mot"] is None else reste.index(operation["avant_mot"])
@@ -136,28 +150,45 @@ def comparer(avant, apres, operation, resume):
         exige(apres.dit(ligne).split() == operation["texte"].split(), "sous-titre demandé non affiché")
     revenus = {i for z, t in apres.zones.items() if avant.zones.get(z) == t
                and all(k in apres.textes for k in z) and apres.dit(z) == t for i in z}
-    for i in set(ordre) & set(obtenu) - cibles - revenus:
-        exige(avant.textes[i] == apres.textes[i] or "Correction «" in resume, f"texte du mot {i} changé sans message")
+    dites = {i for z, t in avant.zones.items() if f"Correction « {t} »" in resume for i in z}
+    for i in set(ordre) & set(obtenu) - cibles - revenus - dites:
+        exige(avant.textes[i] == apres.textes[i], f"texte du mot {i} changé sans message")
     for zone, texte in avant.zones.items():
         if zone not in apres.zones and not set(zone) <= cibles:
-            exige("Correction «" in resume, f"correction « {texte} » abandonnée sans message")
+            exige(set(zone) <= dites, f"correction « {texte} » abandonnée sans message")
+
+
+def refus_abusif(vue, operation):
+    """Corriger des mots montés qui se suivent doit marcher, sauf zone affichée prise en partie."""
+    if operation["op"] != "corriger_texte" or not vue.actifs:
+        return False
+    plage = range(operation["premier_mot"], operation["dernier_mot"] + 1)
+    places = [k for k, i in enumerate(vue.ordre) if i in plage]
+    if not places or places[-1] - places[0] != len(places) - 1:
+        return False
+    bloc = {vue.ordre[k] for k in places}
+    montrees = {z for z in vue.zones if z in {tuple(vue.ordre[k:k + len(z)]) for k in range(len(vue.ordre))}}
+    return (len({vue.source[i] for i in bloc}) == 1 and vue.dit([vue.ordre[k] for k in places]) != operation["texte"]
+            and all(not bloc & set(z) or set(z) <= bloc for z in montrees))
 
 
 def operation(hasard, vue):
-    total = len(vue.mots)
+    ids, total = [m["id"] for m in vue.mots], len(vue.mots)
     plan = hasard.choice(vue.plans)[0]
     i = hasard.randrange(total)
     j = min(total - 1, i + hasard.choice([0, 0, 1, 2, 4, 9]))
     if hasard.random() < 0.4 and vue.document["correction"]["scissions"]:  # près d'une scission
-        i = max(0, hasard.choice(vue.document["correction"]["scissions"]) - hasard.randrange(3))
+        i = max(0, ids.index(hasard.choice(vue.document["correction"]["scissions"])) - hasard.randrange(3))
         j = min(total - 1, i + hasard.randrange(5))
+    fin = ids[min(total - 1, j + hasard.choice([0, 3, 30]))]
+    i, j = ids[i], ids[j]
     bord = {"clip_id": plan, "bord": hasard.choice(["debut", "fin"])}
     tous = hasard.choice([plan, plan, None])
     texte = " ".join(hasard.choice(["mot", "corrigé", "très", "a-b", "anticonstitutionnellement"])
                      for _ in range(hasard.choice([1, 2, 3, 6, 9])))
     champs = {
         "supprimer_mots": {"premier_mot": i, "dernier_mot": j},
-        "retablir_mots": {"premier_mot": i, "dernier_mot": min(total - 1, j + hasard.choice([0, 3, 30]))},
+        "retablir_mots": {"premier_mot": i, "dernier_mot": fin},
         "rallonger": {**bord, "ms": hasard.choice([1, 40, 300, 1500, 8000])},
         "raccourcir": {**bord, "ms": hasard.choice([1, 40, 300, 1500])},
         "supprimer_plan": {"clip_id": plan},
@@ -166,7 +197,7 @@ def operation(hasard, vue):
         "corriger_texte": {"premier_mot": i, "dernier_mot": j, "texte": texte},
         "scinder_plan": {"avant_mot": i},
         "deplacer_mots": {"premier_mot": i, "dernier_mot": j,
-                          "avant_mot": hasard.choice([None, hasard.randrange(total), hasard.randrange(total)])},
+                          "avant_mot": hasard.choice([None, hasard.choice(ids), hasard.choice(ids)])},
         "activer_sous_titres": {"actif": not vue.actifs},
         "volume": {"clip_id": tous, "gain_db": hasard.randint(-20, 6)},
         "cadrer": {"clip_id": tous, "x": hasard.choice([0, 0.3, 1]), "y": 0.5},
@@ -181,7 +212,7 @@ def sequence(graine, pas=PAS, nombre=None):
     """Joue une séquence sur un extrait de `nombre` mots ; compte les opérations faites et refusées."""
     hasard = random.Random(graine)
     nombre = nombre or hasard.choice([12, 30, 60])
-    mots, document = reels(hasard.randrange(len(REEL["mots"]) - nombre + 1), nombre)
+    mots, document = extrait(hasard, nombre)
     vue, bilan, journal, scindes = Vue(document, mots), Counter(), [], set()
     vue.controler()
     for _ in range(pas):
@@ -193,6 +224,7 @@ def sequence(graine, pas=PAS, nombre=None):
         except InvalidRequest as erreur:
             exige("mal formée" not in str(erreur), f"graine {graine} : {erreur}\n{journal}")
             exige(original == vue.document, "document source modifié")
+            exige(not refus_abusif(vue, op), f"graine {graine} : refus abusif {erreur}\n{journal}")
             bilan[op["op"], "refus"] += 1
             journal.pop()
             continue
@@ -208,6 +240,8 @@ def sequence(graine, pas=PAS, nombre=None):
             raise Ecart(f"graine {graine} : {ecart}\nrésumé : {resume[0]}\nopérations : {journal}") from None
         bilan[op["op"], "fait"] += 1
         vue = suite
+    if journal:  # les mêmes opérations en un seul appel donnent le même document
+        exige(appliquer(document, mots, journal)[0] == vue.document, f"graine {graine} : lot différent\n{journal}")
     return bilan
 
 

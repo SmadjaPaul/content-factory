@@ -317,17 +317,14 @@ class _Montage:
     def _zones_entieres(self, lecture: Sequence[int]) -> list[tuple[int, int, str]]:
         """(première place, dernière place, texte) des zones qui peuvent s'afficher.
 
-        Tous leurs mots sont montés, dans le même ordre, et aucun passage venu
-        d'ailleurs ne les sépare.
+        Tous leurs mots sont montés, dans le même ordre, et aucun autre mot
+        ne les sépare.
         """
         place = {self.mots[i]["id"]: k for k, i in enumerate(lecture)}
         entieres = []
         for zone in self.reglages["texte"]:
             places = [place.get(ident) for ident in zone["mots"]]
-            if None in places or places != sorted(places):
-                continue
-            rangs = [self.rang[ident] for ident in zone["mots"]]
-            if all(min(rangs) <= i <= max(rangs) for i in lecture[places[0]:places[-1] + 1]):
+            if None not in places and places == list(range(places[0], places[0] + len(places))):
                 entieres.append((places[0], places[-1], zone["texte"]))
         return entieres
 
@@ -372,7 +369,7 @@ class _Montage:
     def _textes(self, bloc: Sequence[int]) -> tuple[list[str], set[tuple[int, ...]]]:
         """Texte affiché par chaque mot d'un sous-titre, et zones corrigées visibles.
 
-        Une zone ne s'affiche que si tous ses mots sont là, dans le même ordre ;
+        Une zone ne s'affiche que si tous ses mots sont là et se suivent ;
         sinon les mots restants gardent leur texte d'origine.
         """
         textes = [self.mots[i]["texte"].strip() for i in bloc]
@@ -380,7 +377,7 @@ class _Montage:
         montrees = set()
         for zone in self.reglages["texte"]:
             rangs = [place.get(ident) for ident in zone["mots"]]
-            if None not in rangs and rangs == sorted(rangs):
+            if None not in rangs and rangs == list(range(rangs[0], rangs[0] + len(rangs))):
                 for k in rangs:
                     textes[k] = ""
                 textes[rangs[0]] = zone["texte"]
@@ -546,6 +543,9 @@ class _Montage:
                           if i < a and self.mots[i]["source_id"] == source]
             suivants = [(i, k) for k, d in enumerate(contenus) for i in d
                         if i > b and self.mots[i]["source_id"] == source]
+            if not precedents and not suivants:  # source entièrement retirée : ordre de la transcription
+                precedents = [(i, k) for k, d in enumerate(contenus) for i in d if i < a]
+                suivants = [(i, k) for k, d in enumerate(contenus) for i in d if i > b]
             place = max(precedents)[1] + 1 if precedents else min(suivants)[1] if suivants else len(self.plans)
             self.plans.insert(place, self.nouveau_plan(source, self.avant(a), self.apres(b)))
 
@@ -725,7 +725,10 @@ class _Montage:
             raise InvalidRequest("une correction ne couvre qu'une seule source")
         nouveaux = self._mots_saisis(texte)
         dedans = {self.mots[i]["id"] for i in bloc}
+        self.cues()
         for zone in self.reglages["texte"]:
+            if tuple(zone["mots"]) not in self.montrees:
+                continue  # masquée : `_remplacer` l'abandonne et le dit
             commun = dedans & set(zone["mots"])
             if commun and commun != set(zone["mots"]):
                 raise InvalidRequest(f"les mots {zone['mots'][0]} à {zone['mots'][-1]} sont déjà corrigés ensemble "
@@ -956,8 +959,10 @@ def document_initial(
     debut = 0
     for i in range(1, len(montage.mots) + 1):
         if i == len(montage.mots) or silence(i):
-            montage.plans.append(montage.nouveau_plan(
-                montage.mots[debut]["source_id"], montage.avant(debut), montage.apres(i - 1)))
+            source, entree = montage.mots[debut]["source_id"], montage.avant(debut)
+            if montage.plans and montage.plans[-1]["source_id"] == source:  # marges qui se touchent
+                entree = max(entree, montage.plans[-1]["out_ms"])
+            montage.plans.append(montage.nouveau_plan(source, entree, montage.apres(i - 1)))
             debut = i
     montage._verifier(set(range(len(montage.mots))))
 
@@ -1014,8 +1019,13 @@ def appliquer(
             if nom == "rallonger" and {p["id"]: (p["in_ms"], p["out_ms"]) for p in montage.plans} == plans:
                 raise InvalidRequest(f"{operation['clip_id']} bute sur le plan voisin")
             montage.controler(lecture, plans, nom in ("deplacer_plan", "deplacer_mots"))
-            if nom == "rallonger" and bornes:
-                phrase += f" {', '.join(bornes)}."
+            if nom == "rallonger":
+                phrase += f" {', '.join(bornes)}." if bornes else ""
+                (a, b), clip = plans[operation["clip_id"]], montage.plans[montage.rang_plan(operation["clip_id"])]
+                ajout = clip["out_ms"] - clip["in_ms"] - (b - a)
+                if ajout < operation["ms"]:
+                    phrase += (f" {ajout} ms ajoutées sur {operation['ms']} demandées : la suite est déjà montée, "
+                               "derrière une scission ou hors de la source.")
         except InvalidRequest as erreur:
             raise InvalidRequest(f"opération {numero} ({nom}) : {erreur}") from None
         crees = [p["id"] for p in montage.plans if p["id"] not in plans]
