@@ -145,9 +145,14 @@ def comparer(avant, apres, operation, resume):
         posee = next(c["pause_avant_ms"] for c in piste(apres.document, "video")["clips"] if c["id"] == clip[0])
         exige(operation["duree_ms"] <= posee < operation["duree_ms"] + 40, "durée de pause fausse")
         exige(apres.document["duration_ms"] - avant.document["duration_ms"] == -perdu, "durée non décalée d'autant")
-        exige([c["text"] for c in avant.cues] == [c["text"] for c in apres.cues], "sous-titres changés")
-        for a, b in zip(avant.cues, apres.cues):
-            exige({b["in_ms"] - a["in_ms"], b["out_ms"] - a["out_ms"]} <= {0, -perdu}, "sous-titre mal décalé")
+        exige(" ".join(c["text"] for c in avant.cues) == " ".join(c["text"] for c in apres.cues), "texte changé")
+        # Sans creux entre deux mots, la scission peut reprendre une image et regrouper les lignes
+        # autrement (comme `scinder_plan`) : le décalage exact n'est alors pas exigé.
+        if "Pas de creux" not in resume:
+            exige(len(avant.cues) == len(apres.cues), "sous-titres regroupés")
+            for a, b in zip(avant.cues, apres.cues):
+                exige(a["text"] == b["text"] and all(b[c] - a[c] in (0, -perdu) for c in ("in_ms", "out_ms")),
+                      "sous-titre mal décalé")
     elif nom in ("supprimer_mots", "supprimer_plan"):
         exige(perdu == 0 or perdu > 0 and f"Pause de {perdu} ms retirée" in resume, "pause perdue sans message")
     else:
