@@ -97,8 +97,11 @@ class Base:
                 yield
                 self._connexion.execute(fin)
             except BaseException:
-                for instruction in annuler:
-                    self._connexion.execute(instruction)
+                # Disque plein : SQLite a parfois déjà tout annulé. Annuler à nouveau
+                # lèverait « no transaction is active » à la place de la vraie erreur.
+                if self._connexion.in_transaction:
+                    for instruction in annuler:
+                        self._connexion.execute(instruction)
                 raise
             finally:
                 self._profondeur -= 1
