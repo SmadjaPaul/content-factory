@@ -59,7 +59,12 @@ Sinon la demande est refusée : aucun mot entendu deux fois, ordre de lecture in
 déplacement demandé, aucune plage de la source jouée deux fois (`rallonger` s'arrête au plan
 voisin et le dit), chaque scission conservée (`correction.scissions` : ids des mots qui ouvrent un
 plan). Un texte corrigé s'affiche ; une coupe ou un déplacement qui le sépare est dit dans le
-résumé, et les mots reprennent leur texte d'origine.
+résumé, et les mots reprennent leur texte d'origine. Corriger ensuite une ligne qui touche cette
+correction masquée l'abandonne en entier ; le résumé le dit aussi.
+
+Un fuzz vérifie ces contrôles avec un oracle à part, sur les dates d'une vraie transcription
+(fixture sans texte réel) : `python3 -m tests.test_correction_fuzz 2400`. La suite en joue 40
+séquences, plus une sur la transcription entière.
 
 « Annuler » est une nouvelle version identique à une ancienne : c'est le service d'application
 qui le fait.

@@ -706,7 +706,7 @@ class _Montage:
         if nouveaux == cue["text"].split():
             raise InvalidRequest("le sous-titre a déjà ce texte")
         rangs = [self.rang[w["id"]] for w in cue["words"]]
-        self._remplacer(rangs, nouveaux)
+        abandons = self._remplacer(rangs, nouveaux)
         phrases = [p for p in self.phrases() if set(p) & set(rangs)]
         entiere = [i for p in phrases for i in p]
         alerte = ""
@@ -715,7 +715,7 @@ class _Montage:
             alerte = (f" Attention : cette ligne ne couvre qu'une partie de la phrase (mots {ids[0]} à {ids[-1]} : "
                       f"« {' '.join(self.mots[i]['texte'].strip() for i in entiere)} ») ; "
                       "pour corriger à cheval sur plusieurs lignes, utiliser corriger_texte.")
-        return f"Sous-titre du mot {sous_titre_id} corrigé." + alerte
+        return f"Sous-titre du mot {sous_titre_id} corrigé." + abandons + alerte
 
     def corriger_texte(self, premier_mot: int, dernier_mot: int, texte: str) -> str:
         if not self.reglages["actifs"]:
@@ -732,8 +732,8 @@ class _Montage:
                                      f"(« {zone['texte']} ») : inclure toute cette zone")
         if nouveaux == " ".join(self._textes(bloc)[0]).split():
             raise InvalidRequest("le texte est déjà celui-là")
-        self._remplacer(bloc, nouveaux)
-        return f"Texte des mots {premier_mot} à {dernier_mot} corrigé."
+        abandons = self._remplacer(bloc, nouveaux)
+        return f"Texte des mots {premier_mot} à {dernier_mot} corrigé." + abandons
 
     def _mots_saisis(self, texte: str) -> list[str]:
         if len(texte) > TEXTE_MAX:
@@ -744,16 +744,23 @@ class _Montage:
             raise InvalidRequest("texte de sous-titre vide")
         return texte.split()
 
-    def _remplacer(self, rangs: Sequence[int], nouveaux: Sequence[str]) -> None:
-        """Seules les zones qui diffèrent de la transcription sont gardées."""
+    def _remplacer(self, rangs: Sequence[int], nouveaux: Sequence[str]) -> str:
+        """Seules les zones qui diffèrent de la transcription sont gardées.
+
+        Une correction déjà masquée par une coupe ou un déplacement, et qui déborde de
+        `rangs`, est abandonnée : elle contredirait le nouveau texte. Le résumé le dit.
+        """
         anciens = [(t, i) for i in rangs for t in self.mots[i]["texte"].split()]
         touches = {self.mots[i]["id"] for i in rangs}
         zones = [{"mots": [self.mots[i]["id"] for i in mots], "texte": remplace}
                  for mots, remplace in _zones(anciens, nouveaux)]
-        self.reglages["texte"] = [z for z in self.reglages["texte"] if not touches & set(z["mots"])] + zones
+        anciennes = [z for z in self.reglages["texte"] if touches & set(z["mots"])]
+        self.reglages["texte"] = [z for z in self.reglages["texte"] if z not in anciennes] + zones
         self.cues()
         if any(tuple(z["mots"]) not in self.montrees for z in zones):
             raise InvalidRequest("ce texte ne pourrait pas s'afficher ; corriger un passage plus court")
+        return "".join(f" Correction « {z['texte']} » (mots {z['mots'][0]} à {z['mots'][-1]}), déjà masquée, abandonnée."
+                       for z in anciennes if not set(z["mots"]) <= touches)
 
     def activer_sous_titres(self, actif: bool) -> str:
         if actif == self.reglages["actifs"]:

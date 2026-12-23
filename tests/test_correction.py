@@ -460,6 +460,14 @@ class TestParPhrases(Cas):
                                          "texte": "inter nationaux."}, mots=JEUX)
         self.assertEqual(textes(self.document), textes(rendu))
 
+    def test_correction_masquee_abandonnee_est_dite(self):
+        nouveau = self.appliquer(self.document, {"op": "corriger_texte", "premier_mot": 6, "dernier_mot": 7,
+                                                 "texte": "internationaux."}, mots=JEUX)
+        coupe, resume = self.appliquer_resume(nouveau, {"op": "supprimer_mots", "premier_mot": 7, "dernier_mot": 7})
+        self.assertIn("entamée", resume[0])
+        _, resume = self.appliquer_resume(coupe, {"op": "corriger_sous_titre", "sous_titre_id": 6, "texte": "Autre."})
+        self.assertIn("« internationaux. » (mots 6 à 7), déjà masquée, abandonnée", resume[0])
+
     def test_ligne_partielle_signalee(self):
         _, resume = self.appliquer_resume(self.document, {"op": "corriger_sous_titre", "sous_titre_id": 0,
                                                           "texte": "Cela vaut pour tous."})
