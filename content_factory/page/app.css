@@ -44,6 +44,7 @@ progress { width: 100%; margin-top: .5rem; }
 #demandes li, #exports li { border-top: 1px solid var(--ligne); padding: .6rem 0; }
 #demandes p { margin: .2rem 0; white-space: pre-wrap; }
 .fait { color: var(--vert); font-weight: 600; }
+.non_realisable { font-weight: 600; }
 .raison { color: var(--rouge); }
 @media (max-width: 720px) {
   main { padding: .75rem; }

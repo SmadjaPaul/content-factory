@@ -5,7 +5,8 @@ let session = null, courante = null, fiche = null, minuterie = null, avant = {};
 
 const ETAPES = { draft: "En attente d'un rush", ingest: "Rush reçu", analysis: "Analyse", edit: "En montage",
   review: "En relecture", approved: "Validée" };
-const ETATS = { en_attente: "En attente", en_cours: "En cours", fait: "Terminé", echec: "Échec", bloque: "En attente d'un agent" };
+const ETATS = { en_attente: "En attente", en_cours: "En cours", fait: "Terminé", echec: "Échec", bloque: "En attente d'un agent",
+  non_realisable: "Non réalisable" };
 const SORTES = { montage: "Montage", apercu: "Préparation de la vidéo", export: "Export", correction: "Correction" };
 
 function el(balise, texte, attributs = {}) {
@@ -217,8 +218,9 @@ function afficher() {
     li.append(el("p", d.message));
     li.append(el("p", ETATS[d.etat] + (d.resultat ? ` : version ${d.resultat} créée` : ""), { class: d.etat }));
     if (d.raison) li.append(el("p", d.raison, { class: "raison" }));
-    if (d.reponse) li.append(el("p", "Réponse de l'agent : " + d.reponse, { class: "vide" }));
-    if (d.etat === "echec" || d.etat === "bloque") {
+    const impossible = d.etat === "non_realisable";
+    if (d.reponse) li.append(el("p", (impossible ? "Rien n'a changé. " : "Réponse de l'agent : ") + d.reponse, { class: impossible ? "explication" : "vide" }));
+    if (d.etat === "echec" || d.etat === "bloque" || impossible) {
       const b = el("button", "Relancer", { type: "button", class: "discret" });
       b.onclick = () => agir(b, () => api(`demandes/${d.id}/relancer`, {}));
       li.append(b);

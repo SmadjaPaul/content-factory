@@ -88,7 +88,8 @@ shell). `{mcp_config}` y désigne le fichier de configuration MCP ; les variable
 | En attente, En cours | dans la file |
 | Terminé | une nouvelle version existe |
 | En attente d'un agent | CLI absente ou non connectée, ou paquet `mcp` absent ; bouton « Relancer » |
-| Échec | erreur, délai dépassé, aucune version ou autre vidéo touchée ; la raison est affichée |
+| Non réalisable | l'agent a fini sans rien changer ; son explication est affichée |
+| Échec | panne : erreur, délai dépassé, outils absents, ni version ni explication, ou autre vidéo touchée ; la raison est affichée |
 
 La page vérifie la connexion avec `claude auth status` et affiche la commande
 `… auth login` à taper. Elle ne se connecte jamais elle-même.
@@ -97,8 +98,9 @@ La page vérifie la connexion avec `claude auth status` et affiche la commande
 
 `Ctrl+C`, `SIGTERM` et `SIGHUP` arrêtent l'agent avec le serveur. Après `SIGKILL`
 (ou une panne), l'agent peut rester : le démarrage suivant l'arrête (PID **et** heure
-de démarrage), révoque sa délégation, marque la demande « interrompu » et efface
-`depots/*` et `web/agent-*`. Entre les deux, sa délégation expire seule.
+de démarrage) avec son serveur MCP (commande exacte et sujet unique), révoque sa
+délégation, marque la demande « interrompu » et efface les envois à moitié faits de
+`depots/` et les dossiers `web/agent-*`. Entre les deux, sa délégation expire seule.
 
 La validation reste un geste humain dans la page : aucun outil d'agent ne l'offre.
 

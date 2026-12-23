@@ -65,6 +65,8 @@ EN_TETES = {
     "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
     "Cross-Origin-Resource-Policy": "same-origin", "Cache-Control": "no-store",
 }
+#: Nom provisoire d'un rush pendant l'envoi (voir ``r_envoyer``).
+_ENVOI = re.compile(r"[0-9a-f]{32}\.\w+")
 _CHEMIN = re.compile(r"(?<![\w.\]])(?:/|[A-Za-z]:\\)[^\s:'\",()]*[/\\][^\s:'\",()]*")
 
 
@@ -101,7 +103,7 @@ def commande_de_connexion(claude: str) -> str:
 
 def _env_agent() -> dict[str, str]:
     """Aucune clé Postiz ; ni CLAUDE.md ni mémoire personnelle."""
-    env = {n: v for n, v in os.environ.items() if not n.startswith("POSTIZ_")}
+    env = {n: v for n, v in os.environ.items() if not n.upper().startswith("POSTIZ_")}
     env.update(CLAUDE_CODE_DISABLE_CLAUDE_MDS="1", CLAUDE_CODE_DISABLE_AUTO_MEMORY="1")
     return env
 
@@ -142,18 +144,23 @@ def _tuer_orphelins(pid: Optional[int], demarrage: Optional[str], sujet: str) ->
         except OSError:
             pass
     liste = subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True).stdout
+    # Seul le serveur MCP de cette demande : un éditeur ou un shell qui cite le sujet est épargné.
+    serveur_mcp = re.compile(r"(?!.* -c )(?:[^ ].*/)?python[\d.]* -m content_factory\.mcp_serveur (?:.* )?--agent "
+                             + re.escape(sujet) + r"(?: .*)?", re.IGNORECASE)
     for ligne in liste.splitlines():
         numero, _, commande = ligne.strip().partition(" ")
-        if sujet in commande and int(numero) != os.getpid():
+        if serveur_mcp.fullmatch(commande.strip()) and int(numero) != os.getpid():
             try:
                 os.kill(int(numero), signal.SIGKILL)
             except OSError:
                 pass
 
 
-def lire_reponse(sortie: str) -> tuple[str, list[str], list[str]]:
-    """Réponse, outils chargés et outils refusés d'un flux ``stream-json`` ; sinon le texte brut."""
-    reponse, outils, refus = None, [], []
+def lire_reponse(sortie: str) -> tuple[str, Optional[list[str]], list[str], bool]:
+    """Réponse, outils chargés, outils refusés et erreur d'un flux ``stream-json`` ; sinon le texte brut.
+
+    Outils ``None`` : le flux ne les annonce pas (autre commande d'agent)."""
+    reponse, outils, refus, erreur = None, None, [], False
     for ligne in sortie.splitlines():
         try:
             objet = json.loads(ligne)
@@ -165,8 +172,9 @@ def lire_reponse(sortie: str) -> tuple[str, list[str], list[str]]:
             outils = list(objet.get("tools") or [])
         elif objet.get("type") == "result":
             reponse = str(objet.get("result") or "")
+            erreur = objet.get("is_error") is True or objet.get("subtype", "success") != "success"
             refus = [str(d.get("tool_name")) for d in objet.get("permission_denials") or []]
-    return (sortie if reponse is None else reponse), outils, refus
+    return (sortie if reponse is None else reponse), outils, refus, erreur
 
 
 class Application:
@@ -223,7 +231,8 @@ class Application:
         self._reprendre()
         # Restes d'un arrêt brutal : rushes à moitié envoyés et dossiers d'agent.
         for reste in self.depots.glob("*/*"):
-            reste.unlink(missing_ok=True)
+            if _ENVOI.fullmatch(reste.name) and reste.is_file():  # nos noms seulement
+                reste.unlink(missing_ok=True)
         for reste in self.prive.glob("agent-*"):
             shutil.rmtree(reste, ignore_errors=True)
 
@@ -285,7 +294,7 @@ class Application:
         return lignes[0]
 
     def relancer(self, utilisateur: str, identifiant: str) -> None:
-        if self.travail(utilisateur, identifiant, "correction")["etat"] not in ("bloque", "echec"):
+        if self.travail(utilisateur, identifiant, "correction")["etat"] not in ("bloque", "echec", "non_realisable"):
             raise Refus(409, "Cette demande n'est pas à relancer.")
         self.sql("update travaux set etat='en_attente', raison=null, reponse=null where id=?", identifiant)
         self._reveiller()
@@ -488,7 +497,7 @@ class Application:
                 config.write_text(json.dumps(self._config_mcp(utilisateur, production, agent, delegation)), "utf-8")
                 code, sortie, erreurs = self._lancer_agent(commande, _consigne(production, courante, t["message"]),
                                                            Path(travail), config, identifiant, production)
-            reponse, outils, refuses = lire_reponse(sortie)
+            reponse, outils, refuses, erreur = lire_reponse(sortie)
             if outils or refuses:
                 print(f"agent {identifiant} : outils chargés {outils} ; refusés {refuses}", file=sys.stderr)
             version = self._version_de(utilisateur, production, agent)
@@ -516,9 +525,14 @@ class Application:
             elif code:
                 self._finir(identifiant, "echec", raison=f"L'agent a échoué (code {code}). "
                             "Détail dans le terminal du serveur.")
-            else:
+            elif outils is not None and not any(o.startswith("mcp__content_factory__") for o in outils):
+                self._finir(identifiant, "echec", raison="L'agent n'a pas reçu les outils de montage "
+                            "(serveur MCP non démarré). Relancez la demande.")
+            elif erreur or not reponse:
                 self._finir(identifiant, "echec", reponse=reponse,
-                            raison="L'agent a terminé sans créer de nouvelle version.")
+                            raison="L'agent s'est arrêté sans créer de nouvelle version ni donner d'explication.")
+            else:  # il a travaillé jusqu'au bout, rien changé, et dit pourquoi
+                self._finir(identifiant, "non_realisable", reponse=reponse)
         finally:
             if delegation:
                 atelier.revoquer(delegation)
@@ -1059,12 +1073,13 @@ def main(arguments: Optional[list[str]] = None) -> int:
         return 1
     if not shutil.which("ffprobe"):
         print("Attention : ffprobe est introuvable, l'envoi d'un rush échouera.", file=sys.stderr)
-    app.demarrer()
     signaux = (signal.SIGTERM, signal.SIGHUP)
-    for numero in signaux:
-        signal.signal(numero, lambda *_: sys.exit(0))
-    print(f"Page locale : http://127.0.0.1:{serveur.server_address[1]}/  (Ctrl+C pour arrêter)", flush=True)
     try:
+        # Signaux posés avant les travaux : aucun agent ne démarre sans être arrêté avec le serveur.
+        for numero in signaux:
+            signal.signal(numero, lambda *_: sys.exit(0))
+        app.demarrer()
+        print(f"Page locale : http://127.0.0.1:{serveur.server_address[1]}/  (Ctrl+C pour arrêter)", flush=True)
         serveur.serve_forever()
     except KeyboardInterrupt:
         pass

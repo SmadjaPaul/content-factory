@@ -43,6 +43,8 @@ if message == "deconnecte":
     print("Not logged in"); sys.exit(1)
 if message == "lent":
     time.sleep(60)
+if message == "muet":
+    sys.exit(0)
 if message == "rien":
     print("Je ne change rien, voir " + o["--racine"] + "/x"); sys.exit(0)
 permissions = ("production.transition", "edit.version.commit", "review.comment.add")
@@ -243,9 +245,12 @@ class Parcours(Cas):
         self.assertIn("code 3", d["raison"])
         self.assertNotIn(str(self.tmp), json.dumps(d))
         d = self.demander(a, pid, "rien")
-        self.assertEqual(d["etat"], "echec")
-        self.assertIn("sans créer de nouvelle version", d["raison"])
+        self.assertEqual((d["etat"], d["raison"]), ("non_realisable", None))
+        self.assertIn("Je ne change rien", d["reponse"])
         self.assertIn("[chemin]", d["reponse"])
+        self.assertEqual(a.json("POST", f"/api/demandes/{d['id']}/relancer")[0], 202)
+        self.travailler()
+        self.assertEqual(self.demander(a, pid, "muet")["etat"], "echec")
         self.assertNotIn(str(self.tmp), d["reponse"])
         with mock.patch("sys.stderr"):
             d = self.demander(a, pid, "deconnecte")
@@ -537,21 +542,32 @@ class ArretBrutal(Cas):
         self._verifier(production, demande, agent)
 
     def test_un_pid_reattribue_est_epargne(self):
-        def dormir(*arguments):
-            p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", *arguments],
-                                 start_new_session=True)
+        paquet = self.tmp / "faux" / "content_factory"
+        paquet.mkdir(parents=True)
+        (paquet / "__init__.py").touch()
+        (paquet / "mcp_serveur.py").write_text("import time; time.sleep(30)")
+
+        def dormir(*arguments, commande=("-c", "import time; time.sleep(30)")):
+            p = subprocess.Popen([sys.executable, *commande, *arguments], start_new_session=True,
+                                 env={**os.environ, "PYTHONPATH": str(paquet.parent)}, cwd=paquet.parent)
             self.addCleanup(p.wait)
             self.addCleanup(p.kill)
             return p
 
-        autre, notre, orphelin = dormir(), dormir(), dormir("agent-page-dem_x")
+        serveur_mcp = ("-m", "content_factory.mcp_serveur", "--racine", "/un dossier", "--agent")
+        autre, notre = dormir(), dormir()
+        orphelin = dormir("agent-page-dem_x", "--outils", "correction", commande=serveur_mcp)
+        # Étrangers qui citent le sujet : un autre programme, un autre sujet, un shell.
+        etrangers = [dormir("agent-page-dem_x"), dormir("agent-page-dem_xy", commande=serveur_mcp),
+                     dormir("python", *serveur_mcp, "agent-page-dem_x")]
+        attendre(lambda: all(web._heure_de_demarrage(p.pid) for p in (autre, notre, orphelin, *etrangers)))
         web._tuer_orphelins(autre.pid, "Thu Jan  1 00:00:00 1970", "agent-page-dem_y")
         self.assertIsNone(autre.poll())
         web._tuer_orphelins(notre.pid, web._heure_de_demarrage(notre.pid), "agent-page-dem_y")
         self.assertEqual(notre.wait(5), -signal.SIGKILL)
         web._tuer_orphelins(None, None, "agent-page-dem_x")
         self.assertEqual(orphelin.wait(5), -signal.SIGKILL)
-        self.assertIsNone(autre.poll())
+        self.assertEqual([p.poll() for p in (autre, *etrangers)], [None] * 4)
 
 
 #: CLI ``claude`` factice : ``auth status`` puis un appel ``-p`` en flux JSON.
@@ -597,7 +613,7 @@ class Retours(Cas):
         pid = self.production(a)
         self.app.commande_agent = None
         env = {"CF_CLAUDE": str(dossier / "claude"), "POSTIZ_API_KEY_X": "valeur-d-essai",
-               "POSTIZ_URL": "http://localhost:9", "CF_AGENT_MODELE": ""}
+               "POSTIZ_URL": "http://localhost:9", "postiz_token": "valeur-d-essai", "CF_AGENT_MODELE": ""}
         with mock.patch.dict("os.environ", env), mock.patch.object(web, "_mcp_disponible", return_value=True), \
                 mock.patch("sys.stderr"):
             d = self.demander(a, pid, "coupe")
@@ -612,11 +628,13 @@ class Retours(Cas):
         argv = (dossier / "argv").read_text().split("\n")
         self.assertEqual(argv[argv.index("--model") + 1], "sonnet")
         noms = (dossier / "noms").read_text().split()
-        self.assertFalse([n for n in noms if n.startswith("POSTIZ_")])
+        self.assertFalse([n for n in noms if n.upper().startswith("POSTIZ_")])
+        self.assertFalse([n for n in web._env_mcp() if n.upper().startswith("POSTIZ_")])
         # Point 9 : dossier vide, ni CLAUDE.md ni mémoire.
         self.assertEqual((dossier / "dossier").read_text(), "")
         self.assertEqual((dossier / "memoire").read_text().strip(), "11")
         self.assertEqual(argv[argv.index("--setting-sources") + 1], "")
+        self.assertEqual(a.json("GET", f"/api/demandes/{d['id']}")[1]["etat"], "non_realisable")
         self.assertEqual(a.json("GET", f"/api/demandes/{d['id']}")[1]["reponse"], "Je ne peux pas.")
         # Sans le paquet mcp dans l'interpréteur choisi : en attente.
         with mock.patch.dict("os.environ", {**env, "CF_MCP_PYTHON": "/usr/bin/false"}):
@@ -671,11 +689,46 @@ esac
 
     def test_4_restes_effaces_au_demarrage(self):
         self.app.arreter()
-        (self.app.depots / "alice" / "moitie.mp4").write_bytes(b"x")
+        (self.app.depots / "alice" / f"{'0f' * 16}.mp4").write_bytes(b"x")
+        (self.app.depots / "alice" / "rush choisi.mp4").write_bytes(b"x")  # pas à nous : gardé
+        (self.app.depots / "alice" / "dossier").mkdir()
         (self.app.prive / "agent-abc").mkdir()
         app = web.Application(self.tmp / "donnees", self.moteur, sonde=sonde)
         self.addCleanup(app.arreter)
-        self.assertEqual(list(app.depots.glob("*/*")) + list(app.prive.glob("agent-*")), [])
+        self.assertEqual(sorted(p.name for p in app.depots.glob("*/*")), ["dossier", "rush choisi.mp4"])
+        self.assertEqual(list(app.prive.glob("agent-*")), [])
+
+    def test_4_un_envoi_en_cours_porte_un_nom_efface_au_demarrage(self):
+        vus = []
+
+        def importer(_, production, nom):
+            vus.append(nom)
+            return {"duree_ms": 1}
+
+        a = self.client()
+        with mock.patch.object(web.Atelier, "importer", importer):
+            self.assertEqual(self.envoyer(a, self.creer(a), b"x", "Mon Rush.MOV")[0], 201)
+        self.assertRegex(vus[0], web._ENVOI)
+
+    def test_panne_ou_demande_impossible(self):
+        def flux(outils, **resultat):
+            return "\n".join(json.dumps(o) for o in (
+                {"type": "system", "subtype": "init", "tools": outils}, {"type": "result", **resultat}))
+
+        a = self.client()
+        pid = self.production(a)
+        bons = ["mcp__content_factory__corriger"]
+        for sortie, etat, texte in (
+            (flux(bons, result="Pas de musique ici."), "non_realisable", "Pas de musique ici."),
+            (flux(bons, result="Trop de tours.", is_error=True), "echec", "arrêté sans créer"),
+            (flux(bons, result="", subtype="error_max_turns"), "echec", "arrêté sans créer"),
+            (flux([], result="Je n'ai aucun outil."), "echec", "outils de montage"),
+        ):
+            with mock.patch.object(self.app, "_lancer_agent", return_value=(0, sortie, "")), mock.patch("sys.stderr"):
+                d = self.demander(a, pid, "ajoute une musique")
+            self.assertEqual(d["etat"], etat, sortie)
+            self.assertIn(texte, d["raison"] or d["reponse"])
+        self.assertEqual(len(self.detail(a, pid)["versions"]), 1)
 
     def test_5_ancien_onglet(self):
         a = self.client()
@@ -726,6 +779,7 @@ esac
         self.assertNotIn('$("rush").hidden', script)
         self.assertIn("déjà la dernière version", page)
         self.assertIn('v.auteur === "agent" && v.message', script)
+        self.assertIn('non_realisable: "Non réalisable"', script)
 
     def test_10_la_page_est_dans_le_paquet(self):
         import tomllib
