@@ -31,7 +31,7 @@ schema  # schéma JSON des arguments {"operations": [...]}
 | `supprimer_plan` | `clip_id` |
 | `deplacer_plan` | `clip_id`, `position` (1 = début) |
 | `scinder_plan` | `avant_mot` (premier mot du second plan) |
-| `ajouter_pause` | `avant_mot`, `duree_ms` (100 à 2000, arrondie à l'image supérieure) |
+| `ajouter_pause` | `avant_mot`, `duree_ms` (100 à 2000, arrondie à l'image supérieure ; 0 = retirer) |
 | `deplacer_mots` | `premier_mot`, `dernier_mot`, `avant_mot` (`null` = à la fin) |
 | `corriger_sous_titre` | `sous_titre_id` (id d'un mot du sous-titre), `texte` (une ligne) |
 | `corriger_texte` | `premier_mot`, `dernier_mot`, `texte` (à cheval sur plusieurs lignes) |
@@ -64,8 +64,10 @@ une ligne à cheval reste affichée pendant la pause. Quand les deux mots s'ench
 coupe tombe dans la voix (le résumé le dit) et les lignes voisines peuvent perdre une image ou se
 regrouper autrement, comme avec `scinder_plan`.
 
-- La pause suit son plan : déplacée avec lui, retirée avec lui (le résumé le dit).
-- Une seconde demande au même mot remplace la durée. Pour l'enlever : `revenir_a`.
+- La pause précède un plan, et le suit : déplacée avec lui, retirée avec lui. Si le début du plan change
+  (mots retirés ou rétablis au début, `raccourcir` ou `rallonger` au début), la pause reste au début du
+  plan et précède donc un autre mot. Le résumé dit toujours l'un ou l'autre.
+- Une seconde demande au même mot remplace la durée ; `duree_ms: 0` retire la pause (le plan reste scindé).
 - Contrat : champ facultatif des clips, `start_ms` venant après la pause. Les montages sans pause sont
   inchangés ; un moteur qui ignore le champ voit un trou et doit le refuser.
 - Choix écarté : ralentir un extrait (`speed`), qui mêle la durée de la pause aux bornes de la source.

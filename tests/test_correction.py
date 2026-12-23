@@ -655,12 +655,26 @@ class TestPause(Cas):
         self.assertIn("remplace celle de 600 ms", resume[0])
         self.assertEqual(nouveau["duration_ms"], document["duration_ms"] - 400)
         _, resume = appliquer(document, MOTS, [mots_op("supprimer_mots", 4, 7)])
-        self.assertIn("Pause de 600 ms retirée", resume[0])
+        self.assertIn("Pause de 600 ms avant le mot 4 retirée", resume[0])
         self.refuse(document, pause(4, 600), motif="déjà une pause")
+        sans, resume = appliquer(document, MOTS, [pause(4, 0)])
+        self.assertIn("retirée", resume[0])
+        self.assertEqual(sans["duration_ms"], document["duration_ms"] - 600)
+        self.refuse(sans, pause(4, 0), motif="pas de pause")
         for duree in (99, 2001):
             self.refuse(document, pause(4, duree))
         coupe = self.appliquer(document, mots_op("supprimer_mots", 9, 9))
         self.refuse(coupe, pause(9, 500), motif="pas monté")
+
+
+    def test_un_changement_de_mot_est_toujours_dit(self):
+        document = self.appliquer(montage(), pause(4, 600))
+        coupe, resume = appliquer(document, MOTS, [mots_op("supprimer_mots", 4, 4)])
+        self.assertIn("précède maintenant le mot 5 (au lieu du mot 4)", resume[0])
+        _, resume = appliquer(coupe, MOTS, [mots_op("retablir_mots", 4, 4)])
+        self.assertIn("précède maintenant le mot 4 (au lieu du mot 5)", resume[0])
+        _, resume = appliquer(document, MOTS, [bord_op("raccourcir", "plan-2", "debut", 500)])
+        self.assertIn("précède maintenant le mot", resume[0])
 
 
 class TestSequencesReelles(Cas):

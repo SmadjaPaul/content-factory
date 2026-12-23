@@ -70,8 +70,9 @@ _OPERATIONS = {
         "type": ["integer", "null"], "minimum": 0, "description": "mot devant lequel placer ; null = à la fin"}),
     "ajouter_pause": _operation("ajouter_pause", avant_mot={
         "type": "integer", "minimum": 0, "description": "mot avant lequel marquer un temps"}, duree_ms={
-        "type": "integer", "minimum": PAUSE_MIN_MS, "maximum": PAUSE_MAX_MS,
-        "description": "image figée et fond sonore ; remplace la pause déjà placée là"}),
+        "type": "integer", "minimum": 0, "maximum": PAUSE_MAX_MS,
+        "description": f"0 retire la pause, sinon {PAUSE_MIN_MS} à {PAUSE_MAX_MS} : image figée et fond sonore ; "
+                       "remplace la pause déjà placée là"}),
     "activer_sous_titres": _operation("activer_sous_titres", actif={"type": "boolean"}),
     "volume": _operation("volume", clip_id={"type": ["string", "null"], "description": "null = tous les plans"},
                          gain_db={"type": "number", "minimum": GAIN_MIN_DB, "maximum": GAIN_MAX_DB}),
@@ -676,6 +677,8 @@ class _Montage:
         return f"{self.plans[k - 1]['id']} scindé avant le mot {avant_mot}."
 
     def ajouter_pause(self, avant_mot: int, duree_ms: int) -> str:
+        if duree_ms == 0:
+            return self._retirer_pause(avant_mot)
         if not PAUSE_MIN_MS <= duree_ms <= PAUSE_MAX_MS:  # le validateur de schéma ignore `maximum`
             raise InvalidRequest(f"duree_ms entre {PAUSE_MIN_MS} et {PAUSE_MAX_MS} attendu")
         k = self._scinder(self.rang_mot(avant_mot))
@@ -688,8 +691,28 @@ class _Montage:
         remplace = f" (remplace celle de {ancienne} ms)" if ancienne else ""
         return f"Pause de {duree} ms ajoutée avant le mot {avant_mot}{remplace}."
 
-    def duree_des_pauses(self) -> int:
-        return sum(p["pause"] for p in self.plans)
+    def _retirer_pause(self, avant_mot: int) -> str:
+        i = self.rang_mot(avant_mot)
+        for plan in self.plans:
+            if plan["pause"] and self.mots_du_plan(plan)[:1] == [i]:
+                retiree, plan["pause"] = plan["pause"], 0
+                return f"Pause de {retiree} ms avant le mot {avant_mot} retirée."
+        raise InvalidRequest(f"pas de pause avant le mot {avant_mot}")
+
+    def pauses(self) -> dict[str, tuple[int, int]]:
+        """(durée, mot qui la suit) de chaque pause, par plan."""
+        return {p["id"]: (p["pause"], self.mots[self.mots_du_plan(p)[0]]["id"])
+                for p in self.plans if p["pause"] and self.mots_du_plan(p)}
+
+    def pauses_deplacees(self, avant: Mapping[str, tuple[int, int]]) -> str:
+        """Une pause suit son plan : dit quand elle disparaît avec lui ou précède un autre mot."""
+        apres, phrases = self.pauses(), ""
+        for plan, (duree, mot) in avant.items():
+            if plan not in apres:
+                phrases += f" Pause de {duree} ms avant le mot {mot} retirée avec son plan."
+            elif apres[plan][1] != mot:
+                phrases += f" La pause de {duree} ms précède maintenant le mot {apres[plan][1]} (au lieu du mot {mot})."
+        return phrases
 
     def _bloc(self, premier: int, dernier: int) -> list[int]:
         """Mots montés de la plage, qui doivent se suivre à l'écoute."""
@@ -1060,7 +1083,7 @@ def appliquer(
         montage.cues()
         montrees = montage.montrees | (ecrites if numero == 1 else set())
         bords, plans = montage.bords(), {p["id"]: (p["in_ms"], p["out_ms"]) for p in montage.plans}
-        lecture, pauses = montage.lecture(), montage.duree_des_pauses()
+        lecture, pauses = montage.lecture(), montage.pauses()
         try:
             phrase = getattr(montage, nom)(**{k: v for k, v in operation.items() if k != "op"})
             bornes = montage.disjoindre(plans)
@@ -1078,8 +1101,8 @@ def appliquer(
             raise InvalidRequest(f"opération {numero} ({nom}) : {erreur}") from None
         crees = [p["id"] for p in montage.plans if p["id"] not in plans]
         phrase += f" Plans créés : {', '.join(crees)}." if crees else ""
-        if nom != "ajouter_pause" and (perdu := pauses - montage.duree_des_pauses()):
-            phrase += f" Pause de {perdu} ms retirée avec son plan."
+        if nom != "ajouter_pause":
+            phrase += montage.pauses_deplacees(pauses)
         resume.append(phrase + montage.zones_perdues(montrees) + montage.alertes_bords(bords)
                       + montage.alerte_dates(operation))
     return montage.ecrire(copy.deepcopy(dict(document))), resume
