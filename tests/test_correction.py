@@ -104,7 +104,10 @@ class Cas(unittest.TestCase):
         for k, cue in enumerate(cues):
             if len(cue["words"]) > 1 and not corriges & {w["id"] for w in cue["words"]}:
                 self.assertLessEqual(len(cue["text"]), 42, cue["text"])
-            if len(cues) > 1 and cue["out_ms"] - cue["in_ms"] < 700:  # brève : aucune voisine ne pouvait l'accueillir
+            # Une ligne bornée par une pause ne prend pas de place dedans : elle peut rester brève.
+            bords = {t for c in piste(document, "video")["clips"] if c.get("pause_avant_ms")
+                     for t in (c["start_ms"] - c["pause_avant_ms"], c["start_ms"])}
+            if len(cues) > 1 and cue["out_ms"] - cue["in_ms"] < 700 and not {cue["in_ms"], cue["out_ms"]} & bords:  # brève : aucune voisine ne pouvait l'accueillir
                 for voisine in origine[max(0, k - 1):k] + origine[k + 1:k + 2]:
                     self.assertGreater(len(voisine) + 1 + len(origine[k]), 42, (voisine, origine[k]))
         self.coherent(document, mots)
@@ -112,6 +115,7 @@ class Cas(unittest.TestCase):
         self.assertEqual(len(clips), len({c["id"] for c in clips}))
         depart = 0
         for clip, son in zip(clips, piste(document, "audio")["clips"]):
+            depart += clip.get("pause_avant_ms", 0)
             self.assertEqual(depart, clip["start_ms"], "trou ou chevauchement")
             self.assertEqual((clip["in_ms"], clip["out_ms"], depart), (son["in_ms"], son["out_ms"], son["start_ms"]))
             depart += clip["out_ms"] - clip["in_ms"]
@@ -600,6 +604,13 @@ class TestParPhrases(Cas):
         self.assertEqual([9], lu["phrases"][1]["mots_suspects"])
         self.assertTrue(lu["mots"][9]["duree_suspecte"])
 
+    def test_un_mot_douteux_est_signale(self):
+        mots = copy.deepcopy(JEUX)
+        mots[9]["douteux"] = True
+        lu = lire_montage(montage(mots), mots)
+        self.assertEqual([9], lu["phrases"][1]["mots_suspects"])
+        self.assertTrue(lu["mots"][9]["duree_suspecte"])
+
     def test_pas_de_creux_le_mot_conserve_reste_entier(self):
         mots = [{"id": i, "source_id": "cam", "texte": t, "debut_ms": a, "fin_ms": b}
                 for i, (t, a, b) in enumerate((("un", 1010, 1405), ("deux", 1405, 1815), ("trois", 1815, 2230)))]
@@ -639,6 +650,66 @@ def mots_op(nom, premier, dernier, **champs):
 
 def bord_op(nom, clip_id, bord, ms):
     return {"op": nom, "clip_id": clip_id, "bord": bord, "ms": ms}
+
+
+def pause(avant_mot, duree_ms):
+    return {"op": "ajouter_pause", "avant_mot": avant_mot, "duree_ms": duree_ms}
+
+
+class TestPause(Cas):
+    def plans(self, document):
+        return [(c["in_ms"], c["out_ms"], c["start_ms"], c.get("pause_avant_ms", 0))
+                for c in piste(document, "video")["clips"]]
+
+    def cues(self, document):
+        return [(c["text"], c["in_ms"], c["out_ms"]) for c in piste(document, "subtitle")["cues"]]
+
+    def test_la_suite_est_decalee_de_la_duree_exacte(self):
+        avant = montage()
+        apres = self.appliquer(avant, pause(4, 600))
+        self.assertEqual(apres["duration_ms"], avant["duration_ms"] + 600)
+        self.assertEqual(self.cues(apres), [self.cues(avant)[0]] + [(t, a + 600, b + 600)
+                                                                  for t, a, b in self.cues(avant)[1:]])
+        self.assertEqual([(a, b) for a, b, _, _ in self.plans(avant)], [(a, b) for a, b, _, _ in self.plans(apres)])
+        self.assertEqual(600, lire_montage(apres, MOTS)["plans"][1]["pause_avant_ms"])
+        self.assertNotIn("pause_avant_ms", json.dumps(avant))
+
+    def test_au_milieu_d_un_plan_il_est_scinde_et_tient(self):
+        document = self.appliquer(montage(), pause(2, 130))
+        self.assertEqual(160, self.plans(document)[1][3])  # arrondi à l'image
+        self.assertIn(2, document["correction"]["scissions"])
+        deplace = self.appliquer(document, {"op": "deplacer_plan", "clip_id": "plan-4", "position": 1})
+        self.assertEqual((160, 160), (self.plans(deplace)[0][3], self.plans(deplace)[0][2]))
+        coupe = self.appliquer(document, mots_op("supprimer_mots", 2, 2))
+        retabli = self.appliquer(coupe, mots_op("retablir_mots", 2, 2))
+        self.assertEqual(sum(p[3] for p in self.plans(retabli)), 160)
+
+    def test_remplacee_bornee_et_retiree_avec_son_plan(self):
+        document = self.appliquer(montage(), pause(4, 600))
+        nouveau, resume = appliquer(document, MOTS, [pause(4, 200)])
+        self.assertIn("remplace celle de 600 ms", resume[0])
+        self.assertEqual(nouveau["duration_ms"], document["duration_ms"] - 400)
+        _, resume = appliquer(document, MOTS, [mots_op("supprimer_mots", 4, 7)])
+        self.assertIn("Pause de 600 ms avant le mot 4 retirée", resume[0])
+        self.refuse(document, pause(4, 600), motif="déjà une pause")
+        sans, resume = appliquer(document, MOTS, [pause(4, 0)])
+        self.assertIn("retirée", resume[0])
+        self.assertEqual(sans["duration_ms"], document["duration_ms"] - 600)
+        self.refuse(sans, pause(4, 0), motif="pas de pause")
+        for duree in (99, 2001):
+            self.refuse(document, pause(4, duree))
+        coupe = self.appliquer(document, mots_op("supprimer_mots", 9, 9))
+        self.refuse(coupe, pause(9, 500), motif="pas monté")
+
+
+    def test_un_changement_de_mot_est_toujours_dit(self):
+        document = self.appliquer(montage(), pause(4, 600))
+        coupe, resume = appliquer(document, MOTS, [mots_op("supprimer_mots", 4, 4)])
+        self.assertIn("précède maintenant le mot 5 (au lieu du mot 4)", resume[0])
+        _, resume = appliquer(coupe, MOTS, [mots_op("retablir_mots", 4, 4)])
+        self.assertIn("précède maintenant le mot 4 (au lieu du mot 5)", resume[0])
+        _, resume = appliquer(document, MOTS, [bord_op("raccourcir", "plan-2", "debut", 500)])
+        self.assertIn("précède maintenant le mot", resume[0])
 
 
 class TestSequencesReelles(Cas):
@@ -785,6 +856,7 @@ class TestAleatoire(Cas):
                     "corriger_texte": {"premier_mot": i * 2, "dernier_mot": j * 2,
                                        "texte": " ".join(["sic"] * hasard.randint(1, 6))},
                     "scinder_plan": {"avant_mot": i * 2},
+                    "ajouter_pause": {"avant_mot": i * 2, "duree_ms": hasard.randint(100, 2000)},
                     "deplacer_mots": {"premier_mot": i * 2, "dernier_mot": j * 2,
                                       "avant_mot": hasard.choice([None, hasard.randrange(80) * 2])},
                 }[nom]
@@ -824,6 +896,9 @@ class TestAleatoire(Cas):
         elif nom in ("scinder_plan", "deplacer_mots"):
             self.assertEqual(vus_avant, vus_apres)
             self.assertEqual(avant["duration_ms"], apres["duration_ms"])
+            self.assertEqual(self.sons(avant), self.sons(apres), "le son monté a changé")
+        elif nom == "ajouter_pause":
+            self.assertEqual(vus_avant, vus_apres)
             self.assertEqual(self.sons(avant), self.sons(apres), "le son monté a changé")
         elif nom == "corriger_texte":
             self.assertEqual(bornes(avant), bornes(apres))

@@ -24,6 +24,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 
+from . import parole
 from .canonical import canonical_json, digest
 from .commands import COMMAND_SPECS
 from .entities import make_entity, new_id, utcnow_iso
@@ -353,6 +354,15 @@ class Atelier:
                 mots.append({**mot, "id": len(mots), "source_id": source["id"]})
         return mots
 
+    def _datation(self, production_id: str, document: Mapping[str, Any]) -> list[dict[str, str]]:
+        """Origine des dates des mots, par source : `raison` dit pourquoi elles sont restées Whisper."""
+        rendu = []
+        for source in document["sources"]:
+            fichier = self._dossier(production_id) / "transcriptions" / f"{source['sha256']}.json"
+            if datage := json.loads(fichier.read_text("utf-8")).get("datage"):
+                rendu.append({"source_id": source["id"], **datage})
+        return rendu
+
     # -- Écriture interne -----------------------------------------------------
 
     def _amener_au_montage(self, production_id: str) -> None:
@@ -362,6 +372,27 @@ class Atelier:
                 raise InvalidRequest(f"production {etape!r} : le montage n'est plus modifiable")
             etape = self._commande("production.transition", production_id=production_id,
                                    to_stage=_VERS_MONTAGE[etape])["stage"]
+
+    def _relire(self, production_id: str, document: Mapping[str, Any],
+                mots: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Montage relu et zones de son sans mot de ses sources (empreintes déjà vérifiées par ``_mots``)."""
+        montage = self.correction.lire_montage(document, mots)
+        montage["dates"] = {m["id"]: (m["debut_ms"], m["fin_ms"]) for m in mots}
+        pauses = []
+        for source in document["sources"]:
+            fichier = self._dossier(production_id) / "transcriptions" / f"{source['sha256']}.json"
+            pauses.extend({**p, "source_id": source["id"]}
+                          for p in json.loads(fichier.read_text("utf-8"))["pauses"])
+        return montage, parole.zones_sans_mot(mots, pauses, document["sources"])
+
+    def _appliquer(self, production_id: str, courante: Mapping[str, Any],
+                   operations: Sequence[Mapping[str, Any]]) -> tuple[dict, list[str], dict, dict, list]:
+        """Nouveau document et son résumé, sans rien écrire."""
+        mots = self._mots(production_id, courante["document"])
+        document, resume = self.correction.appliquer(courante["document"], mots, operations)
+        avant, zones = self._relire(production_id, courante["document"], mots)
+        apres, _ = self._relire(production_id, document, mots)
+        return document, [*resume, *parole.alertes(zones, avant, apres)], avant, apres, zones
 
     def _deposer(self, production_id: str, document: Mapping[str, Any], message: str,
                  resume: Sequence[str]) -> dict[str, Any]:
@@ -507,11 +538,14 @@ class Atelier:
                                 "fps": asset["media"]["fps"]})
                 dossier = self._dossier(production_id) / "transcriptions"
                 fichier = dossier / f"{sha}.json"
-                if not fichier.is_file():
+                # Un repli sur les dates Whisper n'est pas gardé : on réessaie à chaque nouveau montage.
+                if not fichier.is_file() or json.loads(fichier.read_text("utf-8")).get("datage", {}).get("raison"):
                     with tempfile.TemporaryDirectory(dir=self.racine, prefix="travail-") as travail:
                         contenu = {"mots": self.moteur.transcrire(original, Path(travail), source_id=identifiant,
                                                                    premier_id=len(transcriptions)),
                                    "pauses": self.moteur.pauses(original)}
+                        if datage := getattr(self.moteur, "datage", None):
+                            contenu["datage"] = dict(datage)
                     with self._provisoire(dossier, ".json") as copie:
                         creer_prive(copie)
                         copie.write_text(json.dumps(contenu, ensure_ascii=False), "utf-8")
@@ -536,24 +570,43 @@ class Atelier:
                     "rendition.register", media_asset_id=source["media_asset_id"], kind="transcript",
                     object_ref=self._cle_objet("transcripts", production_id, f"{sha}.json"),
                     sha256=_sha256(self._dossier(production_id) / "transcriptions" / f"{sha}.json"))
-            return self._deposer(production_id, document, message, ["Premier montage à partir des médias importés."])
+            rendu = self._deposer(production_id, document, message, ["Premier montage à partir des médias importés."])
+            return {**rendu, "datation": self._datation(production_id, document)}
 
         return self._une_fois(cle, demande, deposer)
 
     @_erreurs_claires
     def corriger(self, production_id: str, operations: Sequence[Mapping[str, Any]], message: str,
-                 version_attendue: int, *, cle: Optional[str] = None) -> dict[str, Any]:
-        """Applique les opérations à la version courante ; tout ou rien."""
+                 version_attendue: int, *, cle: Optional[str] = None, simuler: bool = False) -> dict[str, Any]:
+        """Applique les opérations à la version courante ; tout ou rien.
+
+        ``simuler`` : mêmes validations et même résumé, avec la partie touchée relue,
+        mais aucune version, aucun événement et aucun rendu.
+        """
         self._production(production_id)
         message = _message(message)
         _entier(version_attendue, "version_attendue")
         if not isinstance(operations, (list, tuple)):
             raise InvalidRequest("operations : liste attendue")
 
+        if simuler:
+            courante = self._attendre(production_id, version_attendue)
+            etape = self.bus.state.get("Production", production_id)["stage"]
+            if etape != "edit" and etape not in _VERS_MONTAGE:
+                raise InvalidRequest(f"production {etape!r} : le montage n'est plus modifiable")
+            # Mêmes droits que l'enregistrement.
+            if etape != "edit":
+                self._exiger("production.transition", production_id=production_id, to_stage=_VERS_MONTAGE[etape])
+            self._exiger("edit.version.commit", production_id=production_id)
+            self._exiger("review.comment.add", production_id=production_id)
+            _, resume, avant, apres, zones = self._appliquer(production_id, courante, operations)
+            return {"production_id": production_id, "version": courante["version"], "simulation": True,
+                    "resume": resume, **parole.touche(avant, apres),
+                    "parole_non_transcrite": parole.entendues(zones, apres["plans"])}
+
         def corriger() -> dict[str, Any]:
             courante = self._attendre(production_id, version_attendue)
-            document, resume = self.correction.appliquer(
-                courante["document"], self._mots(production_id, courante["document"]), operations)
+            document, resume = self._appliquer(production_id, courante, operations)[:2]
             return self._deposer(production_id, document, message, resume)
 
         return self._une_fois(cle, ["corriger", production_id, list(operations), message, version_attendue], corriger)
@@ -600,8 +653,12 @@ class Atelier:
         """Plans, mots et sous-titres avec leurs identifiants."""
         production = self._production(production_id)
         entite = self._version(production_id, version)
-        montage = self.correction.lire_montage(entite["document"], self._mots(production_id, entite["document"]))
-        return {"production_id": production_id, "version": entite["version"], "etape": production["stage"], **montage}
+        montage, zones = self._relire(production_id, entite["document"],
+                                      self._mots(production_id, entite["document"]))
+        del montage["dates"]
+        return {"production_id": production_id, "version": entite["version"], "etape": production["stage"],
+                "datation": self._datation(production_id, entite["document"]), **montage,
+                "parole_non_transcrite": parole.entendues(zones, montage["plans"])}
 
     @_erreurs_claires
     def previsualiser(self, production_id: str, version: Optional[int] = None) -> dict[str, Any]:
@@ -671,6 +728,7 @@ class Atelier:
                     # Le moteur a lu les originaux : rien ne doit les avoir changés entre-temps.
                     for source in document["sources"]:
                         self._original(production_id, assets[source["media_asset_id"]])
+                    self._acces()  # délégation révoquée pendant le rendu : rien n'est gardé
                     os.chmod(copie, 0o600)
                     empreinte = _sha256(copie)
                     os.replace(copie, sortie)

@@ -325,6 +325,23 @@ class Relecture(Cas):
         self.assertEqual(self.alice.monter(production)["version"], 1)
         self.assertEqual(len(self.alice._version(production)["document"]["sources"]), 2)
 
+    def test_un_repli_de_datation_se_voit_et_se_retente(self):
+        production = self.alice.creer_production("x")["production_id"]
+        self.alice.importer(production, "rush.mp4")
+
+        class Moteur(FauxMoteur):
+            datage = {"dates": "whisper", "raison": "l'alignement a échoué"}
+
+        self.alice.moteur = Moteur(self.tmp / "appels.txt")
+        with mock.patch.object(self.alice.correction, "document_initial", side_effect=InvalidRequest("panne")):
+            with self.assertRaises(InvalidRequest):
+                self.alice.monter(production)
+        self.alice.moteur.datage = {"dates": "fusealign"}
+        rendu = self.alice.monter(production)
+        self.assertEqual([{"source_id": "src-1", "dates": "fusealign"}], rendu["datation"])
+        self.assertEqual(rendu["datation"], self.alice.lire_montage(production)["datation"])
+        self.assertEqual(2, (self.tmp / "appels.txt").read_text().splitlines().count("transcrire"))
+
     def test_lien_substitue_au_moment_de_l_ouverture(self):
         production = self.alice.creer_production("x")["production_id"]
         (self.tmp / "secret").write_bytes(b"SECRET")
@@ -502,6 +519,68 @@ class BasePleine(Cas):
         self.assertFalse(connexion.in_transaction)
         connexion.execute("pragma max_page_count=1000000")
         self.alice.creer_production("après")
+
+
+class Essai(Cas):
+    def test_simuler_ne_cree_rien(self):
+        agent = self.agent()
+        production = self.monte(agent)
+        evenements = len(self.alice.bus.audit.events)
+        essai = agent.corriger(production, supprimer(0, 1), "coupe", 1, simuler=True)
+        self.assertEqual((essai["version"], essai["simulation"]), (1, True))
+        self.assertLess(essai["duree_ms"]["apres"], essai["duree_ms"]["avant"])
+        self.assertNotEqual(essai["phrases"]["avant"], essai["phrases"]["apres"])
+        self.assertTrue(essai["plans"])
+        with self.assertRaises(InvalidRequest):
+            agent.corriger(production, supprimer(0, 99), "impossible", 1, simuler=True)
+        with self.assertRaises(ConflictError):
+            agent.corriger(production, supprimer(0, 1), "coupe", 2, simuler=True)
+        self.assertEqual(len(self.alice.lister_versions(production)), 1)
+        self.assertEqual(len(self.alice.bus.audit.events), evenements)
+        self.assertEqual(self.appels("rendre"), 0)
+        self.assertEqual(agent.corriger(production, supprimer(0, 1), "coupe", 1)["resume"], essai["resume"])
+
+    def test_simuler_montre_la_pause(self):
+        production = self.monte()
+        essai = self.alice.corriger(production, [{"op": "ajouter_pause", "avant_mot": 3, "duree_ms": 500}],
+                                    "un temps", 1, simuler=True)
+        self.assertIn(520, [p["apres"].get("pause_avant_ms") for p in essai["plans"] if p["apres"]])
+        self.assertGreater(essai["duree_ms"]["apres"], essai["duree_ms"]["avant"])
+
+    def test_simuler_exige_les_droits_d_enregistrement(self):
+        production = self.monte()
+        # Sans edit.version.commit, l'atelier ne s'ouvre même pas.
+        delegation = self.alice.deleguer("sans-note", expire_le=FUTUR)
+        scopes = tuple(p for p in self.alice.bus.state.get("Delegation", delegation)["permissions"]
+                       if p != "review.comment.add")
+        agent = self.atelier(AgentPrincipal("sans-note", scopes=scopes, delegation_id=delegation))
+        with self.assertRaises(CommandeRefusee):
+            agent.corriger(production, supprimer(0, 0), "coupe", 1, simuler=True)
+
+    def test_parole_non_transcrite_signalee_et_retirable(self):
+        class Moteur(FauxMoteur):
+            def transcrire(self, *args, **kwargs):
+                # Le mot 3 manque : on l'entend, la transcription ne l'a pas.
+                mots = super().transcrire(*args, **kwargs)
+                return [m for m in mots if m["id"] != 3]
+
+        self.alice.moteur = Moteur(self.tmp / "appels.txt")
+        production = self.monte()
+        montage = self.alice.lire_montage(production)
+        [zone] = montage["parole_non_transcrite"]
+        self.assertEqual((zone["debut_ms"], zone["fin_ms"], zone["mot_avant"], zone["mot_apres"]),
+                         (1800, 2600, 2, 3))
+        self.assertNotIn("texte", zone)
+        [plan] = montage["plans"]
+        coupe = self.alice.corriger(production, supprimer(0, 0), "début", 1, simuler=True)
+        self.assertFalse(any("non transcrite" in r for r in coupe["resume"]))  # zone intacte
+        operations = [{"op": "scinder_plan", "avant_mot": 3},
+                      {"op": "raccourcir", "clip_id": plan["id"], "bord": "fin", "ms": 640}]
+        partiel = [operations[0], {**operations[1], "ms": 300}]
+        essai = self.alice.corriger(production, partiel, "un bout", 1, simuler=True)
+        self.assertTrue(any("non transcrite encore entendue" in r for r in essai["resume"]), essai["resume"])
+        self.alice.corriger(production, operations, "retire le passage", 1)
+        self.assertEqual(self.alice.lire_montage(production)["parole_non_transcrite"], [])
 
 
 class Droits(Cas):

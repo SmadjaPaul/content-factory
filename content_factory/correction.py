@@ -32,6 +32,7 @@ GAIN_MIN_DB, GAIN_MAX_DB = -60, 20
 TEXTE_MAX = 200
 CITATION_MAX = 120  # au-delà, un résumé cite le début et la fin
 ENTIER_MAX = 10**9
+PAUSE_MIN_MS, PAUSE_MAX_MS = 100, 2000
 #: Cadences dont l'image dure un nombre entier de millisecondes (40 et 20 ms).
 CADENCES = (25, 50)
 CENTRE = {"x": 0.5, "y": 0.5}
@@ -68,6 +69,11 @@ _OPERATIONS = {
         "type": "integer", "minimum": 0, "description": "premier mot du second plan"}),
     "deplacer_mots": _operation("deplacer_mots", premier_mot=_MOT, dernier_mot=_MOT, avant_mot={
         "type": ["integer", "null"], "minimum": 0, "description": "mot devant lequel placer ; null = à la fin"}),
+    "ajouter_pause": _operation("ajouter_pause", avant_mot={
+        "type": "integer", "minimum": 0, "description": "mot avant lequel marquer un temps"}, duree_ms={
+        "type": "integer", "minimum": 0, "maximum": PAUSE_MAX_MS,
+        "description": f"0 retire la pause, sinon {PAUSE_MIN_MS} à {PAUSE_MAX_MS} : image figée et fond sonore ; "
+                       "remplace la pause déjà placée là"}),
     "activer_sous_titres": _operation("activer_sous_titres", actif={"type": "boolean"}),
     "volume": _operation("volume", clip_id={"type": ["string", "null"], "description": "null = tous les plans"},
                          gain_db={"type": "number", "minimum": GAIN_MIN_DB, "maximum": GAIN_MAX_DB}),
@@ -249,7 +255,8 @@ class _Montage:
         mot = self.mots[i]
         duree = mot["fin_ms"] - mot["debut_ms"]
         lettres = sum(c.isalnum() for c in mot["texte"])
-        return duree <= MOT_SUSPECT_MS or duree < CARACTERE_SUSPECT_MS * lettres
+        return (bool(mot.get("douteux")) or duree <= MOT_SUSPECT_MS
+                or duree < CARACTERE_SUSPECT_MS * lettres)
 
     def phrases(self) -> list[list[int]]:
         """Phrases dans l'ordre de lecture ; un mot déplacé en ouvre une nouvelle."""
@@ -275,7 +282,8 @@ class _Montage:
         numero = self.reglages["prochain_plan"]
         self.reglages["prochain_plan"] += 1
         return {"id": f"plan-{numero}", "source_id": source, "in_ms": entree, "out_ms": sortie,
-                "mix": {"gain_db": self.reglages["gain_db"]}, "cadre": dict(self.reglages["cadrage_defaut"])}
+                "mix": {"gain_db": self.reglages["gain_db"]}, "cadre": dict(self.reglages["cadrage_defaut"]),
+                "pause": 0}
 
     def rang_plan(self, clip_id: str) -> int:
         for k, plan in enumerate(self.plans):
@@ -397,10 +405,14 @@ class _Montage:
         return f"« {' '.join(mots)} »"
 
     def cues(self) -> list[dict[str, Any]]:
+        """Sous-titres calculés sur les plans recollés, puis décalés des pauses qui précèdent."""
+        coupes: list[tuple[int, int]] = []  # (instant sans les pauses, durée de la pause)
         blocs: list[list[tuple[int, int, int]]] = []  # (rang, début et fin sur la timeline)
         depart = 0
         for plan in self.plans:
             longueur = plan["out_ms"] - plan["in_ms"]
+            if plan["pause"]:
+                coupes.append((depart, plan["pause"]))
             for i in self.mots_du_plan(plan):
                 mot = self.mots[i]
                 element = (i, depart + max(0, mot["debut_ms"] - plan["in_ms"]),
@@ -410,14 +422,28 @@ class _Montage:
                 else:
                     blocs.append([element])
             depart += longueur
+        # Ce qui commence à la coupe vient après la pause ; ce qui y finit reste avant.
+        def debut(t: int) -> int:
+            return t + sum(d for instant, d in coupes if instant <= t)
+
+        def fin(t: int) -> int:
+            return t + sum(d for instant, d in coupes if instant < t)
+
         cues: list[dict[str, Any]] = []
         self.montrees: set[tuple[int, ...]] = set()
         for entree, sortie, bloc in self._lisibles(self._reunir(blocs), depart):
+            # La place libre prise pour être lisible ne traverse pas une pause : une ligne dite
+            # entièrement d'un côté reste de ce côté. Seule une ligne à cheval la couvre.
+            for instant, _ in coupes:
+                if min(a for _, a, _ in bloc) >= instant:
+                    entree = max(entree, instant)
+                elif max(b for _, _, b in bloc) <= instant:
+                    sortie = min(sortie, instant)
             textes, montrees = self._textes([i for i, _, _ in bloc])
             self.montrees |= montrees
-            mots = [{"id": self.mots[i]["id"], "text": t, "start_ms": a, "end_ms": b}
+            mots = [{"id": self.mots[i]["id"], "text": t, "start_ms": debut(a), "end_ms": fin(b)}
                     for (i, a, b), t in zip(bloc, textes)]
-            cues.append({"index": len(cues) + 1, "in_ms": entree, "out_ms": sortie,
+            cues.append({"index": len(cues) + 1, "in_ms": debut(entree), "out_ms": fin(sortie),
                          "text": " ".join(t for t in textes if t), "words": mots})
         return cues
 
@@ -539,7 +565,7 @@ class _Montage:
                 droite = k
         if gauche is not None and droite == gauche + 1:
             avant, apres = self.plans[gauche], self.plans[droite]
-            if (avant["mix"], avant["cadre"]) == (apres["mix"], apres["cadre"]):
+            if (avant["mix"], avant["cadre"]) == (apres["mix"], apres["cadre"]) and not apres["pause"]:
                 avant["out_ms"] = apres["out_ms"]
                 del self.plans[droite]
             else:  # réglages différents : deux plans jointifs, sans son répété
@@ -670,6 +696,44 @@ class _Montage:
         if len(self.plans) == nombre:
             raise InvalidRequest(f"{self.plans[k]['id']} commence déjà au mot {avant_mot}")
         return f"{self.plans[k - 1]['id']} scindé avant le mot {avant_mot}."
+
+    def ajouter_pause(self, avant_mot: int, duree_ms: int) -> str:
+        if duree_ms == 0:
+            return self._retirer_pause(avant_mot)
+        if not PAUSE_MIN_MS <= duree_ms <= PAUSE_MAX_MS:  # le validateur de schéma ignore `maximum`
+            raise InvalidRequest(f"duree_ms entre {PAUSE_MIN_MS} et {PAUSE_MAX_MS} attendu")
+        k = self._scinder(self.rang_mot(avant_mot))
+        if avant_mot not in self.reglages["scissions"]:
+            self.reglages["scissions"].append(avant_mot)  # le plan qui porte la pause ne refusionne pas
+        plan, duree = self.plans[k], self._haut(duree_ms)
+        ancienne, plan["pause"] = plan["pause"], duree
+        if ancienne == duree:
+            raise InvalidRequest(f"il y a déjà une pause de {duree} ms avant le mot {avant_mot}")
+        remplace = f" (remplace celle de {ancienne} ms)" if ancienne else ""
+        return f"Pause de {duree} ms ajoutée avant le mot {avant_mot}{remplace}."
+
+    def _retirer_pause(self, avant_mot: int) -> str:
+        i = self.rang_mot(avant_mot)
+        for plan in self.plans:
+            if plan["pause"] and self.mots_du_plan(plan)[:1] == [i]:
+                retiree, plan["pause"] = plan["pause"], 0
+                return f"Pause de {retiree} ms avant le mot {avant_mot} retirée."
+        raise InvalidRequest(f"pas de pause avant le mot {avant_mot}")
+
+    def pauses(self) -> dict[str, tuple[int, int]]:
+        """(durée, mot qui la suit) de chaque pause, par plan."""
+        return {p["id"]: (p["pause"], self.mots[self.mots_du_plan(p)[0]]["id"])
+                for p in self.plans if p["pause"] and self.mots_du_plan(p)}
+
+    def pauses_deplacees(self, avant: Mapping[str, tuple[int, int]]) -> str:
+        """Une pause suit son plan : dit quand elle disparaît avec lui ou précède un autre mot."""
+        apres, phrases = self.pauses(), ""
+        for plan, (duree, mot) in avant.items():
+            if plan not in apres:
+                phrases += f" Pause de {duree} ms avant le mot {mot} retirée avec son plan."
+            elif apres[plan][1] != mot:
+                phrases += f" La pause de {duree} ms précède maintenant le mot {apres[plan][1]} (au lieu du mot {mot})."
+        return phrases
 
     def _bloc(self, premier: int, dernier: int) -> list[int]:
         """Mots montés de la plage, qui doivent se suivre à l'écoute."""
@@ -891,9 +955,12 @@ class _Montage:
 
         video, audio, mixage, depart = [], [], [], 0
         for plan in self.plans:
+            depart += plan["pause"]
             clip = {"id": plan["id"], "source_id": plan["source_id"], "in_ms": plan["in_ms"],
                     "out_ms": plan["out_ms"], "in_timecode": timecode(plan["in_ms"]),
                     "out_timecode": timecode(plan["out_ms"]), "start_ms": depart}
+            if plan["pause"]:
+                clip["pause_avant_ms"] = plan["pause"]
             son = "son-" + plan["id"].removeprefix("plan-")
             video.append(clip)
             audio.append({**clip, "id": son})
@@ -931,7 +998,8 @@ def _lire(document: Mapping[str, Any], mots: Sequence[Mapping[str, Any]]) -> _Mo
     for clip, son in zip(pistes["video"]["clips"], pistes["audio"]["clips"]):
         montage.plans.append({"id": clip["id"], "source_id": clip["source_id"], "in_ms": clip["in_ms"],
                               "out_ms": clip["out_ms"], "mix": mixage[son["id"]],
-                              "cadre": dict(cadrage.get(clip["id"], CENTRE))})
+                              "cadre": dict(cadrage.get(clip["id"], CENTRE)),
+                              "pause": clip.get("pause_avant_ms", 0)})
     return montage
 
 
@@ -1036,7 +1104,7 @@ def appliquer(
         montage.cues()
         montrees = montage.montrees | (ecrites if numero == 1 else set())
         bords, plans = montage.bords(), {p["id"]: (p["in_ms"], p["out_ms"]) for p in montage.plans}
-        lecture = montage.lecture()
+        lecture, pauses = montage.lecture(), montage.pauses()
         try:
             phrase = getattr(montage, nom)(**{k: v for k, v in operation.items() if k != "op"})
             bornes = montage.disjoindre(plans)
@@ -1054,6 +1122,8 @@ def appliquer(
             raise InvalidRequest(f"opération {numero} ({nom}) : {erreur}") from None
         crees = [p["id"] for p in montage.plans if p["id"] not in plans]
         phrase += f" Plans créés : {', '.join(crees)}." if crees else ""
+        if nom != "ajouter_pause":
+            phrase += montage.pauses_deplacees(pauses)
         resume.append(phrase + montage.zones_perdues(montrees) + montage.alertes_bords(bords)
                       + montage.alerte_dates(operation))
     return montage.ecrire(copy.deepcopy(dict(document))), resume
@@ -1067,10 +1137,12 @@ def lire_montage(document: Mapping[str, Any], mots: Sequence[Mapping[str, Any]])
     depart, plans, plan_du_mot = 0, [], {}
     for plan in montage.plans:
         dedans = montage.mots_du_plan(plan)
+        depart += plan["pause"]
         plan_du_mot.update({i: plan["id"] for i in dedans})
         plans.append({"id": plan["id"], "source_id": plan["source_id"], "start_ms": depart,
                       "in_ms": plan["in_ms"], "out_ms": plan["out_ms"], "gain_db": plan["mix"]["gain_db"],
-                      **plan["cadre"], "mots": [ids[i] for i in dedans]})
+                      **plan["cadre"], "mots": [ids[i] for i in dedans],
+                      **({"pause_avant_ms": plan["pause"]} if plan["pause"] else {})})
         depart += plan["out_ms"] - plan["in_ms"]
     cues = montage.cues() if montage.reglages["actifs"] else []
     cue_du_mot = {w["id"]: c["words"][0]["id"] for c in cues for w in c["words"]}

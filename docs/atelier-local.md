@@ -94,3 +94,16 @@ avec `CF_VERROU`, le rendu suivant l'attend ; sans lui, les deux se chevauchent.
   source à un document déjà corrigé (plans, identifiants des mots) demande une
   opération dans `correction.py`, qui n'existe pas. Créer une nouvelle production.
 - Les chemins des rendus sont locaux ; rien n'est servi par réseau.
+
+## Essai à blanc et parole non transcrite
+
+- `corriger` avec `simuler: true` applique les mêmes validations et rend le même
+  résumé, plus la partie touchée relue (phrases, sous-titres, plans et pauses
+  aux bords, avant et après). Aucune version, aucun événement, aucun rendu.
+  Une demande = une version.
+- `lire_montage` donne `parole_non_transcrite` : au moins 400 ms sans mot et
+  hors pause mesurée, encore audibles. Le résumé de `corriger` le signale quand
+  une coupe change ce qu'on en entend. Retrait au milieu d'un plan :
+  `scinder_plan` avant `mot_apres`, puis `raccourcir` la fin du plan de gauche.
+- Limite : la détection dépend des mots et pauses mesurés ; un son sans parole
+  (musique, bruit) est signalé aussi.
