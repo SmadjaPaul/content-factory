@@ -1,0 +1,379 @@
+"""Moteur MakeMyClip (PRD-210). Sans outil externe, sauf `RenduReel`, ignoré s'ils manquent."""
+
+import array
+import copy
+import hashlib
+import json
+import math
+import os
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from content_factory.errors import ContentFactoryError, DependencyMissing, InvalidRequest
+from content_factory.moteurs import ErreurMoteur, MakeMyClip, audio
+from content_factory.moteurs.makemyclip import lots, mots_de_whisper, traduire
+
+
+def document(plans=((0, 2000), (3000, 5000)), sha="0" * 64, cues=()):
+    """Deux plans recollés, leur son en miroir, comme `correction.document_initial`."""
+    video, depart = [], 0
+    for rang, (entree, sortie) in enumerate(plans, 1):
+        video.append({"id": f"p{rang}", "source_id": "src", "in_ms": entree, "out_ms": sortie, "start_ms": depart})
+        depart += sortie - entree
+    return {
+        "schema_version": "edit-document/v1", "production_id": "prod_" + "0" * 32,
+        "timebase": {"fps": 25, "unit": "ms"}, "duration_ms": depart,
+        "ratio": {"name": "16:9", "width": 1920, "height": 1080},
+        "sources": [{"id": "src", "media_asset_id": "asset_" + "0" * 32, "sha256": sha,
+                     "object_ref": {"bucket": "b", "key": "k"}, "duration_ms": 10000}],
+        "tracks": [{"id": "v", "kind": "video", "clips": video},
+                   {"id": "a", "kind": "audio", "clips": [{**c, "id": "son-" + c["id"]} for c in video]},
+                   {"id": "s", "kind": "subtitle", "language": "fr-FR", "cues": list(cues)}],
+        "audio": {"mix": []}, "subtitles": {"primary": "fr-FR", "burn_in": True},
+        "output": {"container": "mp4", "video_codec": "h264", "audio_codec": "aac",
+                   "resolution": {"width": 1920, "height": 1080}, "fps": 25, "duration_ms": depart},
+    }
+
+
+def pcm(*plages):
+    """PCM 16 kHz : (durée ms, amplitude), une sinusoïde pour la voix."""
+    echantillons = array.array("h")
+    for ms, amplitude in plages:
+        echantillons.extend(int(amplitude * math.sin(i * 0.3)) for i in range(16 * ms))
+    return echantillons.tobytes()
+
+
+CUE = {"index": 1, "in_ms": 200, "out_ms": 1800, "text": "Bonjour à tous"}
+
+
+class Traduction(unittest.TestCase):
+    def test_plans_temps_gain_et_loudness(self):
+        doc = document(cues=[CUE])
+        doc["audio"] = {"mix": [{"clip_id": "son-p2", "gain_db": 12.0, "fade_out_ms": 200}]}
+        comp = traduire(doc, "16:9")
+        premier, second = comp["tracks"][0]["clips"]
+        self.assertEqual((premier["startSec"], premier["sourceInSec"], premier["sourceOutSec"]), (0, 0, 2))
+        self.assertEqual((second["startSec"], second["sourceInSec"]), (2, 3))
+        gain = math.prod(e["gain"] for e in second["effects"] if e["type"] == "volume")
+        self.assertAlmostEqual(gain, 10 ** (12 / 20), places=4)
+        self.assertEqual(second["effects"][-1], {"type": "fadeOut", "durationSec": 0.2})
+        self.assertEqual(premier["effects"], [])
+        self.assertEqual(comp["loudness"], {"targetLufs": -14})
+        texte = comp["tracks"][1]["clips"][0]
+        self.assertEqual((texte["startSec"], texte["durationSec"], texte["text"]), (0.2, 1.6, "Bonjour à tous"))
+
+    def test_vertical_recadre_et_decoupe_les_lignes_dans_l_image(self):
+        long = {**CUE, "text": "Aujourd'hui nous allons parler du montage assisté par un agent en français"}
+        comp = traduire(document(cues=[long]), "9:16", {"x": 0.3})
+        self.assertEqual((comp["width"], comp["height"], comp["fit"]), (1080, 1920, "cover"))
+        self.assertEqual(comp["tracks"][0]["clips"][0]["transform"], {"x": 0.3, "y": 0.5})
+        lignes = comp["tracks"][1]["clips"]
+        self.assertGreater(len(lignes), 1)
+        self.assertEqual(" ".join(c["text"] for c in lignes), long["text"])
+        bases = [c["style"]["baselineY"] for c in lignes]
+        self.assertEqual(bases, sorted(bases))
+        self.assertEqual(bases[-1], 1440)
+        self.assertEqual({(c["startSec"], c["durationSec"]) for c in lignes}, {(0.2, 1.6)})
+
+    def test_cadrage_par_plan(self):
+        doc = document()
+        doc["correction"] = {"cadrage": {"p2": {"x": 0.8, "y": 0.4}}}
+        premier, second = traduire(doc, "9:16")["tracks"][0]["clips"]
+        meme_forme = traduire(doc, "16:9")["tracks"][0]["clips"]
+        self.assertNotIn("transform", premier)
+        self.assertEqual(second["transform"], {"x": 0.8, "y": 0.4})
+        self.assertFalse(any("transform" in c for c in meme_forme))
+
+    def test_troncons_coupent_dans_les_pauses(self):
+        niveaux = audio.energies(pcm((16000, 8000), (1000, 0), (16000, 8000), (1000, 0), (40000, 8000)))
+        morceaux = audio.troncons(niveaux)
+        self.assertEqual(morceaux[:2], [(0, 16500), (16500, 33500)])
+        self.assertEqual(morceaux[-1][1], 74000)
+        self.assertTrue(all(b - a <= 28000 for a, b in morceaux))
+        self.assertEqual(audio.troncons(audio.energies(pcm((3000, 0)))), [])
+        # Une pause avant 15 s vaut mieux qu'une coupe dans la voix ; pas de miette à la fin.
+        niveaux = audio.energies(pcm((13500, 8000), (1000, 0), (16000, 8000)))
+        self.assertEqual(audio.troncons(niveaux), [(0, 14000), (14000, 30500)])
+        morceaux = audio.troncons(audio.energies(pcm((28020, 8000))))
+        self.assertGreaterEqual(min(b - a for a, b in morceaux), 5000)
+
+    def test_sous_titres_desactives(self):
+        doc = document(cues=[CUE])
+        doc["subtitles"]["burn_in"] = False
+        self.assertEqual(len(traduire(doc, "16:9")["tracks"]), 1)
+
+    def test_refus(self):
+        def modifie(changer):
+            doc = document()
+            changer(doc)
+            return doc
+
+        def plan(doc, **champs):
+            doc["tracks"][0]["clips"][1].update(champs)
+
+        cas = {
+            "trou avant": lambda d: (plan(d, start_ms=2400), d.update(duration_ms=4400),
+                                     d["output"].update(duration_ms=4400)),
+            "chevauchement": lambda d: plan(d, start_ms=1600),
+            "trou en fin": lambda d: (d.update(duration_ms=4400), d["output"].update(duration_ms=4400)),
+            "vitesse": lambda d: plan(d, speed=2.0),
+            "son décalé": lambda d: d["tracks"][1]["clips"][1].update(in_ms=3200),
+        }
+        for attendu, changer in cas.items():
+            with self.subTest(attendu), self.assertRaisesRegex(ContentFactoryError, attendu):
+                traduire(modifie(changer), "16:9")
+        with self.assertRaisesRegex(InvalidRequest, "ratio"):
+            traduire(document(), "4:3")
+        with self.assertRaisesRegex(InvalidRequest, "trop long"):
+            traduire(document(cues=[{**CUE, "text": "mot " * 600}]), "9:16")
+
+    def test_entrees_non_conformes(self):
+        def avec(**champs):
+            return {**document(), **champs}
+
+        gains = [avec(audio={"mix": [{"clip_id": "son-p1", "gain_db": g}]}) for g in (1e9, 6000, float("nan"), "3")]
+        cas = [(d, None) for d in [None, "x", avec(tracks=[None]), avec(audio=[1]), avec(correction=[1]),
+                                   avec(correction={"cadrage": {"p1": {"x": 9}}}), *gains]]
+        cas += [(document(), c) for c in ("abc", {"x": float("nan")}, {"y": 2}, {"fit": "zoom"})]
+        for doc, cadrage in cas:
+            with self.subTest(doc=str(doc)[-80:], cadrage=cadrage), self.assertRaises(ContentFactoryError):
+                traduire(doc, "9:16", cadrage)
+
+    def test_caracteres_refuses(self):
+        for texte in ("a\x00b", "a \ud800", "\u202eabc", "a\u200fb"):
+            with self.subTest(repr(texte)), self.assertRaises(ContentFactoryError):
+                traduire(document(cues=[{**CUE, "text": texte}]), "16:9")
+
+    def test_mot_ou_sous_titre_long_reparti_sur_plusieurs_lignes(self):
+        for texte in ("x" * 90, "extraordinairement " * 11):
+            lignes = traduire(document(cues=[{**CUE, "text": texte.strip()}]), "9:16")["tracks"][1]["clips"]
+            self.assertGreater(len(lignes), 1)
+            self.assertEqual("".join(c["text"] for c in lignes).replace(" ", ""), texte.replace(" ", ""))
+            self.assertGreater(min(c["style"]["baselineY"] for c in lignes), 0)
+
+    def test_sortie_qui_ecraserait_un_media_ou_un_dossier(self):
+        with tempfile.TemporaryDirectory() as dossier:
+            media = Path(dossier, "m.mp4")
+            media.write_bytes(b"original")
+            lien, dur = Path(dossier, "lien.mp4"), Path(dossier, "dur.mp4")
+            lien.symlink_to(media)
+            os.link(media, dur)
+            faux = shutil.which("true")
+            moteur = MakeMyClip({"CF_NODE": faux, "CF_MAKEMYCLIP_CLI": faux, "MAKEMYCLIP_FFMPEG_PATH": faux})
+            doc = document(sha=hashlib.sha256(b"original").hexdigest())
+            for sortie in (media, lien, dur, Path(dossier)):
+                with self.subTest(sortie.name), self.assertRaisesRegex(InvalidRequest, "sortie"):
+                    moteur.rendre(doc, {"src": media}, "16:9", sortie, Path(dossier, "t"))
+            self.assertEqual(media.read_bytes(), b"original")
+
+    def test_fichier_different_de_l_empreinte(self):
+        with tempfile.TemporaryDirectory() as dossier:
+            media = Path(dossier, "m.mp4")
+            media.write_bytes(b"autre")
+            with self.assertRaisesRegex(InvalidRequest, "empreinte"):
+                MakeMyClip({}).rendre(document(), {"src": media}, "16:9", Path(dossier, "s.mp4"), Path(dossier))
+
+
+class Lots(unittest.TestCase):
+    def composition(self, plans=14):
+        clips = tuple((i * 600, i * 600 + 400) for i in range(plans))
+        cues = [{"index": 1, "in_ms": 2000, "out_ms": 3000, "text": "à cheval"},
+                {"index": 2, "in_ms": 5200, "out_ms": 5400, "text": "fin"}][:2 if plans > 7 else 0]
+        return traduire(document(clips, cues=cues), "16:9")
+
+    def test_images_sous_titres_et_volume(self):
+        comp = self.composition()
+        parties = lots(comp)
+        self.assertEqual([len(p["tracks"][0]["clips"]) for p in parties], [6, 6, 2])
+        for partie in parties:
+            self.assertIsNone(partie["loudness"])
+            self.assertEqual(partie["tracks"][0]["clips"][0]["startSec"], 0)
+        total = sum(c["sourceOutSec"] - c["sourceInSec"] for p in parties for c in p["tracks"][0]["clips"])
+        self.assertAlmostEqual(total, 14 * 0.4)
+        textes = [[(t["text"], t["startSec"], t["durationSec"]) for t in p["tracks"][1]["clips"]]
+                  if len(p["tracks"]) > 1 else [] for p in parties]
+        # Le sous-titre à cheval (2,0 à 3,0 s, jonction à 2,4 s) est partagé sans trou.
+        self.assertEqual(textes, [[("à cheval", 2.0, 0.4)], [("à cheval", 0.0, 0.6)], [("fin", 0.4, 0.2)]])
+
+    def test_petit_montage_inchange_et_lot_borne_en_duree(self):
+        comp = self.composition(3)
+        self.assertEqual(lots(comp), [comp])
+        self.assertEqual(len(lots(comp, duree_max_ms=800)), 2)
+
+    def test_disque_plein_refuse_avant_tout_lancement(self):
+        with tempfile.TemporaryDirectory() as dossier:
+            media = Path(dossier, "m.mp4")
+            media.write_bytes(b"x")
+            faux = shutil.which("false")
+            moteur = MakeMyClip({"CF_NODE": faux, "CF_MAKEMYCLIP_CLI": faux, "MAKEMYCLIP_FFMPEG_PATH": faux})
+            doc = document(sha=hashlib.sha256(b"x").hexdigest())
+            with mock.patch("shutil.disk_usage", return_value=shutil._ntuple_diskusage(10**9, 10**9, 1000)), \
+                    self.assertRaisesRegex(ErreurMoteur, "espace disque insuffisant"):
+                moteur.rendre(doc, {"src": media}, "16:9", Path(dossier, "s.mp4"), Path(dossier, "t"))
+            self.assertEqual(list(Path(dossier, "t").iterdir()), [])
+
+    def test_echec_d_un_lot_ne_laisse_rien(self):
+        with tempfile.TemporaryDirectory() as dossier:
+            media = Path(dossier, "m.mp4")
+            media.write_bytes(b"x")
+            faux = shutil.which("false")
+            moteur = MakeMyClip({"CF_NODE": faux, "CF_MAKEMYCLIP_CLI": str(media), "MAKEMYCLIP_FFMPEG_PATH": faux})
+            doc = document(tuple((i * 600, i * 600 + 400) for i in range(14)), sha=hashlib.sha256(b"x").hexdigest())
+            with self.assertRaises(ErreurMoteur):
+                moteur.rendre(doc, {"src": media}, "16:9", Path(dossier, "s.mp4"), Path(dossier, "t"))
+            self.assertEqual(list(Path(dossier, "t").iterdir()), [])
+
+
+class Son(unittest.TestCase):
+    #: silence 1 s, voix 1 s, silence 1 s, voix 1 s, silence 1 s
+    NIVEAUX = audio.energies(pcm((1000, 0), (1000, 8000), (1000, 0), (1000, 8000), (1000, 0)))
+
+    def test_silences(self):
+        self.assertEqual(audio.silences(self.NIVEAUX), [(0, 1000), (2000, 3000), (4000, 5000)])
+
+    def test_recale_les_erreurs_de_whisper_autour_des_pauses(self):
+        mots = [{"texte": "tot", "debut_ms": 300, "fin_ms": 1500},      # commence avant la voix
+                {"texte": "avale", "debut_ms": 1500, "fin_ms": 2900},   # avale la pause
+                {"texte": "date", "debut_ms": 2200, "fin_ms": 2600}]    # daté dans le silence
+        recales = audio.recaler(mots, self.NIVEAUX)
+        self.assertEqual([(m["debut_ms"], m["fin_ms"]) for m in recales],
+                         [(1000, 1500), (1500, 2000), (3000, 3400)])
+
+    def test_coupe_au_creux_entre_deux_mots_enchaines(self):
+        niveaux = audio.energies(pcm((1000, 0), (500, 8000), (40, 600), (500, 8000), (1000, 0)))
+        mots = [{"texte": "a", "debut_ms": 1000, "fin_ms": 1420}, {"texte": "b", "debut_ms": 1420, "fin_ms": 2040}]
+        premier, second = audio.recaler(mots, niveaux)
+        self.assertEqual(premier["fin_ms"], second["debut_ms"])
+        self.assertIn(premier["fin_ms"], range(1500, 1540))
+
+    def test_mots_dates_dans_le_silence_final(self):
+        niveaux = audio.energies(pcm((500, 0), (20000, 8000), (2000, 0)))
+        dates = [(600, 900), (19800, 20300), (21500, 21900), (22000, 22300), (30000, 30500)]
+        mots = audio.recaler([{"texte": str(a), "debut_ms": a, "fin_ms": b} for a, b in dates], niveaux)
+        # « 21500 » prend la place restante ; les suivants sont écartés, « 19800 » n'est pas écrasé.
+        self.assertEqual([m["texte"] for m in mots], ["600", "19800", "21500"])
+        self.assertGreaterEqual(mots[1]["fin_ms"] - mots[1]["debut_ms"], 500)
+        self.assertEqual(mots[-1]["fin_ms"], 20500)
+        libre = audio.recaler([{"texte": "fin", "debut_ms": 21000, "fin_ms": 21300}], niveaux)
+        self.assertEqual((libre[0]["debut_ms"], libre[0]["fin_ms"]), (20200, 20500))
+
+    def test_sortie_toujours_triee_et_bornee(self):
+        hasard = random.Random(1)
+        for _ in range(300):
+            niveaux = [hasard.choice([-90.0, -20.0, -35.0]) for _ in range(hasard.randint(1, 300))]
+            duree = len(niveaux) * 10
+            departs = sorted(hasard.randrange(duree + 500) for _ in range(hasard.randint(1, 12)))
+            fin = 0
+            for mot in audio.recaler([{"debut_ms": d, "fin_ms": d + hasard.choice([10, 300, 1500])}
+                                      for d in departs], niveaux):
+                self.assertTrue(fin <= mot["debut_ms"] < mot["fin_ms"] <= duree, (mot, fin, duree))
+                fin = mot["fin_ms"]
+
+    def test_parole_non_transcrite(self):
+        mots = [{"debut_ms": 1000, "fin_ms": 2000}]
+        self.assertEqual(audio.parole_non_transcrite(mots, self.NIVEAUX), [{"debut_ms": 3000, "fin_ms": 4000}])
+
+    def test_mots_de_whisper(self):
+        brut = {"transcription": [{"text": t, "offsets": {"from": i * 100, "to": i * 100 + 90}}
+                                  for i, t in enumerate(["", " Ça", " va", " ?", " [Musique]", "."])]}
+        self.assertEqual([m["texte"] for m in mots_de_whisper(brut)], ["Ça", "va ?."])
+
+
+class SousProcessus(unittest.TestCase):
+    def test_le_delai_arrete_aussi_les_petits_fils(self):
+        with tempfile.TemporaryDirectory() as dossier:
+            temoin = Path(dossier, "pid")
+            code = ("import subprocess; p = subprocess.Popen(['sleep', '30']); "
+                    f"open({str(temoin)!r}, 'w').write(str(p.pid))")
+            with self.assertRaisesRegex(ErreurMoteur, "délai"):
+                MakeMyClip({}, delai_s=1)._lancer([sys.executable, "-c", code])
+            for _ in range(100):
+                try:
+                    os.kill(int(temoin.read_text()), 0)
+                except ProcessLookupError:
+                    return
+                time.sleep(0.05)
+            self.fail("le petit-fils tourne encore")
+
+    def test_transcrire_numerote_a_partir_de_premier_id(self):
+        with tempfile.TemporaryDirectory() as dossier:
+            def outil(nom, code):
+                chemin = Path(dossier, nom)
+                chemin.write_text(f"#!{sys.executable}\nimport sys, json, math, array\n{code}\n")
+                chemin.chmod(0o755)
+                return str(chemin)
+
+            son = outil("ffmpeg", "sys.stdout.buffer.write(array.array('h', "
+                                  "[int(8000 * math.sin(i * 0.3)) for i in range(32000)]).tobytes())")
+            whisper = outil("whisper", "for f in sys.argv:\n    if f.endswith('.wav'):\n"
+                                       "        json.dump({'transcription': [{'text': 'oui', "
+                                       "'offsets': {'from': 100, 'to': 500}}]}, open(f + '.json', 'w'))")
+            media = Path(dossier, "m")
+            media.write_bytes(b"x")
+            mots = MakeMyClip({"MAKEMYCLIP_FFMPEG_PATH": son, "CF_WHISPER_PATH": whisper,
+                               "MAKEMYCLIP_WHISPER_MODEL": str(media)}).transcrire(
+                media, Path(dossier, "t"), source_id="b", premier_id=40)
+            self.assertEqual([(m["id"], m["source_id"]) for m in mots], [(40, "b")])
+
+    def test_erreurs_claires(self):
+        python = shutil.which("python3")
+        with self.assertRaisesRegex(ErreurMoteur, "délai"):
+            MakeMyClip({}, delai_s=0.2)._lancer([python, "-c", "import time; time.sleep(5)"])
+        with self.assertRaisesRegex(ErreurMoteur, "code 3"):
+            MakeMyClip({})._lancer([python, "-c", "raise SystemExit(3)"])
+        with self.assertRaisesRegex(DependencyMissing, "CF_WHISPER_PATH"):
+            MakeMyClip({"CF_WHISPER_PATH": "/absent"}).transcrire(Path("x"), Path("y"))
+
+
+def _outils_presents():
+    cli = os.environ.get("CF_MAKEMYCLIP_CLI") or f"{os.environ.get('CF_OUTILS', '')}/makemyclip/dist/cli.js"
+    return bool(Path(cli).is_file() and os.environ.get("MAKEMYCLIP_FFMPEG_PATH")
+                and shutil.which(os.environ.get("CF_NODE", "node")))
+
+
+@unittest.skipUnless(_outils_presents(), "MakeMyClip, Node ou ffmpeg absents (voir docs/moteur-montage.md)")
+class RenduReel(unittest.TestCase):
+    def test_export_vertical_avec_sous_titre(self):
+        ffmpeg = os.environ["MAKEMYCLIP_FFMPEG_PATH"]
+        with tempfile.TemporaryDirectory() as dossier:
+            media = Path(dossier, "mire.mp4")
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc=s=640x360:r=25:d=6", "-f", "lavfi",
+                            "-i", "sine=f=300:d=6", "-shortest", "-pix_fmt", "yuv420p", str(media)], check=True)
+            doc = document(sha=hashlib.sha256(media.read_bytes()).hexdigest(), cues=[CUE])
+            sortie = MakeMyClip().rendre(doc, {"src": media}, "9:16", Path(dossier, "s.mp4"), Path(dossier, "t"))
+            sonde = json.loads(subprocess.run(
+                [str(Path(ffmpeg).with_name("ffprobe")), "-v", "error", "-show_entries",
+                 "stream=width,height:format=duration", "-of", "json", str(sortie)],
+                check=True, capture_output=True).stdout)
+            self.assertEqual((sonde["streams"][0]["width"], sonde["streams"][0]["height"]), (1080, 1920))
+            self.assertAlmostEqual(float(sonde["format"]["duration"]), 4.0, delta=0.15)
+            self.assertEqual(list(Path(dossier, "t").iterdir()), [])
+
+    def test_montage_de_plusieurs_lots_garde_images_et_duree(self):
+        ffmpeg = os.environ["MAKEMYCLIP_FFMPEG_PATH"]
+        with tempfile.TemporaryDirectory() as dossier:
+            media = Path(dossier, "mire.mp4")
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc=s=320x180:r=25:d=10", "-f", "lavfi",
+                            "-i", "sine=f=300:d=10", "-shortest", "-pix_fmt", "yuv420p", str(media)], check=True)
+            doc = document(tuple((i * 1000, i * 1000 + 440) for i in range(8)),
+                           sha=hashlib.sha256(media.read_bytes()).hexdigest(), cues=[CUE])
+            sortie = MakeMyClip().rendre(doc, {"src": media}, "16:9", Path(dossier, "s.mp4"), Path(dossier, "t"))
+            sonde = json.loads(subprocess.run(
+                [str(Path(ffmpeg).with_name("ffprobe")), "-v", "error", "-show_entries",
+                 "stream=nb_frames,duration", "-of", "json", str(sortie)], check=True, capture_output=True).stdout)
+            image, son = sonde["streams"]
+            self.assertEqual(int(image["nb_frames"]), 88)
+            self.assertAlmostEqual(float(image["duration"]), 3.52, delta=0.001)
+            self.assertAlmostEqual(float(son["duration"]), 3.52, delta=0.03)
+            self.assertEqual(list(Path(dossier, "t").iterdir()), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

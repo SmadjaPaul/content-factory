@@ -25,6 +25,9 @@ from .schema import validate_instance
 LIGNE_MAX = 42
 SOUS_TITRE_MAX_MS = 6000
 SOUS_TITRE_PAUSE_MS = 700
+SOUS_TITRE_MIN_MS = 700  # en dessous, un sous-titre ne se lit pas
+#: Caractères « lettre » ou « symbole » qui ne dessinent rien.
+_BLANCS = {0x115F, 0x1160, 0x2800, 0x3164, 0xFFA0}
 GAIN_MIN_DB, GAIN_MAX_DB = -60, 20
 TEXTE_MAX = 200
 ENTIER_MAX = 10**9
@@ -288,21 +291,64 @@ class _Montage:
             depart += longueur
         cues: list[dict[str, Any]] = []
         self.montrees: set[tuple[int, ...]] = set()
-        for bloc in blocs:
+        for entree, sortie, bloc in self._lisibles(blocs, depart):
             textes, montrees = self._textes([i for i, _, _ in bloc])
             self.montrees |= montrees
-            texte = " ".join(t for t in textes if t)
-            fin_precedente = cues[-1]["out_ms"] if cues else 0
-            entree = max(self._bas(bloc[0][1]), fin_precedente)
-            sortie = min(max(self._haut(bloc[-1][2]), entree + self.pas), depart)
             mots = [{"id": self.mots[i]["id"], "text": t, "start_ms": a, "end_ms": b}
                     for (i, a, b), t in zip(bloc, textes)]
-            if sortie <= entree:  # plus de place : rattaché au sous-titre précédent
-                cues[-1]["text"] += " " + texte
-                cues[-1]["words"] += mots
-                continue
-            cues.append({"index": len(cues) + 1, "in_ms": entree, "out_ms": sortie, "text": texte, "words": mots})
+            cues.append({"index": len(cues) + 1, "in_ms": entree, "out_ms": sortie,
+                         "text": " ".join(t for t in textes if t), "words": mots})
         return cues
+
+    def _lisibles(self, blocs: list[list[tuple[int, int, int]]], duree: int) -> list[list[Any]]:
+        """[entrée, sortie, mots] de chaque sous-titre : sans chevauchement, et lisible.
+
+        Un sous-titre trop bref prend la place libre après puis avant lui ; sinon
+        il rejoint une ligne voisine, seulement si le tout tient en 42 caractères
+        (de la transcription) ; sinon il reste bref. Les regroupements précèdent le choix du texte,
+        pour qu'une correction à cheval sur deux lignes regroupées s'affiche.
+        """
+        def tient(*morceaux: Sequence[tuple[int, int, int]]) -> bool:
+            return len(" ".join(self.mots[i]["texte"].strip() for m in morceaux for i, _, _ in m)) <= LIGNE_MAX
+
+        places: list[list[Any]] = []
+        for bloc in blocs:
+            fin_precedente = places[-1][1] if places else 0
+            entree = max(self._bas(bloc[0][1]), fin_precedente)
+            sortie = min(max(self._haut(bloc[-1][2]), entree + self.pas), duree)
+            if sortie <= entree:  # plus de place à la toute fin du montage
+                precedent = places[-1]
+                if tient(precedent[2], bloc) or precedent[1] - precedent[0] <= self.pas:
+                    precedent[2] += bloc
+                    continue
+                entree = precedent[1] = sortie - self.pas
+            places.append([entree, sortie, list(bloc)])
+        minimum, k = self._haut(SOUS_TITRE_MIN_MS), 0
+        while k < len(places):
+            entree, sortie, bloc = places[k]
+            limite = places[k + 1][0] if k + 1 < len(places) else duree
+            sortie = max(sortie, min(entree + minimum, limite))
+            entree = min(entree, max(sortie - minimum, places[k - 1][1] if k else 0))
+            places[k][:2] = entree, sortie
+            if sortie - entree >= minimum or len(places) == 1:
+                k += 1
+                continue
+            # On rejoint, si la ligne reste assez courte, la voisine dont la parole est la plus proche.
+            voisines = []
+            if k and tient(places[k - 1][2], bloc):
+                voisines.append((bloc[0][1] - places[k - 1][2][-1][2], k - 1))
+            if k + 1 < len(places) and tient(bloc, places[k + 1][2]):
+                voisines.append((places[k + 1][2][0][1] - bloc[-1][2], k + 1))
+            if not voisines:  # deux lignes, dont une brève
+                k += 1
+                continue
+            _, choisie = min(voisines)
+            if choisie < k:
+                places[choisie][1], places[choisie][2] = sortie, places[choisie][2] + bloc
+            else:
+                places[choisie][0], places[choisie][2] = entree, bloc + places[choisie][2]
+            del places[k]
+        return places
 
     # --- Opérations --------------------------------------------------------
 
@@ -476,7 +522,7 @@ class _Montage:
         if any(unicodedata.category(c) in ("Cc", "Cs", "Zl", "Zp") or ord(c) in _BIDI for c in texte):
             raise InvalidRequest("caractère de contrôle ou marque de direction refusé")
         nouveaux = texte.split()
-        if not nouveaux:
+        if not any(unicodedata.category(c)[0] in "LNPS" and ord(c) not in _BLANCS for c in texte):
             raise InvalidRequest("texte de sous-titre vide")
         if nouveaux == cue["text"].split():
             raise InvalidRequest("le sous-titre a déjà ce texte")

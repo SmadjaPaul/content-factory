@@ -52,6 +52,9 @@ qui le fait.
   entamé ; `raccourcir` le retire en entier.
 - Sous-titres : 42 caractères et 6 s au plus. Leurs limites viennent de la transcription entière,
   donc une coupe ailleurs ne les déplace pas.
+- Un sous-titre dure au moins 0,7 s : il prend la place libre voisine, sinon il rejoint la ligne
+  voisine dont la parole est la plus proche, seulement si le tout tient en 42 caractères (sinon les
+  deux lignes restent, dont une brève). Un texte invisible (espaces de largeur nulle) est refusé.
 - Une correction de sous-titre garde seulement les zones qui diffèrent de la transcription
   (`document["correction"]["texte"]` : `{"mots": [ids], "texte"}`). Une zone s'affiche si tous ses
   mots sont montés. Si une coupe l'entame, les mots restants reprennent leur texte d'origine et le
