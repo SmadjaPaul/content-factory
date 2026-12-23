@@ -112,6 +112,7 @@ qui le fait.
   résumé le dit ; rétablir les mots ramène la correction. Une parole montée a toujours un
   sous-titre.
 - Texte corrigé : 200 caractères au plus, sans caractère de contrôle ni marque de direction.
+- Le résumé cite les paroles retirées ou rétablies, pas des numéros de mots ni de plans.
 - Toute entrée mal formée lève `InvalidRequest`.
 
 ## Limites

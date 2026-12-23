@@ -314,6 +314,38 @@ class TestOperations(Cas):
                 self.refuse(self.document, operation)
         self.refuse(self.document)
 
+    def test_resume_cite_les_paroles(self):
+        def resume(document, *operations):
+            return appliquer(document, MOTS, list(operations))[1]
+
+        corrige, _ = appliquer(self.document, MOTS, [{"op": "corriger_sous_titre", "sous_titre_id": 4,
+                                                      "texte": "On parle de vidéo."}])
+        for document, operations, attendu in (
+            (self.document, [{"op": "supprimer_mots", "premier_mot": 5, "dernier_mot": 6}],
+             "Paroles retirées : « parle de »."),
+            (corrige, [{"op": "supprimer_mots", "premier_mot": 5, "dernier_mot": 7}],
+             "Paroles retirées : « parle de vidéo. »."),
+            (self.document, [{"op": "supprimer_plan", "clip_id": "plan-1"}],
+             "Passage supprimé : « Bonjour à tous ici. »."),
+            (self.document, [{"op": "raccourcir", "clip_id": "plan-1", "bord": "debut", "ms": 500}],
+             "Passage raccourci au début, paroles retirées : « Bonjour »."),
+            (self.document, [{"op": "raccourcir", "clip_id": "plan-1", "bord": "debut", "ms": 40}],
+             "Passage raccourci au début, aucune parole retirée."),
+        ):
+            self.assertTrue(resume(document, *operations)[0].startswith(attendu), resume(document, *operations))
+        retire = {"op": "supprimer_mots", "premier_mot": 5, "dernier_mot": 6}
+        self.assertEqual("Paroles rétablies : « parle de ».", resume(self.document, retire,
+                         {"op": "retablir_mots", "premier_mot": 4, "dernier_mot": 7})[1])
+        self.assertEqual("Paroles rétablies : « parle … montage. ».", resume(
+            self.document, {"op": "supprimer_mots", "premier_mot": 5, "dernier_mot": 5},
+            {"op": "supprimer_mots", "premier_mot": 7, "dernier_mot": 7},
+            {"op": "retablir_mots", "premier_mot": 5, "dernier_mot": 7})[2])
+        longue = transcription([(1000, " ".join(["parole"] * 60))])
+        _, (texte,) = appliquer(montage(longue, [source(duree=40_000)]), longue,
+                                [{"op": "supprimer_mots", "premier_mot": 0, "dernier_mot": 50}])
+        self.assertIn(" … ", texte)
+        self.assertLess(len(texte), 150)
+
     def test_dernier_plan_conserve(self):
         self.refuse(self.document, *({"op": "supprimer_plan", "clip_id": f"plan-{n}"} for n in (1, 2, 3)),
                     motif="vide")

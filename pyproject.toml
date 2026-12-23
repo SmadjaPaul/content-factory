@@ -19,4 +19,4 @@ whisperx = ["whisperx==3.8.6", "ctranslate2==4.6.0", "faster-whisper==1.2.0",
 [tool.setuptools]
 packages = ["content_factory", "content_factory.moteurs"]
 [tool.setuptools.package-data]
-content_factory = ["schemas/v1/*.json"]
+content_factory = ["schemas/v1/*.json", "page/*"]

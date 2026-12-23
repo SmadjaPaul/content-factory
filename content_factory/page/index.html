@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Content Factory, page locale</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <header>
+    <strong>Content Factory</strong>
+    <span id="qui" hidden><span id="nom"></span> <button type="button" id="sortir" class="discret">Changer d'utilisateur</button></span>
+  </header>
+  <p class="avertissement">Essai local. Choisir un utilisateur de test <strong>n'est pas une connexion sécurisée</strong> : toute personne qui utilise ce navigateur peut choisir n'importe lequel.</p>
+  <p id="erreur" class="erreur" role="alert" hidden></p>
+  <div id="agent" class="avertissement" role="status" hidden>
+    <span id="agent-message"></span> <code id="agent-commande"></code>
+  </div>
+  <main>
+    <section id="accueil" hidden>
+      <h1>Qui êtes-vous ?</h1>
+      <p>Chaque utilisateur de test a son propre espace.</p>
+      <div id="choix" class="rangee"></div>
+    </section>
+
+    <div id="espace" hidden>
+      <aside>
+        <h2>Mes vidéos</h2>
+        <ul id="liste"></ul>
+        <p id="liste-vide" class="vide" hidden>Aucune vidéo pour le moment. Créez la première ci-dessous.</p>
+        <form id="nouvelle">
+          <label>Titre <input name="titre" required maxlength="120" autocomplete="off"></label>
+          <label>Format
+            <select name="ratio"><option value="16:9">Horizontal 16:9</option><option value="9:16">Vertical 9:16</option></select>
+          </label>
+          <button>Créer une vidéo</button>
+        </form>
+      </aside>
+
+      <article>
+        <p id="rien" class="vide">Choisissez une vidéo, ou créez-en une.</p>
+        <div id="fiche" hidden>
+          <h1 id="titre"></h1>
+          <p id="etape" class="pastille"></p>
+          <div id="travaux" aria-live="polite"></div>
+
+          <section id="rush" class="carte">
+            <h2>1. Déposer un rush</h2>
+            <p id="rush-etat"></p>
+            <form id="envoi">
+              <input type="file" name="fichier" required>
+              <button>Envoyer</button>
+              <progress id="avancement" max="100" value="0" hidden></progress>
+            </form>
+            <button type="button" id="monter">Lancer le montage</button>
+          </section>
+
+          <section id="video" class="carte">
+            <h2>2. Regarder</h2>
+            <label>Version <select id="version"></select></label>
+            <div id="lecteur"></div>
+            <ul id="resume"></ul>
+            <div class="rangee">
+              <button type="button" id="valider">Valider cette version</button>
+              <button type="button" id="revenir" class="discret">Revenir à cette version</button>
+            </div>
+            <p id="pourquoi" class="vide" hidden>C'est déjà la dernière version : choisissez-en une plus ancienne pour y revenir.</p>
+          </section>
+
+          <section id="correction" class="carte">
+            <h2>3. Demander une correction</h2>
+            <form id="demande">
+              <label>Que faut-il changer ?
+                <textarea name="message" rows="3" required maxlength="2000" placeholder="Exemple : retire la phrase où j'hésite au début."></textarea>
+              </label>
+              <button>Envoyer la demande</button>
+            </form>
+            <p id="sans-demande" class="vide">Aucune demande pour cette vidéo.</p>
+            <ul id="demandes"></ul>
+          </section>
+
+          <section id="comparer" class="carte">
+            <h2>4. Comparer deux versions</h2>
+            <p id="une-seule" class="vide">Il faut au moins deux versions pour comparer.</p>
+            <div id="deux">
+              <div class="deux">
+                <div><label>À gauche <select id="gauche"></select></label><div id="video-gauche"></div></div>
+                <div><label>À droite <select id="droite"></select></label><div id="video-droite"></div></div>
+              </div>
+              <button type="button" id="ensemble" class="discret">Lire ou mettre en pause les deux</button>
+            </div>
+          </section>
+
+          <section id="export" class="carte">
+            <h2>5. Exporter et télécharger</h2>
+            <p>La version choisie à l'étape 2 est exportée.</p>
+            <div class="rangee">
+              <button type="button" data-ratio="16:9">Exporter en 16:9</button>
+              <button type="button" data-ratio="9:16">Exporter en 9:16</button>
+            </div>
+            <p id="sans-export" class="vide">Aucun export pour le moment.</p>
+            <ul id="exports"></ul>
+          </section>
+        </div>
+      </article>
+    </div>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

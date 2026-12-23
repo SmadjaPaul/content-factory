@@ -30,6 +30,7 @@ SOUS_TITRE_MIN_MS = 700  # en dessous, un sous-titre ne se lit pas
 _BLANCS = {0x115F, 0x1160, 0x2800, 0x3164, 0xFFA0}
 GAIN_MIN_DB, GAIN_MAX_DB = -60, 20
 TEXTE_MAX = 200
+CITATION_MAX = 120  # au-delà, un résumé cite le début et la fin
 ENTIER_MAX = 10**9
 PAUSE_MIN_MS, PAUSE_MAX_MS = 100, 2000
 #: Cadences dont l'image dure un nombre entier de millisecondes (40 et 20 ms).
@@ -392,6 +393,17 @@ class _Montage:
                 montrees.add(tuple(zone["mots"]))
         return textes, montrees
 
+    def citer(self, rangs: Sequence[int]) -> str:
+        """Paroles citées dans un résumé ; un long passage garde son début et sa fin."""
+        mots: list[str] = []
+        for k, texte in enumerate(self._textes(rangs)[0]):
+            if k and rangs[k] != rangs[k - 1] + 1:  # deux passages séparés
+                mots.append("…")
+            mots += texte.split()
+        if len(" ".join(mots)) > CITATION_MAX and len(mots) > 14:
+            mots = [*mots[:8], "…", *mots[-5:]]
+        return f"« {' '.join(mots)} »"
+
     def cues(self) -> list[dict[str, Any]]:
         """Sous-titres calculés sur les plans recollés, puis décalés des pauses qui précèdent."""
         coupes: list[tuple[int, int]] = []  # (instant sans les pauses, durée de la pause)
@@ -517,7 +529,7 @@ class _Montage:
                 premier = False
         self.plans = plans
         self._verifier(avant - cibles)
-        return f"Mots {premier_mot} à {dernier_mot} retirés."
+        return f"Paroles retirées : {self.citer(sorted(cibles & avant))}."
 
     def retablir_mots(self, premier_mot: int, dernier_mot: int) -> str:
         avant = self.visibles()
@@ -535,7 +547,7 @@ class _Montage:
         for passage in passages:
             self._retablir(passage[0], passage[-1], seuil)
         self._verifier(avant | set(caches))
-        return f"Mots {premier_mot} à {dernier_mot} rétablis."
+        return f"Paroles rétablies : {self.citer(caches)}."
 
     def _retablir(self, a: int, b: int, seuil: int) -> None:
         """Rend visible le passage caché [a, b], en prolongeant les plans voisins."""
@@ -604,7 +616,9 @@ class _Montage:
         if not valide:
             raise InvalidRequest(f"{clip_id} ne peut pas être raccourci ({bord}) sans couper un mot")
         self._verifier(avant - set(retires))
-        return f"{clip_id} raccourci ({bord}), {len(retires)} mot(s) retiré(s)."
+        cote = "au début" if bord == "debut" else "à la fin"
+        return (f"Passage raccourci {cote}, paroles retirées : {self.citer(retires)}." if retires
+                else f"Passage raccourci {cote}, aucune parole retirée.")
 
     def rallonger(self, clip_id: str, bord: str, ms: int) -> str:
         plan = self.plans[self.rang_plan(clip_id)]
@@ -644,8 +658,8 @@ class _Montage:
         k = self.rang_plan(clip_id)
         if len(self.plans) == 1:
             raise InvalidRequest("le montage serait vide")
-        del self.plans[k]
-        return f"{clip_id} supprimé."
+        dedans = self.mots_du_plan(self.plans.pop(k))
+        return f"Passage supprimé : {self.citer(dedans)}." if dedans else "Passage sans parole supprimé."
 
     def deplacer_plan(self, clip_id: str, position: int) -> str:
         k = self.rang_plan(clip_id)
