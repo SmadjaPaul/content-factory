@@ -354,6 +354,15 @@ class Atelier:
                 mots.append({**mot, "id": len(mots), "source_id": source["id"]})
         return mots
 
+    def _datation(self, production_id: str, document: Mapping[str, Any]) -> list[dict[str, str]]:
+        """Origine des dates des mots, par source : `raison` dit pourquoi elles sont restées Whisper."""
+        rendu = []
+        for source in document["sources"]:
+            fichier = self._dossier(production_id) / "transcriptions" / f"{source['sha256']}.json"
+            if datage := json.loads(fichier.read_text("utf-8")).get("datage"):
+                rendu.append({"source_id": source["id"], **datage})
+        return rendu
+
     # -- Écriture interne -----------------------------------------------------
 
     def _amener_au_montage(self, production_id: str) -> None:
@@ -529,11 +538,14 @@ class Atelier:
                                 "fps": asset["media"]["fps"]})
                 dossier = self._dossier(production_id) / "transcriptions"
                 fichier = dossier / f"{sha}.json"
-                if not fichier.is_file():
+                # Un repli sur les dates Whisper n'est pas gardé : on réessaie à chaque nouveau montage.
+                if not fichier.is_file() or json.loads(fichier.read_text("utf-8")).get("datage", {}).get("raison"):
                     with tempfile.TemporaryDirectory(dir=self.racine, prefix="travail-") as travail:
                         contenu = {"mots": self.moteur.transcrire(original, Path(travail), source_id=identifiant,
                                                                    premier_id=len(transcriptions)),
                                    "pauses": self.moteur.pauses(original)}
+                        if datage := getattr(self.moteur, "datage", None):
+                            contenu["datage"] = dict(datage)
                     with self._provisoire(dossier, ".json") as copie:
                         creer_prive(copie)
                         copie.write_text(json.dumps(contenu, ensure_ascii=False), "utf-8")
@@ -558,7 +570,8 @@ class Atelier:
                     "rendition.register", media_asset_id=source["media_asset_id"], kind="transcript",
                     object_ref=self._cle_objet("transcripts", production_id, f"{sha}.json"),
                     sha256=_sha256(self._dossier(production_id) / "transcriptions" / f"{sha}.json"))
-            return self._deposer(production_id, document, message, ["Premier montage à partir des médias importés."])
+            rendu = self._deposer(production_id, document, message, ["Premier montage à partir des médias importés."])
+            return {**rendu, "datation": self._datation(production_id, document)}
 
         return self._une_fois(cle, demande, deposer)
 
@@ -638,7 +651,8 @@ class Atelier:
         montage, zones = self._relire(production_id, entite["document"],
                                       self._mots(production_id, entite["document"]))
         del montage["dates"]
-        return {"production_id": production_id, "version": entite["version"], "etape": production["stage"], **montage,
+        return {"production_id": production_id, "version": entite["version"], "etape": production["stage"],
+                "datation": self._datation(production_id, entite["document"]), **montage,
                 "parole_non_transcrite": parole.entendues(zones, montage["plans"])}
 
     @_erreurs_claires

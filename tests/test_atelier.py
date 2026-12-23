@@ -325,6 +325,23 @@ class Relecture(Cas):
         self.assertEqual(self.alice.monter(production)["version"], 1)
         self.assertEqual(len(self.alice._version(production)["document"]["sources"]), 2)
 
+    def test_un_repli_de_datation_se_voit_et_se_retente(self):
+        production = self.alice.creer_production("x")["production_id"]
+        self.alice.importer(production, "rush.mp4")
+
+        class Moteur(FauxMoteur):
+            datage = {"dates": "whisper", "raison": "l'alignement a échoué"}
+
+        self.alice.moteur = Moteur(self.tmp / "appels.txt")
+        with mock.patch.object(self.alice.correction, "document_initial", side_effect=InvalidRequest("panne")):
+            with self.assertRaises(InvalidRequest):
+                self.alice.monter(production)
+        self.alice.moteur.datage = {"dates": "fusealign"}
+        rendu = self.alice.monter(production)
+        self.assertEqual([{"source_id": "src-1", "dates": "fusealign"}], rendu["datation"])
+        self.assertEqual(rendu["datation"], self.alice.lire_montage(production)["datation"])
+        self.assertEqual(2, (self.tmp / "appels.txt").read_text().splitlines().count("transcrire"))
+
     def test_lien_substitue_au_moment_de_l_ouverture(self):
         production = self.alice.creer_production("x")["production_id"]
         (self.tmp / "secret").write_bytes(b"SECRET")

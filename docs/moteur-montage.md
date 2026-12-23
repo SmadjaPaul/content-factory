@@ -15,6 +15,8 @@
 | `CF_MAKEMYCLIP_CLI` | `dist/cli.js` de MakeMyClip | `$CF_OUTILS/makemyclip/dist/cli.js` |
 | `CF_WHISPER_PATH` | `whisper-cli`, sans VAD | `whisper-cli` |
 | `MAKEMYCLIP_WHISPER_MODEL` | modèle ggml | `$CF_OUTILS/modeles/ggml-large-v3-turbo-q5_0.bin` |
+| `CF_FUSEALIGN` | `fusealign-cli`, en option (voir « Dates des mots ») | aucun |
+| `CF_FUSEALIGN_MODELE` | son modèle GGUF | aucun |
 | `CF_VERROU` | script qui sérialise transcriptions et exports | aucun |
 
 Le délai (`delai_s`) de chaque sous-processus **comprend l'attente de `CF_VERROU`**.
@@ -42,12 +44,58 @@ La sortie est écrite d'un seul coup : entière ou absente. `loudness_lufs` : de
 
 Mesures (M1) : plan unique de 2 min 30 en 16:9 → 3750 images, son continu aux deux jonctions
 (décalage 0 ms), pic du dossier de travail 102 Mo ; 10 plans en 9:16 → 490 images, pic 146 Mo.
-Une source à 29,97 i/s peut donner un lot amputé d'une image : elle est répétée avant l'assemblage.
-Un écart plus grand fait échouer le rendu.
+Une source à 29,97 i/s peut donner un export amputé d'une image, par lots ou d'un seul tenant : dans ce
+seul cas il est réencodé, l'image voisine étant répétée. Un export complet n'est pas retouché ; un écart
+plus grand fait échouer le rendu.
 
 Mesure (M1, 10 plans, 19,6 s, 1920×1080) : temps d’export sous le verrou 18,0 s d’un seul tenant,
 13,5 s par lots ; pic disque 261 Mo contre 126 Mo. Mêmes 490 images et 940 800 échantillons,
 −14,2 LUFS des deux côtés, aucun décalage de son à chaque début de plan.
+
+## Dates des mots (option)
+
+Les dates de Whisper sont grossières. Si `CF_FUSEALIGN` et `CF_FUSEALIGN_MODELE` sont définis, `transcrire`
+replace les mêmes mots dans le son avec FuseAlign multilingue v2. Sans ces variables, rien ne change ;
+si l'outil manque ou échoue, les dates Whisper sont gardées et un avertissement est journalisé. `monter` et
+`lire_montage` disent dans `datation` quelles dates ont servi (`fusealign` ou `whisper`) et, pour Whisper,
+pourquoi. Une transcription en repli n'est pas gardée : elle est refaite au prochain montage neuf du média
+dans la même production (`monter` après un échec). Un montage déjà créé garde ses dates.
+
+Un mot porte `douteux: true`, et `lire_montage` le signale (`duree_suspecte`), s'il n'est pas placé ou
+l'est hors de l'ordre des autres (il garde alors sa date Whisper, ramenée entre ses voisins), si sa présence
+est inférieure à 0,5 ou si son milieu tombe dans un silence mesuré. Les mots oubliés par Whisper restent absents.
+
+Provenance. Code : <https://github.com/Zyphra/fusealign-multilingual> (Apache-2.0), commit
+`3f11097be1323b0432020c754d148212dd9ed2d7`, ggml v0.27.0 (`a05c9922`, MIT). Modèle :
+<https://huggingface.co/Zyphra/zyphra-fusealign-v2>, révision `4aec425eaa73a71c431a468bb347fee474509691`,
+`fusealign-multilingual-v2-q8_0.gguf`, 514 803 776 o, SHA-256
+`e2d85e12ba8169e48b376f03740201f3cf35b52bd1f8106539a21b73e1faa2b2`. Zyphra annonce ce modèle sous
+Apache-2.0 ; il a été affiné sur le corpus néerlandais IFA, distribué sous GPL (aucune donnée IFA n'est
+dans le dépôt ni dans le GGUF, selon Zyphra).
+
+Compilation sur macOS (le correctif garde `sched_getaffinity` pour Linux), `$DEPOT` étant ce dépôt :
+
+```sh
+git clone https://github.com/Zyphra/fusealign-multilingual && cd fusealign-multilingual
+git checkout 3f11097be1323b0432020c754d148212dd9ed2d7
+git submodule update --init ggml/ggml
+git apply "$DEPOT/docs/patches/fusealign-macos.patch"
+cmake -B build -S ggml -DGGML_OPENMP=OFF -DGGML_METAL=OFF -DGGML_CCACHE=OFF -DBUILD_SHARED_LIBS=OFF
+cmake --build build -j4 --target fusealign-cli
+curl -fLO https://huggingface.co/Zyphra/zyphra-fusealign-v2/resolve/4aec425eaa73a71c431a468bb347fee474509691/fusealign-multilingual-v2-q8_0.gguf
+shasum -a 256 fusealign-multilingual-v2-q8_0.gguf
+```
+
+Mesures (M1, CPU, 4 fils). Recoupe : le mot est ôté du son, et Whisper dit s'il s'entend encore
+(30 passages à mots très courts, 30 mots ordinaires en témoins ; aucune écoute humaine).
+
+| Vidéo de 5 min 31 | Whisper | FuseAlign |
+|---|---|---|
+| Passages suspects réussis | 1/30 | 8/30 |
+| Témoins réussis | 1/30 | 15/30 |
+| Mots de 60 ms ou moins | 107/1046 | 36/1046 |
+
+Alignement : 186 s, pic mémoire 1,06 Go. Seconde vidéo (2 min 05, sans réglage) : 37 → 15 mots sur 359.
 
 ## Matrice
 
