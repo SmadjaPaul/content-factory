@@ -288,6 +288,10 @@ class TestOperations(Cas):
         retire = {"op": "supprimer_mots", "premier_mot": 5, "dernier_mot": 6}
         self.assertEqual("Paroles rétablies : « parle de ».", resume(self.document, retire,
                          {"op": "retablir_mots", "premier_mot": 4, "dernier_mot": 7})[1])
+        self.assertEqual("Paroles rétablies : « parle … montage. ».", resume(
+            self.document, {"op": "supprimer_mots", "premier_mot": 5, "dernier_mot": 5},
+            {"op": "supprimer_mots", "premier_mot": 7, "dernier_mot": 7},
+            {"op": "retablir_mots", "premier_mot": 5, "dernier_mot": 7})[2])
         longue = transcription([(1000, " ".join(["parole"] * 60))])
         _, (texte,) = appliquer(montage(longue, [source(duree=40_000)]), longue,
                                 [{"op": "supprimer_mots", "premier_mot": 0, "dernier_mot": 50}])

@@ -60,14 +60,14 @@ compte de la machine. N'exposez jamais ce port (pas de tunnel, pas de proxy).
 
 La page enregistre la demande (`<racine>/web/travaux.sqlite3`). Un fil traite les
 demandes, un autre les montages, vidéos et exports : un agent lent ne retient pas
-les rendus. Le serveur n'interprète pas la demande :
+les rendus, mais les demandes passent une par une, tous utilisateurs confondus. Le serveur n'interprète pas la demande :
 
 1. il crée une délégation au nom de l'utilisateur, pour la durée du délai plus une
    minute, sans publication, création ni import ;
 2. il écrit la configuration MCP (contrat de `ARCHITECTURE`, section 7), avec
    `--production <id> --outils correction` ;
 3. il lance l'agent sans shell, dans un dossier vide, la demande sur l'entrée
-   standard, sans variable `POSTIZ_*` ;
+   standard, sans aucune variable `*POSTIZ*` ;
 4. il révoque la délégation, vérifie dans le journal d'audit que seule cette vidéo a
    changé, puis regarde si une version a été créée.
 
@@ -102,6 +102,9 @@ de démarrage) avec son serveur MCP (commande exacte et sujet unique), révoque 
 délégation, marque la demande « interrompu » et efface les envois à moitié faits de
 `depots/` et les dossiers `web/agent-*`. Entre les deux, sa délégation expire seule.
 
+Un rendu déjà lancé peut finir seul après l'arrêt du serveur ; son export est marqué
+« interrompu » au démarrage suivant.
+
 La validation reste un geste humain dans la page : aucun outil d'agent ne l'offre.
 
 ## Tests
@@ -112,6 +115,8 @@ CSRF, traversée de chemin, `Range`, texte hostile et envois trop gros.
 
 ## Limites
 
+- La liste des vidéos attend l'état de la CLI, relu au plus toutes les 30 s.
+- `lancer.sh` lit un `--racine` relatif depuis le dépôt : donner un chemin absolu.
 - Un seul serveur par dossier de données.
 - Se déconnecter remplace le cookie ; une copie de l'ancien reste valable jusqu'à
   son expiration.

@@ -521,7 +521,7 @@ def attendre(condition, delai=20):
 class ArretBrutal(Cas):
     """Point 1 : de vrais processus tués."""
 
-    def _tuer_pendant_un_agent(self, numero):
+    def _tuer_pendant_un_agent(self, *numeros):
         a = self.client()
         pid_production = self.production(a)
         self.serveur.shutdown()
@@ -538,7 +538,8 @@ class ArretBrutal(Cas):
         demande = client.json("POST", f"/api/productions/{pid_production}/demandes", {"message": "survivant"})[1]["id"]
         attendre(lambda: self.trace_agent.is_file() and self.trace_agent.read_text().endswith("}"))
         agent = json.loads(self.trace_agent.read_text())["pid"]
-        serveur.send_signal(numero)
+        for numero in numeros:
+            serveur.send_signal(numero)
         serveur.wait(timeout=15)
         return pid_production, demande, agent
 
@@ -561,6 +562,11 @@ class ArretBrutal(Cas):
 
     def test_sigterm(self):
         production, demande, agent = self._tuer_pendant_un_agent(signal.SIGTERM)
+        attendre(lambda: not vivant(agent), 5)
+        self._verifier(production, demande, agent)
+
+    def test_deux_signaux_a_la_suite(self):
+        production, demande, agent = self._tuer_pendant_un_agent(signal.SIGHUP, signal.SIGTERM, signal.SIGINT)
         attendre(lambda: not vivant(agent), 5)
         self._verifier(production, demande, agent)
 
@@ -587,7 +593,8 @@ class ArretBrutal(Cas):
         orphelin = dormir("agent-page-dem_x", "--outils", "correction", commande=serveur_mcp)
         # Étrangers qui citent le sujet : un autre programme, un autre sujet, un shell.
         etrangers = [dormir("agent-page-dem_x"), dormir("agent-page-dem_xy", commande=serveur_mcp),
-                     dormir("python", *serveur_mcp, "agent-page-dem_x")]
+                     dormir("python", *serveur_mcp, "agent-page-dem_x"),
+                     dormir("/x/python", *serveur_mcp, "agent-page-dem_x")]
         attendre(lambda: all(web._heure_de_demarrage(p.pid) for p in (autre, notre, orphelin, *etrangers)))
         web._tuer_orphelins(autre.pid, "Thu Jan  1 00:00:00 1970", "agent-page-dem_y")
         self.assertIsNone(autre.poll())
@@ -595,7 +602,7 @@ class ArretBrutal(Cas):
         self.assertEqual(notre.wait(5), -signal.SIGKILL)
         web._tuer_orphelins(None, None, "agent-page-dem_x")
         self.assertEqual(orphelin.wait(5), -signal.SIGKILL)
-        self.assertEqual([p.poll() for p in (autre, *etrangers)], [None] * 4)
+        self.assertEqual([p.poll() for p in (autre, *etrangers)], [None] * 5)
 
 
 #: CLI ``claude`` factice : ``auth status`` puis un appel ``-p`` en flux JSON.
@@ -656,7 +663,7 @@ class Retours(Cas):
         pid = self.production(a)
         self.app.commande_agent = None
         env = {"CF_CLAUDE": str(dossier / "claude"), "POSTIZ_API_KEY_X": "valeur-d-essai",
-               "POSTIZ_URL": "http://localhost:9", "postiz_token": "valeur-d-essai", "CF_AGENT_MODELE": ""}
+               "POSTIZ_URL": "http://localhost:9", "postiz_token": "valeur-d-essai", "CF_POSTIZ_CLE": "valeur-d-essai", "CF_AGENT_MODELE": ""}
         with mock.patch.dict("os.environ", env), mock.patch.object(web, "_mcp_disponible", return_value=True), \
                 mock.patch("sys.stderr"):
             d = self.demander(a, pid, "coupe")
@@ -672,7 +679,8 @@ class Retours(Cas):
         self.assertEqual(argv[argv.index("--model") + 1], "sonnet")
         noms = (dossier / "noms").read_text().split()
         self.assertFalse([n for n in noms if n.upper().startswith("POSTIZ_")])
-        self.assertFalse([n for n in web._env_mcp() if n.upper().startswith("POSTIZ_")])
+        self.assertNotIn("CF_POSTIZ_CLE", noms)
+        self.assertFalse([n for n in web._env_mcp() if "POSTIZ" in n.upper()])
         # Point 9 : dossier vide, ni CLAUDE.md ni mémoire.
         self.assertEqual((dossier / "dossier").read_text(), "")
         self.assertEqual((dossier / "memoire").read_text().strip(), "11")
@@ -816,6 +824,27 @@ esac
         export = b.json("POST", f"/api/productions/{pb}/versions/1/exports", {"ratio": "9:16"})[1]["id"]
         attendre(lambda: b.json("GET", f"/api/exports/{export}")[1]["etat"] == "fait", 6)
         self.assertEqual(a.json("GET", f"/api/demandes/{demande}")[1]["etat"], "en_cours")
+
+    def test_le_travailleur_survit_a_une_base_verrouillee(self):
+        a = self.client()
+        pid = self.production(a)
+        vrai, refus = self.app._finir, []
+
+        def finir(identifiant, etat, **champs):
+            if len(refus) < 3:  # « en_cours », puis « fait » et « echec » du second essai
+                if etat != "en_cours" or not refus:
+                    refus.append(etat)
+                    raise sqlite3.OperationalError("database is locked")
+            vrai(identifiant, etat, **champs)
+
+        with mock.patch.object(self.app, "_finir", finir), mock.patch("sys.stderr"):
+            self.app.demarrer()
+            url = f"/api/productions/{pid}/versions/1/exports"
+            bloque = a.json("POST", url, {"ratio": "9:16"})[1]["id"]
+            attendre(lambda: a.json("GET", f"/api/exports/{bloque}")[1]["etat"] == "echec")
+            suivant = a.json("POST", url, {"ratio": "9:16"})[1]["id"]
+            attendre(lambda: a.json("GET", f"/api/exports/{suivant}")[1]["etat"] == "fait")
+        self.assertEqual(refus, ["en_cours", "fait", "echec"])
 
     def test_8_textes(self):
         page, script = (web.PAGE / "index.html").read_text(), (web.PAGE / "app.js").read_text()

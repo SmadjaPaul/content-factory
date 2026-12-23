@@ -1,7 +1,7 @@
 "use strict";
 // Tout texte venant du serveur passe par textContent : jamais d'innerHTML.
 const $ = (id) => document.getElementById(id);
-let session = null, courante = null, fiche = null, minuterie = null, avant = {};
+let session = null, courante = null, fiche = null, minuterie = null, avant = {}, horsLigne = false;
 
 const ETAPES = { draft: "En attente d'un rush", ingest: "Rush reçu", analysis: "Analyse", edit: "En montage",
   review: "En relecture", approved: "Validée" };
@@ -99,7 +99,8 @@ async function rafraichir() {
       fiche = recu;
       afficher();
     }
-  } catch (e) { signaler(e.message); }
+    if (horsLigne) { horsLigne = false; signaler(""); }
+  } catch (e) { horsLigne = true; signaler(e.message); }
   const actif = fiche && fiche.travaux.some((t) => t.etat === "en_attente" || t.etat === "en_cours");
   clearTimeout(minuterie);
   minuterie = setTimeout(rafraichir, actif ? 1500 : 10000);

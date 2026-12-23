@@ -103,7 +103,7 @@ def commande_de_connexion(claude: str) -> str:
 
 def _env_agent() -> dict[str, str]:
     """Aucune clé Postiz ; ni CLAUDE.md ni mémoire personnelle."""
-    env = {n: v for n, v in os.environ.items() if not n.upper().startswith("POSTIZ_")}
+    env = {n: v for n, v in os.environ.items() if "POSTIZ" not in n.upper()}
     env.update(CLAUDE_CODE_DISABLE_CLAUDE_MDS="1", CLAUDE_CODE_DISABLE_AUTO_MEMORY="1")
     return env
 
@@ -114,7 +114,7 @@ def _python_mcp() -> str:
 
 def _env_mcp() -> dict[str, str]:
     env = {nom: valeur for nom, valeur in os.environ.items()
-           if nom == "PATH" or nom.startswith(("CF_", "MAKEMYCLIP_", "HYPERFRAMES_"))}
+           if nom == "PATH" or nom.startswith(("CF_", "MAKEMYCLIP_", "HYPERFRAMES_")) and "POSTIZ" not in nom.upper()}
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(Path(__file__).resolve().parent.parent),
                                                       os.environ.get("PYTHONPATH")]))
     return env
@@ -145,7 +145,7 @@ def _tuer_orphelins(pid: Optional[int], demarrage: Optional[str], sujet: str) ->
             pass
     liste = subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True).stdout
     # Seul le serveur MCP de cette demande : un éditeur ou un shell qui cite le sujet est épargné.
-    serveur_mcp = re.compile(r"(?!.* -c )(?:[^ ].*/)?python[\d.]* -m content_factory\.mcp_serveur (?:.* )?--agent "
+    serveur_mcp = re.compile(r"(?:(?:(?! [-./~]).)*/)?python[\d.]* -m content_factory\.mcp_serveur (?:.* )?--agent "
                              + re.escape(sujet) + r"(?: .*)?", re.IGNORECASE)
     for ligne in liste.splitlines():
         numero, _, commande = ligne.strip().partition(" ")
@@ -376,9 +376,19 @@ class Application:
         self._verrou_serveur.close()
 
     def _boucle(self, reveil: threading.Event, sortes: tuple[str, ...]) -> None:
+        panne = False
         while not self._arret.is_set():
             reveil.clear()
-            if not self.traiter_un(sortes):
+            try:
+                if panne:  # l'état n'a pas pu être écrit : ce fil n'a plus rien en cours
+                    self.sql(f"update travaux set etat='echec', raison=? where etat='en_cours' and sorte in "
+                             f"({','.join('?' * len(sortes))})", "Erreur interne : relancez.", *sortes)
+                    panne = False
+                fait = self.traiter_un(sortes)
+            except Exception as erreur:  # base verrouillée, disque plein : le fil survit et réessaie
+                print(f"travailleur : {type(erreur).__name__}: {erreur}", file=sys.stderr)
+                fait, panne = False, True
+            if not fait:
                 reveil.wait(2)
 
     def traiter_un(self, sortes: tuple[str, ...] = (*RENDUS, "correction")) -> bool:
@@ -1061,7 +1071,7 @@ def main(arguments: Optional[list[str]] = None) -> int:
     analyse = argparse.ArgumentParser(prog="python -m content_factory.web", description="Page locale Content Factory")
     analyse.add_argument("--racine", default=os.environ.get("CF_WEB_RACINE") or "~/.content-factory",
                          help="dossier des données (défaut : ~/.content-factory)")
-    analyse.add_argument("--port", type=int, default=int(os.environ.get("CF_WEB_PORT") or 8765))
+    analyse.add_argument("--port", type=int, default=os.environ.get("CF_WEB_PORT") or 8765)
     options = analyse.parse_args(arguments)
     try:
         app = Application(Path(options.racine), MakeMyClip(), commande_agent=os.environ.get("CF_AGENT_COMMANDE"),
@@ -1073,19 +1083,23 @@ def main(arguments: Optional[list[str]] = None) -> int:
         return 1
     if not shutil.which("ffprobe"):
         print("Attention : ffprobe est introuvable, l'envoi d'un rush échouera.", file=sys.stderr)
-    signaux = (signal.SIGTERM, signal.SIGHUP)
+    signaux = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+
+    def arreter(*_: Any) -> None:
+        for numero in signaux:  # un second signal n'interrompt pas l'arrêt de l'agent
+            signal.signal(numero, signal.SIG_IGN)
+        sys.exit(0)
+
     try:
         # Signaux posés avant les travaux : aucun agent ne démarre sans être arrêté avec le serveur.
         for numero in signaux:
-            signal.signal(numero, lambda *_: sys.exit(0))
+            signal.signal(numero, arreter)
         app.demarrer()
         print(f"Page locale : http://127.0.0.1:{serveur.server_address[1]}/  (Ctrl+C pour arrêter)", flush=True)
         serveur.serve_forever()
-    except KeyboardInterrupt:
-        pass
     finally:
-        for numero in (*signaux, signal.SIGINT):
-            signal.signal(numero, signal.SIG_IGN)  # ne pas interrompre l'arrêt de l'agent
+        for numero in signaux:
+            signal.signal(numero, signal.SIG_IGN)
         serveur.server_close()
         app.arreter()
     return 0

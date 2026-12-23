@@ -12,7 +12,9 @@ if [ -z "${CF_OUTILS:-}" ]; then
 fi
 if [ -n "${CF_OUTILS:-}" ]; then
   export CF_OUTILS
-  if [ -f "$CF_OUTILS/env.sh" ]; then set +u; . "$CF_OUTILS/env.sh"; set -u; fi
+  if [ -f "$CF_OUTILS/env.sh" ]; then
+    set +eu; . "$CF_OUTILS/env.sh" || echo "Attention : erreur dans $CF_OUTILS/env.sh." >&2; set -eu
+  fi
   if [ -z "${CF_VERROU:-}" ] && [ -x "$CF_OUTILS/verrou.sh" ]; then export CF_VERROU="$CF_OUTILS/verrou.sh"; fi
 else
   echo "Attention : CF_OUTILS non défini (MakeMyClip et modèle) ; voir docs/moteur-montage.md." >&2
@@ -22,7 +24,9 @@ if command -v mise >/dev/null 2>&1; then
   if [ -z "${CF_NODE:-}" ]; then n=$(mise where node@24 2>/dev/null) && export CF_NODE="$n/bin/node"; fi
   if [ -z "${CF_PYTHON:-}" ]; then p=$(mise where python@3.12 2>/dev/null) && CF_PYTHON="$p/bin/python3"; fi
 fi
-if [ -n "${MAKEMYCLIP_FFMPEG_PATH:-}" ]; then PATH="$(dirname "$MAKEMYCLIP_FFMPEG_PATH"):$PATH"; export PATH; fi
+case "${MAKEMYCLIP_FFMPEG_PATH:-}" in
+  */*) PATH="$(dirname "$MAKEMYCLIP_FFMPEG_PATH"):$PATH"; export PATH ;;
+esac
 command -v ffprobe >/dev/null 2>&1 || echo "Attention : ffprobe introuvable." >&2
 
 # Environnement Python avec le paquet mcp, créé s'il manque.

@@ -278,7 +278,11 @@ class _Montage:
 
     def citer(self, rangs: Sequence[int]) -> str:
         """Paroles citées dans un résumé ; un long passage garde son début et sa fin."""
-        mots = " ".join(t for t in self._textes(rangs)[0] if t).split()
+        mots: list[str] = []
+        for k, texte in enumerate(self._textes(rangs)[0]):
+            if k and rangs[k] != rangs[k - 1] + 1:  # deux passages séparés
+                mots.append("…")
+            mots += texte.split()
         if len(" ".join(mots)) > CITATION_MAX and len(mots) > 14:
             mots = [*mots[:8], "…", *mots[-5:]]
         return f"« {' '.join(mots)} »"
