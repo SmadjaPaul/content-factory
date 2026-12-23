@@ -989,7 +989,8 @@ def _zones_ecrites(document: Mapping[str, Any]) -> set[tuple[int, ...]]:
     textes = {w["id"]: w["text"] for p in document["tracks"] if p["kind"] == "subtitle"
               for c in p["cues"] for w in c["words"]}
     return {tuple(z["mots"]) for z in document["correction"]["texte"]
-            if all(i in textes for i in z["mots"]) and textes[z["mots"][0]] == z["texte"]}
+            if all(i in textes for i in z["mots"]) and textes[z["mots"][0]] == z["texte"]
+            and not any(textes[i] for i in z["mots"][1:])}
 
 
 @_sans_surprise

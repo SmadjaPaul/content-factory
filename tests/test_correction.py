@@ -515,6 +515,13 @@ class TestParPhrases(Cas):
         self.assertIn("« XX YY » entamée ou séparée", resume[0])
         self.assertNotIn("XX YY", resume[1])
 
+    def test_zone_masquee_egale_a_son_premier_mot_dite_une_seule_fois(self):
+        corrige = self.appliquer(self.document, mots_op("corriger_texte", 0, 1, texte=JEUX[0]["texte"]), mots=JEUX)
+        deplace, resume = self.appliquer_resume(corrige, mots_op("deplacer_mots", 1, 1, avant_mot=None))
+        self.assertIn("entamée ou séparée", resume[0])
+        _, resume = self.appliquer_resume(deplace, {"op": "volume", "clip_id": None, "gain_db": 2})
+        self.assertNotIn("Correction", resume[0])
+
     def test_ligne_partielle_signalee(self):
         _, resume = self.appliquer_resume(self.document, {"op": "corriger_sous_titre", "sous_titre_id": 0,
                                                           "texte": "Cela vaut pour tous."})
