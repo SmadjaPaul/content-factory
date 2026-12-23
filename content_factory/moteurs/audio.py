@@ -8,7 +8,9 @@ corrige avec l'énergie réelle du son : RMS par fenêtres de 10 ms sur du PCM
 from __future__ import annotations
 
 import array
+import difflib
 import math
+import re
 import sys
 from typing import Any, Mapping, Sequence
 
@@ -158,6 +160,119 @@ def recaler(mots: Sequence[Mapping[str, Any]], niveaux: Sequence[float]) -> list
         mot["fin_ms"] = min(mot["fin_ms"], limite)
         limite = mot["debut_ms"] = min(mot["debut_ms"], mot["fin_ms"] - PAS_MS)
     return [mot for mot in resultat if mot["debut_ms"] >= 0]
+
+
+def borner(mots: Sequence[dict[str, Any]], niveaux: Sequence[float], minimum_ms: int = 80) -> list[dict[str, Any]]:
+    """Portées d'alignement forcé → bornes de mots utilisables pour couper.
+
+    L'alignement ne date que les instants où le modèle reconnaît les lettres ;
+    chaque mot est élargi jusqu'à la pause voisine, ou jusqu'au milieu entre les
+    deux mots. Aucun mot ne dure moins de `minimum_ms` quand ses voisins
+    peuvent céder la place.
+    """
+    resultat = [dict(mot) for mot in mots]
+    if not resultat:
+        return resultat
+    duree = len(niveaux) * PAS_MS
+    creux = silences(niveaux, 60)
+    resultat[0]["debut_ms"] = max(0, resultat[0]["debut_ms"] - 60)
+    resultat[-1]["fin_ms"] = min(duree, resultat[-1]["fin_ms"] + 60)
+    for gauche, droite in zip(resultat, resultat[1:]):
+        a, b = gauche["fin_ms"], droite["debut_ms"]
+        dans = [(max(x, a), min(y, b)) for x, y in creux if min(y, b) - max(x, a) >= 60]
+        if dans:  # une pause : chacun va jusqu'à son bord
+            fin, debut = min(dans[0][0], a + 150), max(dans[-1][1], b - 150)
+        elif b - a > 300:  # de la parole non transcrite : elle n'est à personne
+            fin, debut = a + 60, b - 60
+        else:  # les attaques précèdent leur reconnaissance : frontière un peu avant le milieu
+            fin = debut = max(a, (a + b) // 2 - 20)
+        gauche["fin_ms"], droite["debut_ms"] = fin, max(fin, debut)
+    for mot in resultat:
+        mot["debut_ms"], mot["fin_ms"] = (min(duree, max(0, round(mot[c] / PAS_MS) * PAS_MS))
+                                          for c in ("debut_ms", "fin_ms"))
+    precedente = 0  # monotone, et une durée vraisemblable prise sur le voisin de droite
+    for rang, mot in enumerate(resultat):
+        mot["debut_ms"] = max(mot["debut_ms"], precedente)
+        suivant = resultat[rang + 1] if rang + 1 < len(resultat) else None
+        limite = duree if suivant is None else max(suivant["debut_ms"], suivant["fin_ms"] - minimum_ms)
+        mot["fin_ms"] = max(mot["fin_ms"], min(mot["debut_ms"] + minimum_ms, limite), mot["debut_ms"] + PAS_MS)
+        precedente = mot["fin_ms"]
+    for mot, avant in zip(reversed(resultat), [*reversed(resultat[:-1]), None]):
+        manque = minimum_ms - (mot["fin_ms"] - mot["debut_ms"])
+        libre = mot["debut_ms"] - (avant["debut_ms"] + minimum_ms) if avant else mot["debut_ms"]
+        if manque > 0 and libre > 0:  # sinon on prend sur le voisin de gauche
+            mot["debut_ms"] -= min(manque, libre)
+            if avant:
+                avant["fin_ms"] = min(avant["fin_ms"], mot["debut_ms"])
+    limite = duree
+    for mot in reversed(resultat):
+        mot["fin_ms"] = min(mot["fin_ms"], limite)
+        limite = mot["debut_ms"] = min(mot["debut_ms"], mot["fin_ms"] - PAS_MS)
+    return [mot for mot in resultat if mot["debut_ms"] >= 0]
+
+
+def zones_suspectes(mots: Sequence[dict[str, Any]], niveaux: Sequence[float]) -> list[tuple[int, int]]:
+    """Passages où la transcription a probablement avalé des paroles.
+
+    Un mot étiré bien au-delà de ce que ses lettres demandent, ou plus d'une
+    seconde de voix sans mot : Whisper n'écrit souvent qu'une fois une répétition.
+    """
+    creux = silences(niveaux, 100)
+    zones = [(m["debut_ms"], m["fin_ms"]) for m in mots
+             if m["fin_ms"] - m["debut_ms"] > max(800, 150 * len(m["texte"]) + 300)]
+    for a, b in zip((m["fin_ms"] for m in mots), (m["debut_ms"] for m in mots[1:])):
+        if b - a - sum(max(0, min(y, b) - max(x, a)) for x, y in creux) >= 1000:
+            zones.append((a, b))
+    return sorted(zones)
+
+
+def mots_avales(connus: Sequence[str], ecoutes: Sequence[tuple[int, Sequence[str]]]) -> dict[int, list[str]]:
+    """Paroles qu'une seconde écoute a entendues et que la première a avalées.
+
+    `ecoutes` : la même zone réécoutée par des fenêtres différentes, chacune avec le
+    rang dans `connus` du premier mot qu'elle couvre. Retourne
+    ``{position dans connus: mots à y insérer}``. Un ajout n'est retenu que s'il
+    répète les mots voisins, ou si deux fenêtres l'entendent à la même place.
+    """
+    a = [_cle(m) for m in connus]
+    retenus: dict[int, list[str]] = {}
+    vus: dict[tuple[int, tuple[str, ...]], int] = {}
+    for depart, ecoute in ecoutes:
+        b = [_cle(m) for m in ecoute]
+        for nature, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a[depart:], b, autojunk=False).get_opcodes():
+            i1, i2, n = i1 + depart, i2 + depart, j2 - j1
+            if nature == "equal" or not n or j2 == len(b):  # le dernier mot peut être tronqué
+                continue
+            if nature == "insert" and j1 and b[j1:j2] in (a[max(0, i1 - n):i1], a[i1:i1 + n]):
+                retenus.setdefault(i1, list(ecoute[j1:j2]))
+            elif not j1 and n >= 2 and (reprise := next(
+                    (m for m in range(n, 9) if i2 + m <= len(a) and a[i2 + m - n:i2 + m] == b[:j2]), 0)):
+                # La fenêtre commence au milieu de la première occurrence : on reprend la phrase entière.
+                retenus.setdefault(i2, list(connus[i2:i2 + reprise]))
+            elif nature == "insert" and n >= 3:
+                cle = (i1, tuple(b[j1:j2]))
+                vus[cle] = vus.get(cle, 0) + 1
+                if vus[cle] == 2:
+                    retenus.setdefault(i1, list(ecoute[j1:j2]))
+    return retenus
+
+
+def reprise_dans_portee(avant: Sequence[str], portee: Sequence[str], entendu: Sequence[str]) -> list[str]:
+    """Reprise cachée sous un mot étiré : la portée seule, réécoutée, donne « X W ».
+
+    `portee` (W) sont les mots que l'alignement place là, `avant` ceux qui précèdent.
+    Retourne X s'il répète les mots juste avant : il a donc été dit deux fois.
+    """
+    h, w = [_cle(m) for m in entendu], [_cle(m) for m in portee]
+    for fin in range(len(h), len(w) - 1, -1):  # la fenêtre peut déborder après W
+        n = fin - len(w)
+        if w and n >= 2 and h[fin - len(w):fin] == w and h[:n] == [_cle(m) for m in avant[-n:]]:
+            return list(entendu[:n])
+    return []
+
+
+def _cle(mot: str) -> str:
+    return re.sub(r"\W", "", mot.lower())
 
 
 def parole_non_transcrite(mots: Sequence[Mapping[str, Any]], niveaux: Sequence[float],
