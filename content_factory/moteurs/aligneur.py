@@ -9,6 +9,7 @@ trouve pas garde sa date Whisper ; un mot peu sûr est marqué ``douteux`` pour
 
 from __future__ import annotations
 
+import bisect
 import json
 from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple, Optional, Protocol, Sequence
@@ -56,26 +57,66 @@ class FuseAlign:
         return places
 
 
-def appliquer(mots: Sequence[Mapping[str, Any]], places: Sequence[Placement],
-              duree_ms: int) -> list[dict[str, Any]]:
-    """Nouvelles dates, au pas de 10 ms, sans chevauchement ; les mots restent dans l'ordre."""
+def appliquer(mots: Sequence[Mapping[str, Any]], places: Sequence[Placement], duree_ms: int,
+              silences: Sequence[tuple[int, int]] = ()) -> list[dict[str, Any]]:
+    """Nouvelles dates au pas de 10 ms : mots dans l'ordre, sans chevauchement, dans le son.
+
+    Un mot non placé, ou placé hors de l'ordre des autres, garde sa date Whisper
+    ramenée entre ses voisins sûrs : il n'entraîne pas ceux-ci. Il est ``douteux``,
+    comme un mot de faible présence ou dont le milieu tombe dans un silence.
+    """
     pas = audio.PAS_MS
-    dates: list[dict[str, Any]] = []
-    for mot, place in zip(mots, places, strict=True):
-        nouveau = dict(mot)
-        if place.intervalle is not None:
-            debut, fin = (round(t * 1000 / pas) * pas for t in place.intervalle)
-            nouveau.update(debut_ms=debut, fin_ms=fin)
-        if place.intervalle is None or not place.presence >= PRESENCE_MIN:
-            nouveau["douteux"] = True
-        nouveau["debut_ms"] = max(0, min(nouveau["debut_ms"], duree_ms - pas))
-        nouveau["fin_ms"] = max(nouveau["debut_ms"] + pas, min(nouveau["fin_ms"], duree_ms))
-        dates.append(nouveau)
+    total = duree_ms // pas
+    if len(mots) != len(places) or len(mots) > total:
+        raise ErreurMoteur(f"alignement impossible : {len(places)} placements, {len(mots)} mots, {duree_ms} ms")
+    dates = [None if p.intervalle is None else [round(t * 1000 / pas) for t in p.intervalle] for p in places]
+    surs = _en_ordre([None if d is None else d[0] + d[1] for d in dates])
+    bornes, limite = [], total  # début du prochain mot sûr
+    for i in reversed(range(len(mots))):
+        bornes.append(limite)
+        if i in surs:
+            limite = dates[i][0]
+    fin_sure = 0
+    for i, (mot, limite) in enumerate(zip(mots, reversed(bornes))):
+        if i in surs:
+            fin_sure = dates[i][1]
+        else:
+            dates[i] = [max(fin_sure, min(round(mot[c] / pas), limite)) for c in ("debut_ms", "fin_ms")]
+    for i, date in enumerate(dates):  # au moins un pas, dans le son
+        debut = max(0, min(date[0], total - 1))
+        dates[i] = [debut, max(debut + 1, min(date[1], total))]
     for avant, apres in zip(dates, dates[1:]):
-        if avant["fin_ms"] > apres["debut_ms"]:  # la frontière commune est au milieu
-            milieu = (avant["fin_ms"] + apres["debut_ms"]) // (2 * pas) * pas
-            frontiere = min(max(avant["debut_ms"] + pas, milieu), duree_ms - pas)
-            avant["fin_ms"] = max(frontiere, avant["debut_ms"] + pas)
-            apres["debut_ms"] = frontiere
-            apres["fin_ms"] = max(apres["fin_ms"], frontiere + pas)
-    return dates
+        if avant[1] > apres[0]:  # la frontière commune est au milieu
+            frontiere = max(avant[0] + 1, (avant[1] + apres[0]) // 2)
+            avant[1] = apres[0] = frontiere
+            apres[1] = max(apres[1], frontiere + 1)
+    limite = total
+    for date in reversed(dates):  # ce qui déborde à la fin est repoussé vers l'avant
+        date[1] = min(date[1], limite)
+        date[0] = limite = min(date[0], date[1] - 1)
+    rendu = []
+    for i, (mot, place, (debut, fin)) in enumerate(zip(mots, places, dates)):
+        nouveau = {**mot, "debut_ms": debut * pas, "fin_ms": fin * pas}
+        milieu = (nouveau["debut_ms"] + nouveau["fin_ms"]) / 2
+        if i not in surs or not place.presence >= PRESENCE_MIN or any(a < milieu < b for a, b in silences):
+            nouveau["douteux"] = True
+        rendu.append(nouveau)
+    return rendu
+
+
+def _en_ordre(milieux: Sequence[Optional[int]]) -> set[int]:
+    """Rangs de la plus longue suite de milieux croissants (les `None` sont ignorés)."""
+    cles: list[int] = []  # plus petit dernier milieu de chaque longueur
+    rangs: list[int] = []
+    precedent: dict[int, Optional[int]] = {}
+    for i, milieu in enumerate(milieux):
+        if milieu is None:
+            continue
+        n = bisect.bisect_right(cles, milieu)
+        precedent[i] = rangs[n - 1] if n else None
+        cles[n:n + 1], rangs[n:n + 1] = [milieu], [i]
+    suite, i = set(), rangs[-1] if rangs else None
+    while i is not None:
+        suite.add(i)
+        i = precedent[i]
+    return suite

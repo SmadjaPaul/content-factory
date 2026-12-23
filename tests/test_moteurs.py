@@ -428,6 +428,54 @@ sys.exit({code})
         self.assertTrue(all(0 <= m["debut_ms"] < m["fin_ms"] for m in mots))
         self.assertLess(mots[-1]["debut_ms"], 1500)
 
+    def mots(self, *dates):
+        return [{"texte": f"m{i}", "debut_ms": a, "fin_ms": b} for i, (a, b) in enumerate(dates)]
+
+    def valides(self, mots, duree_ms):
+        fin = 0
+        for mot in mots:
+            self.assertTrue(fin <= mot["debut_ms"] < mot["fin_ms"] <= duree_ms, (fin, mot))
+            fin = mot["fin_ms"]
+
+    def test_une_date_aberrante_n_entraine_pas_les_voisins(self):
+        mots = self.mots((0, 400), (400, 800), (800, 1200), (1200, 1600), (1600, 2000))
+        justes = [(0.0, 0.4), (0.4, 0.8), (0.8, 1.2), (1.2, 1.6), (1.6, 2.0)]
+        for aberrant in ((9.0, 9.2), (0.0, 0.1), (0.8, 9.0)):
+            with self.subTest(aberrant):
+                places = [Placement(aberrant if i == 2 else d, 1.0) for i, d in enumerate(justes)]
+                rendu = appliquer(mots, places, 10_000)
+                self.assertEqual([(m["debut_ms"], m["fin_ms"]) for m in mots],
+                                 [(m["debut_ms"], m["fin_ms"]) for m in rendu])
+                self.assertEqual([2], [i for i, m in enumerate(rendu) if m.get("douteux")])
+
+    def test_fin_de_fichier_sans_chevauchement(self):
+        rendu = appliquer(self.mots((0, 100), (100, 200)),
+                          [Placement((1.995, 2.0), 1.0), Placement((1.0, 1.2), 1.0)], 2000)
+        self.valides(rendu, 2000)
+        hasard = random.Random(0)
+        for _ in range(500):
+            n = hasard.randint(1, 30)
+            places = []
+            for _ in range(n):
+                a = hasard.uniform(-0.1, 2.5)
+                places.append(Placement(None if hasard.random() < 0.1 else (a, a + hasard.uniform(-0.05, 0.8)), 1.0))
+            departs = sorted(hasard.randrange(0, 1990, 10) for _ in range(n))
+            rendu = appliquer(self.mots(*((a, a + 10) for a in departs)), places, 2000)
+            self.assertEqual(len(rendu), n)
+            self.valides(rendu, 2000)
+
+    def test_un_mot_au_milieu_d_un_silence_est_douteux(self):
+        rendu = appliquer(self.mots((0, 400), (400, 800)),
+                          [Placement((0.0, 0.4), 1.0), Placement((0.5, 0.7), 1.0)], 1000, [(450, 900)])
+        self.assertEqual([False, True], [m.get("douteux", False) for m in rendu])
+
+    def test_datage_dit_d_ou_viennent_les_dates(self):
+        moteur = MakeMyClip({})
+        with self.assertNoLogs("content_factory.moteurs.makemyclip"):
+            moteur._aligner(bytes(64000), self.MOTS, Path("inutile"))
+        self.assertEqual("whisper", moteur.datage["dates"])
+        self.assertIn("aucun aligneur", moteur.datage["raison"])
+
 
 class Son(unittest.TestCase):
     #: silence 1 s, voix 1 s, silence 1 s, voix 1 s, silence 1 s

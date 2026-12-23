@@ -23,7 +23,7 @@ import unicodedata
 import wave
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Optional
+from typing import Any, Iterator, Mapping, Optional, Sequence
 
 from ..correction import GAIN_MAX_DB, GAIN_MIN_DB
 from ..edit import assert_valid_edit_document
@@ -96,6 +96,8 @@ class MakeMyClip:
     def __init__(self, environnement: Optional[Mapping[str, str]] = None, *, delai_s: float = 3600) -> None:
         self.env = dict(os.environ if environnement is None else environnement)
         self.delai_s = delai_s
+        #: Origine des dates de la dernière transcription : ``{"dates", "raison"?}``.
+        self.datage: dict[str, str] = {"dates": "whisper"}
 
     # --- Outils ------------------------------------------------------------
 
@@ -184,6 +186,7 @@ class MakeMyClip:
         pcm = self._pcm(media, "-", "-f", "s16le")
         niveaux = audio.energies(pcm)
         morceaux = audio.troncons(niveaux)
+        self.datage = {"dates": "whisper"}
         if not morceaux:
             return []
         par_ms = audio.FREQUENCE // 1000 * 2  # octets
@@ -206,7 +209,7 @@ class MakeMyClip:
                     depart = min(debut + mot["debut_ms"], fin - audio.PAS_MS)
                     mots.append({"texte": mot["texte"], "debut_ms": depart,
                                  "fin_ms": max(depart + audio.PAS_MS, min(debut + mot["fin_ms"], fin))})
-        mots = self._aligner(pcm, audio.recaler(mots, niveaux), dossier)
+        mots = self._aligner(pcm, audio.recaler(mots, niveaux), dossier, niveaux)
         return [{"id": i, "source_id": source_id, **mot} for i, mot in enumerate(mots, premier_id)]
 
     def _aligneur(self) -> Optional[Aligneur]:
@@ -216,13 +219,16 @@ class MakeMyClip:
         return FuseAlign(self._outil("CF_FUSEALIGN", "fusealign-cli"), self._fichier("CF_FUSEALIGN_MODELE"),
                          self._lancer)
 
-    def _aligner(self, pcm: bytes, mots: list[dict[str, Any]], dossier: Path) -> list[dict[str, Any]]:
-        """Dates revues par l'aligneur ; en cas d'échec, les dates Whisper, et on le journalise."""
+    def _aligner(self, pcm: bytes, mots: list[dict[str, Any]], dossier: Path,
+                 niveaux: Sequence[float] = ()) -> list[dict[str, Any]]:
+        """Dates revues par l'aligneur, sinon dates Whisper ; `datage` dit lesquelles et pourquoi."""
+        self.datage = {"dates": "whisper"}
         if not mots:
             return mots
         try:
             aligneur = self._aligneur()
             if aligneur is None:
+                self.datage["raison"] = "aucun aligneur configuré (CF_FUSEALIGN, CF_FUSEALIGN_MODELE)"
                 return mots
             with self._jetable(dossier, "alignement-") as travail:
                 son = travail / "source.wav"
@@ -230,10 +236,15 @@ class MakeMyClip:
                     fichier.setparams((1, 2, audio.FREQUENCE, 0, "NONE", ""))
                     fichier.writeframes(pcm)
                 places = aligneur.placer(son, mots, travail)
-            return appliquer(mots, places, len(pcm) // 2 * 1000 // audio.FREQUENCE)
+            silences = audio.silences(niveaux, 200) if niveaux else []
+            dates = appliquer(mots, places, len(pcm) // 2 * 1000 // audio.FREQUENCE, silences)
         except (DependencyMissing, ErreurMoteur) as echec:
             _journal.warning("alignement impossible, dates Whisper conservées : %s", echec)
+            self.datage["raison"] = ("aligneur introuvable (CF_FUSEALIGN, CF_FUSEALIGN_MODELE)"
+                                     if isinstance(echec, DependencyMissing) else "l'alignement a échoué")
             return mots
+        self.datage = {"dates": "fusealign"}
+        return dates
 
     # --- Rendu -------------------------------------------------------------
 

@@ -1,0 +1,38 @@
+diff --git a/ggml/src/resample.cpp b/ggml/src/resample.cpp
+index 4269db8..5db4b6d 100644
+--- a/ggml/src/resample.cpp
++++ b/ggml/src/resample.cpp
+@@ -19,11 +19,13 @@ constexpr double ROLLOFF = 0.99;
+ constexpr double PI = 3.141592653589793;
+ 
+ int worker_count() {
+-    cpu_set_t set;
+     int n = 0;
++#ifdef __linux__
++    cpu_set_t set;
+     if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+         n = CPU_COUNT(&set);
+     }
++#endif
+     if (n <= 0) {
+         n = static_cast<int>(std::thread::hardware_concurrency());
+     }
+diff --git a/ggml/src/vad.cpp b/ggml/src/vad.cpp
+index 039f563..13262cb 100644
+--- a/ggml/src/vad.cpp
++++ b/ggml/src/vad.cpp
+@@ -56,11 +56,13 @@ constexpr size_t IC_BLOCK = 16;        // oneDNN's input-channel block
+ constexpr size_t BLOCK_FRAMES = 2048;  // frames per front-end pass; bounds memory, does not change results
+ 
+ int worker_count() {
+-    cpu_set_t set;
+     int n = 0;
++#ifdef __linux__
++    cpu_set_t set;
+     if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+         n = CPU_COUNT(&set);
+     }
++#endif
+     if (n <= 0) {
+         n = static_cast<int>(std::thread::hardware_concurrency());
+     }

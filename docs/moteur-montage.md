@@ -55,16 +55,36 @@ Mesure (M1, 10 plans, 19,6 s, 1920×1080) : temps d’export sous le verrou 18,0
 ## Dates des mots (option)
 
 Les dates de Whisper sont grossières. Si `CF_FUSEALIGN` et `CF_FUSEALIGN_MODELE` sont définis, `transcrire`
-replace les mêmes mots dans le son avec FuseAlign multilingue v2 (Apache-2.0,
-[code](https://github.com/Zyphra/fusealign-multilingual),
-[modèle q8_0](https://huggingface.co/Zyphra/zyphra-fusealign-v2), 515 Mo). Sans ces variables, rien ne change ;
-si l'outil manque ou échoue, les dates Whisper sont gardées et un avertissement est journalisé.
-Un mot non placé (il garde sa date Whisper) ou de présence < 0,5 porte `douteux: true` : `lire_montage`
-le signale (`duree_suspecte`), comme les mots trop courts. Les mots oubliés par Whisper restent absents.
-Une transcription déjà enregistrée n'est pas recalculée.
+replace les mêmes mots dans le son avec FuseAlign multilingue v2. Sans ces variables, rien ne change ;
+si l'outil manque ou échoue, les dates Whisper sont gardées et un avertissement est journalisé. `monter` et
+`lire_montage` disent dans `datation` quelles dates ont servi (`fusealign` ou `whisper`) et, pour Whisper,
+pourquoi. Une transcription en repli n'est pas gardée : elle est refaite au prochain montage neuf du média
+dans la même production (`monter` après un échec). Un montage déjà créé garde ses dates.
 
-Compilation sur macOS : commit `3f11097`, `sched_getaffinity` entouré de `#ifdef __linux__` (`vad.cpp`,
-`resample.cpp`), puis `cmake -S ggml -DGGML_OPENMP=OFF -DGGML_METAL=OFF -DBUILD_SHARED_LIBS=OFF`.
+Un mot porte `douteux: true`, et `lire_montage` le signale (`duree_suspecte`), s'il n'est pas placé ou
+l'est hors de l'ordre des autres (il garde alors sa date Whisper, ramenée entre ses voisins), si sa présence
+est inférieure à 0,5 ou si son milieu tombe dans un silence mesuré. Les mots oubliés par Whisper restent absents.
+
+Provenance. Code : <https://github.com/Zyphra/fusealign-multilingual> (Apache-2.0), commit
+`3f11097be1323b0432020c754d148212dd9ed2d7`, ggml v0.27.0 (`a05c9922`, MIT). Modèle :
+<https://huggingface.co/Zyphra/zyphra-fusealign-v2>, révision `4aec425eaa73a71c431a468bb347fee474509691`,
+`fusealign-multilingual-v2-q8_0.gguf`, 514 803 776 o, SHA-256
+`e2d85e12ba8169e48b376f03740201f3cf35b52bd1f8106539a21b73e1faa2b2`. Zyphra annonce ce modèle sous
+Apache-2.0 ; il a été affiné sur le corpus néerlandais IFA, distribué sous GPL (aucune donnée IFA n'est
+dans le dépôt ni dans le GGUF, selon Zyphra).
+
+Compilation sur macOS (le correctif garde `sched_getaffinity` pour Linux), `$DEPOT` étant ce dépôt :
+
+```sh
+git clone https://github.com/Zyphra/fusealign-multilingual && cd fusealign-multilingual
+git checkout 3f11097be1323b0432020c754d148212dd9ed2d7
+git submodule update --init ggml/ggml
+git apply "$DEPOT/docs/patches/fusealign-macos.patch"
+cmake -B build -S ggml -DGGML_OPENMP=OFF -DGGML_METAL=OFF -DGGML_CCACHE=OFF -DBUILD_SHARED_LIBS=OFF
+cmake --build build -j4 --target fusealign-cli
+curl -fLO https://huggingface.co/Zyphra/zyphra-fusealign-v2/resolve/4aec425eaa73a71c431a468bb347fee474509691/fusealign-multilingual-v2-q8_0.gguf
+shasum -a 256 fusealign-multilingual-v2-q8_0.gguf
+```
 
 Mesures (M1, CPU, 4 fils). Recoupe : le mot est ôté du son, et Whisper dit s'il s'entend encore
 (30 passages à mots très courts, 30 mots ordinaires en témoins ; aucune écoute humaine).
