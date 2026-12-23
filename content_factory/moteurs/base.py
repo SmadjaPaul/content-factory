@@ -17,7 +17,8 @@ class ErreurMoteur(ContentFactoryError):
 
 
 class Moteur(Protocol):
-    def transcrire(self, media: Path, dossier: Path, *, source_id: str = "src-1") -> list[dict[str, Any]]:
+    def transcrire(self, media: Path, dossier: Path, *, source_id: str = "src-1",
+                   premier_id: int = 0) -> list[dict[str, Any]]:
         """Mots ``{"id", "source_id", "texte", "debut_ms", "fin_ms"}``, triés, sans chevauchement."""
 
     def pauses(self, media: Path) -> list[dict[str, int]]:

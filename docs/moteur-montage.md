@@ -17,17 +17,30 @@
 | `MAKEMYCLIP_WHISPER_MODEL` | modèle ggml | `$CF_OUTILS/modeles/ggml-large-v3-turbo-q5_0.bin` |
 | `CF_VERROU` | script qui sérialise transcriptions et exports | aucun |
 
+Le délai (`delai_s`) de chaque sous-processus **comprend l'attente de `CF_VERROU`**.
+SIGTERM arrête le groupe lancé seulement depuis le fil principal, sans autre gestionnaire ;
+dans un serveur à plusieurs fils, l'arrêt est à gérer par l'appelant.
+
 ## Comment ça marche
 
-- `transcrire` : PCM 16 kHz, morceaux de 15 à 28 s coupés dans les pauses, un seul processus
+- `transcrire` : PCM 16 kHz, morceaux d’au plus 28 s coupés dans les pauses (de préférence après 15 s), un seul processus
   Whisper, puis recalage de chaque mot sur l'énergie du son (fenêtres de 10 ms).
 - `pauses` : silences d'au moins 200 ms. `parole_non_transcrite` : son audible sans mot
   (hésitation, mot oublié), à ne pas couper comme une pause.
 - `rendre` : écrit `composition.json` dans un dossier jetable (MakeMyClip ne fait
   qu'enregistrer les médias et exporter). Empreinte SHA-256 de chaque source vérifiée.
-  Sous-titres : une ligne par clip texte, temps exacts, 3 lignes au plus, corps réduit si
-  nécessaire. `subtitles.burn_in: false` : aucun texte gravé. Loudness : -14 LUFS par défaut.
+  Sous-titres : une ligne par clip texte, temps exacts, corps réduit puis lignes ajoutées si
+  le texte est long ; un mot trop large est coupé. `subtitles.burn_in: false` : aucun texte gravé. Loudness : -14 LUFS par défaut.
   Cadrage par plan : `correction.cadrage[clip_id] = {x, y}` (recadrage `cover` seulement).
+
+Au-delà de 6 plans (ou 60 s), `rendre` exporte par lots : MakeMyClip réencode tout le montage
+à chaque plan, ce qui coûte en temps et en disque le carré du nombre de plans. ffmpeg assemble
+les lots : image copiée, son réuni en PCM, volume normalisé et encodé une seule fois. L'espace
+libre est vérifié avant de commencer.
+
+Mesure (M1, 10 plans, 19,6 s, 1920×1080) : temps d’export sous le verrou 18,0 s d’un seul tenant,
+13,5 s par lots ; pic disque 261 Mo contre 126 Mo. Mêmes 490 images et 940 800 échantillons,
+−14,2 LUFS des deux côtés, aucun décalage de son à chaque début de plan.
 
 ## Matrice
 
