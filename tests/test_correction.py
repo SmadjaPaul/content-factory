@@ -99,15 +99,18 @@ class Cas(unittest.TestCase):
                     autre = mots[i - 1 if debut else i + 1]
                     bas, haut = (autre["fin_ms"], mot["debut_ms"]) if debut else (mot["fin_ms"], autre["debut_ms"])
                     self.assertGreater(-(-bas // pas) * pas, haut // pas * pas, f"bord {bord} dans {mot}")
-                    self.assertLessEqual(min(bord - mot["debut_ms"], mot["fin_ms"] - bord), pas // 2)
+                    self.assertLess(min(bord - mot["debut_ms"], mot["fin_ms"] - bord), pas)
         self.assertEqual(depart, document["duration_ms"])
+        montes = set(visibles(document, mots))
+        lecture = [i for plan in lire_montage(document, mots)["plans"] for i in plan["mots"]]
+        self.assertEqual(montes, set(lecture))
         self.assertEqual([s["id"] for s in piste(document, "audio")["clips"]],
                          [e["clip_id"] for e in document["audio"]["mix"]])
         cues = piste(document, "subtitle")["cues"]
         if document["subtitles"]["burn_in"]:
             vus = [w["id"] for c in cues for w in c["words"]]
             self.assertCountEqual(set(vus), vus)
-            self.assertEqual(set(visibles(document, mots)), set(vus), "parole visible sans sous-titre")
+            self.assertEqual(lecture, vus, "sous-titres hors de l'ordre de lecture, ou parole sans sous-titre")
             self.assertTrue(all(c["text"].strip() for c in cues))
         else:
             self.assertEqual([], cues)
@@ -393,6 +396,103 @@ class TestRelecture(Cas):
         self.appliquer(self.document, {"op": "corriger_sous_titre", "sous_titre_id": 0, "texte": "a" * 200})
 
 
+# « les Jeux palais | américains. » : le nom est à cheval sur deux lignes.
+JEUX = transcription([(1000, "Pas pour ces Jeux-ci, les Jeux palais américains."),
+                      (6000, "Merci beaucoup à vous.")])
+
+
+class TestParPhrases(Cas):
+    def setUp(self):
+        self.document = montage(JEUX)
+
+    def appliquer_resume(self, document, *operations, mots=JEUX):
+        nouveau, resume = appliquer(document, mots, list(operations))
+        self.invariants(nouveau, mots)
+        return nouveau, resume
+
+    def test_corriger_a_cheval_sur_deux_lignes(self):
+        self.assertEqual("américains.", textes(self.document)[1])
+        operation = {"op": "corriger_texte", "premier_mot": 5, "dernier_mot": 7, "texte": "Jeux panaméricains."}
+        nouveau, _ = self.appliquer_resume(self.document, operation)
+        self.assertEqual("Pas pour ces Jeux-ci, les Jeux panaméricains.", " ".join(textes(nouveau)[:-1]))
+        self.assertTrue(all(len(t) <= 42 for t in textes(nouveau)))
+        self.assertEqual(textes(self.document)[-1], textes(nouveau)[-1])
+        coupe, resume = self.appliquer_resume(nouveau, {"op": "supprimer_mots", "premier_mot": 7, "dernier_mot": 7})
+        self.assertIn("palais", " ".join(textes(coupe)))
+        self.assertIn("entamée", resume[0])
+        rendu, _ = self.appliquer_resume(coupe, {"op": "retablir_mots", "premier_mot": 7, "dernier_mot": 7})
+        self.assertEqual(textes(nouveau), textes(rendu))
+        deplace, _ = self.appliquer_resume(nouveau, {"op": "deplacer_mots", "premier_mot": 8, "dernier_mot": 11,
+                                                     "avant_mot": 0})
+        self.assertEqual(textes(nouveau)[-1:] + textes(nouveau)[:-1], textes(deplace))
+
+    def test_une_zone_deja_corrigee_se_corrige_en_entier(self):
+        nouveau = self.appliquer(self.document, {"op": "corriger_texte", "premier_mot": 6, "dernier_mot": 7,
+                                                 "texte": "panaméricains."}, mots=JEUX)
+        self.refuse(nouveau, {"op": "corriger_texte", "premier_mot": 7, "dernier_mot": 8, "texte": "x"},
+                    mots=JEUX, motif="toute cette zone")
+        rendu = self.appliquer(nouveau, {"op": "corriger_texte", "premier_mot": 6, "dernier_mot": 7,
+                                         "texte": "palais américains."}, mots=JEUX)
+        self.assertEqual(textes(self.document), textes(rendu))
+
+    def test_ligne_partielle_signalee(self):
+        _, resume = self.appliquer_resume(self.document, {"op": "corriger_sous_titre", "sous_titre_id": 0,
+                                                          "texte": "Pas pour les jeux."})
+        self.assertIn("corriger_texte", resume[0])
+        _, resume = self.appliquer_resume(self.document, {"op": "corriger_sous_titre", "sous_titre_id": 8,
+                                                          "texte": "Merci à vous."})
+        self.assertNotIn("Attention", resume[0])
+
+    def test_scinder_sans_changement_audible_et_sans_refusion(self):
+        scinde, resume = self.appliquer_resume(self.document, {"op": "scinder_plan", "avant_mot": 9})
+        self.assertIn("Plans créés : plan-3", resume[0])
+        self.assertEqual(TestAleatoire.sons(self.document), TestAleatoire.sons(scinde))
+        self.assertEqual(textes(self.document), textes(scinde))
+        for premier, dernier in ((9, 9), (8, 8), (8, 10)):
+            coupe, _ = self.appliquer_resume(scinde, {"op": "supprimer_mots", "premier_mot": premier,
+                                                      "dernier_mot": dernier})
+            rendu, _ = self.appliquer_resume(coupe, {"op": "retablir_mots", "premier_mot": premier,
+                                                     "dernier_mot": dernier})
+            self.assertEqual([b[1:] for b in bornes(scinde)], [b[1:] for b in bornes(rendu)])
+        self.refuse(scinde, {"op": "scinder_plan", "avant_mot": 9}, mots=JEUX, motif="commence déjà")
+        self.appliquer(scinde, {"op": "cadrer", "clip_id": "plan-3", "x": 0, "y": 0.5}, mots=JEUX)
+
+    def test_deplacer_des_mots(self):
+        nouveau, resume = self.appliquer_resume(self.document, {"op": "deplacer_mots", "premier_mot": 10,
+                                                                "dernier_mot": 11, "avant_mot": 8})
+        phrases = lire_montage(nouveau, JEUX)["phrases"]
+        self.assertEqual(["à vous.", "Merci beaucoup"], [p["texte"] for p in phrases[-2:]])
+        self.assertIn("Plans créés", resume[0])
+        for operation, motif in (
+            ({"op": "deplacer_mots", "premier_mot": 1, "dernier_mot": 2, "avant_mot": 2}, "hors du passage"),
+            ({"op": "deplacer_mots", "premier_mot": 1, "dernier_mot": 2, "avant_mot": 3}, "déjà à cette place"),
+        ):
+            self.refuse(self.document, operation, mots=JEUX, motif=motif)
+        self.refuse(nouveau, {"op": "corriger_texte", "premier_mot": 9, "dernier_mot": 10, "texte": "x"},
+                    mots=JEUX, motif="ne se suivent pas")
+
+    def test_lire_par_phrases(self):
+        mots = copy.deepcopy(JEUX)
+        mots[9]["fin_ms"] = mots[9]["debut_ms"] + 60
+        lu = lire_montage(montage(mots), mots)
+        self.assertEqual([list(range(8)), [8, 9, 10, 11]], [p["mots"] for p in lu["phrases"]])
+        self.assertEqual([0, 7], lu["phrases"][0]["sous_titres"])
+        self.assertEqual(["plan-2"], lu["phrases"][1]["plans"])
+        self.assertEqual([9], lu["phrases"][1]["mots_suspects"])
+        self.assertTrue(lu["mots"][9]["duree_suspecte"])
+
+    def test_pas_de_creux_le_mot_conserve_reste_entier(self):
+        mots = [{"id": i, "source_id": "cam", "texte": t, "debut_ms": a, "fin_ms": b}
+                for i, (t, a, b) in enumerate((("un", 1010, 1405), ("deux", 1405, 1815), ("trois", 1815, 2230)))]
+        nouveau, resume = self.appliquer_resume(montage(mots), {"op": "supprimer_mots", "premier_mot": 1,
+                                                                "dernier_mot": 1}, mots=mots)
+        (_, _, sortie), (_, entree, _) = bornes(nouveau)
+        self.assertGreaterEqual(sortie, 1405)
+        self.assertLessEqual(entree, 1815)
+        self.assertIn("Pas de creux", resume[0])
+        self.assertIn("mot retiré", resume[0])
+
+
 class TestDepot(unittest.TestCase):
     def test_chaque_document_se_depose_en_version(self):
         bus = test_commandes.TestCommandes()
@@ -422,7 +522,7 @@ class TestAleatoire(Cas):
             self.invariants(document, mots)
             faites = dict.fromkeys(
                 (o["properties"]["op"]["enum"][0] for o in schema["properties"]["operations"]["items"]["oneOf"]), 0)
-            for _ in range(600):
+            for _ in range(700):
                 lu = lire_montage(document, mots)
                 plan = hasard.choice(lu["plans"])["id"]
                 i = hasard.randrange(80)
@@ -442,6 +542,11 @@ class TestAleatoire(Cas):
                     "activer_sous_titres": {"actif": hasard.random() < 0.8},
                     "volume": {"clip_id": hasard.choice([plan, None]), "gain_db": hasard.randint(-20, 6)},
                     "cadrer": {"clip_id": hasard.choice([plan, None]), "x": hasard.choice([0, 0.5, 1]), "y": 0.5},
+                    "corriger_texte": {"premier_mot": i * 2, "dernier_mot": j * 2,
+                                       "texte": " ".join(["sic"] * hasard.randint(1, 6))},
+                    "scinder_plan": {"avant_mot": i * 2},
+                    "deplacer_mots": {"premier_mot": i * 2, "dernier_mot": j * 2,
+                                      "avant_mot": hasard.choice([None, hasard.randrange(80) * 2])},
                 }[nom]
                 original = copy.deepcopy(document)
                 try:
@@ -457,6 +562,17 @@ class TestAleatoire(Cas):
             self.assertTrue(all(faites.values()), faites)
             self.assertGreater(sum(faites.values()), 250, faites)
 
+    @staticmethod
+    def sons(document):
+        """Plages de source montées, les plans jointifs réunis."""
+        plages = []
+        for debut, fin in sorted((c["in_ms"], c["out_ms"]) for c in piste(document, "video")["clips"]):
+            if plages and plages[-1][1] == debut:
+                plages[-1][1] = fin
+            else:
+                plages.append([debut, fin])
+        return plages
+
     def seul_le_demande_change(self, avant, apres, mots, nom, champs):
         vus_avant, vus_apres = set(visibles(avant, mots)), set(visibles(apres, mots))
         if nom in ("supprimer_mots", "retablir_mots"):
@@ -465,11 +581,17 @@ class TestAleatoire(Cas):
         elif nom in ("deplacer_plan", "volume", "cadrer", "activer_sous_titres", "corriger_sous_titre"):
             self.assertEqual(vus_avant, vus_apres)
             self.assertEqual(sorted(bornes(avant)), sorted(bornes(apres)))
+        elif nom in ("scinder_plan", "deplacer_mots"):
+            self.assertEqual(vus_avant, vus_apres)
+            self.assertEqual(avant["duration_ms"], apres["duration_ms"])
+            self.assertEqual(self.sons(avant), self.sons(apres), "le son monté a changé")
+        elif nom == "corriger_texte":
+            self.assertEqual(bornes(avant), bornes(apres))
         else:
             autres = [b for b in bornes(avant) if b[0] != champs["clip_id"]]
             self.assertEqual(autres, [b for b in bornes(apres) if b[0] != champs["clip_id"]])
         textes_avant, textes_apres = avant["correction"]["texte"], apres["correction"]["texte"]
-        if nom != "corriger_sous_titre":
+        if nom not in ("corriger_sous_titre", "corriger_texte"):
             self.assertEqual(textes_avant, textes_apres)
 
 

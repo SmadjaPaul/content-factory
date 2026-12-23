@@ -11,7 +11,7 @@ que des opérations. Il est pur : aucune entrée-sortie, aucun modèle, aucun r�
 document_initial(mots, sources, pauses=None, *, production_id, ratio="16:9", fps=25,
                  couper_ms=700, marge_ms=160, titre=None) -> document
 appliquer(document, mots, operations) -> (document, resume)
-lire_montage(document, mots) -> {"duree_ms", "plans", "mots", "sous_titres"}
+lire_montage(document, mots) -> {"duree_ms", "phrases", "plans", "mots", "sous_titres"}
 schema  # schéma JSON des arguments {"operations": [...]}
 ```
 
@@ -30,10 +30,28 @@ schema  # schéma JSON des arguments {"operations": [...]}
 | `rallonger`, `raccourcir` | `clip_id`, `bord` (`debut` ou `fin`), `ms` |
 | `supprimer_plan` | `clip_id` |
 | `deplacer_plan` | `clip_id`, `position` (1 = début) |
-| `corriger_sous_titre` | `sous_titre_id` (id d'un mot du sous-titre), `texte` |
+| `scinder_plan` | `avant_mot` (premier mot du second plan) |
+| `deplacer_mots` | `premier_mot`, `dernier_mot`, `avant_mot` (`null` = à la fin) |
+| `corriger_sous_titre` | `sous_titre_id` (id d'un mot du sous-titre), `texte` (une ligne) |
+| `corriger_texte` | `premier_mot`, `dernier_mot`, `texte` (à cheval sur plusieurs lignes) |
 | `activer_sous_titres` | `actif` |
 | `volume` | `clip_id` (`null` = tous), `gain_db` (-60 à 20) |
 | `cadrer` | `clip_id` (`null` = tous), `x`, `y` (0 à 1, 0,5 = centre) |
+
+## Par phrases
+
+- `lire_montage` donne `phrases` dans l'ordre de lecture : `texte`, `mots`, `plans`,
+  `sous_titres`, `mots_suspects`. Une phrase finit à la ponctuation, ou là où l'ordre change.
+- Un mot est suspect s'il dure 60 ms ou moins, ou moins de 25 ms par caractère : la
+  transcription l'a probablement mal daté. Une coupe à côté de lui est signalée dans le résumé.
+- Le résumé nomme les plans créés.
+- `scinder_plan` fait deux plans jointifs, sans changement audible. `retablir_mots` ne les
+  refusionne pas.
+- `deplacer_mots` scinde au besoin ; le passage doit se suivre à l'écoute. Les sous-titres suivent
+  le nouvel ordre.
+- `corriger_texte` redécoupe ensemble les lignes que la correction enjambe. Une zone déjà
+  corrigée se reprend en entier.
+- `corriger_sous_titre` avertit quand la ligne ne couvre qu'une partie de la phrase.
 
 « Annuler » est une nouvelle version identique à une ancienne : c'est le service d'application
 qui le fait.
@@ -65,14 +83,16 @@ qui le fait.
 
 ## Limites
 
-- Si la pause entre deux mots ne contient aucune image, un bord entre dans un mot d'une
-  demi-image au plus (20 ms à 25 images par seconde, 10 ms à 50). Avec ses deux bords, un mot
-  court peut donc perdre, ou laisser entendre, jusqu'à une image (40 ms). Des mots qui se
-  chevauchent dans la transcription ajoutent la moitié du chevauchement.
+- Un bord de coupe ne tombe pas dans un mot conservé : sans image dans la pause, il entame le
+  mot retiré (moins d'une image). Il entre dans un mot conservé, d'une demi-image au plus, quand
+  les deux côtés sont gardés (scission, déplacement) ou quand le mot retiré est trop court. Le
+  résumé le dit dans les deux cas. Des mots qui se chevauchent ajoutent leur chevauchement.
+- Les bords suivent les dates de la transcription : un mot mal daté reste mal coupé.
 - Seuls les documents faits par `document_initial` sont corrigeables : ni transitions, ni
   overlays, ni vitesse modifiée.
 - La limite de 42 caractères par ligne ne s'applique pas à un texte corrigé.
 - `rallonger` ne répète jamais un mot déjà monté.
 - `retablir_mots` recoupe les silences d'au moins `couper_ms`, même gardés au départ grâce aux
   `pauses`.
-- Essais sur des transcriptions synthétiques seulement : aucune vraie vidéo, aucun rendu.
+- Les opérations par phrases sont essayées en mémoire sur les mots d'une vraie vidéo, sans
+  rendu ni écoute.
