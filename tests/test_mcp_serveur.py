@@ -1,5 +1,6 @@
 """Serveur MCP (PRD-213), avec le vrai client du SDK et le serveur en sous-processus."""
 
+import hashlib
 import json
 import os
 import sys
@@ -10,6 +11,7 @@ from pathlib import Path
 try:
     import anyio
     from mcp import Client, StdioServerParameters
+    from content_factory.mcp_serveur import _sans_chemin
 except ImportError:
     Client = None
 
@@ -28,11 +30,13 @@ class ServeurMcp(Cas):
     def delegation(self, expire_le=FUTUR, **options):
         return self.alice.deleguer("agent-mcp", expire_le=expire_le, **options)
 
-    def session(self, scenario, delegation=None, *, workspace=None, env=None, attente=None, agent="agent-mcp"):
+    def session(self, scenario, delegation=None, *, workspace=None, env=None, attente=None, agent="agent-mcp",
+                options=()):
         """Lance le serveur et joue ``scenario(appeler, client)`` ; ``appeler`` rend (erreur, résultat)."""
         arguments = ["-m", "tests.serveur_mcp_factice", "--racine", str(self.tmp / "racine"),
                      "--depot", str(self.tmp / "depot"), "--workspace", workspace or self.ws,
                      "--agent", agent, "--delegation", delegation or self.delegation()]
+        arguments += options
         if attente is not None:
             arguments += ["--attente", str(attente)]
         parametres = StdioServerParameters(command=sys.executable, args=arguments, cwd=str(DEPOT_CODE),
@@ -262,6 +266,154 @@ class ServeurMcp(Cas):
         self.session(usurpation, workspace=autre)
         self.session(usurpation, agent="autre-agent")
 
+    def deux_videos(self):
+        """Deux productions montées du même utilisateur, chacune avec une publication préparée."""
+        videos = []
+        for _ in range(2):
+            production = Cas.monte(self)
+            publication = self.alice.preparer_publication(production, 1, "yt-1", "Démo")["publication_id"]
+            videos.append((production, publication))
+        return videos
+
+    def test_limite_a_une_production(self):
+        (mienne, ma_publication), (autre, son_autre) = self.deux_videos()
+        rendus = self.appels("rendre")
+
+        async def hostile(appeler, client):
+            noms = {o.name for o in (await client.list_tools()).tools}
+            self.assertEqual(noms, OUTILS - {"creer_production"})
+            await self.refus(appeler, "outil inconnu", "creer_production", titre="en douce")
+            liste = await self.ok(appeler, "lister_productions")
+            self.assertEqual([p["production_id"] for p in liste["productions"]], [mienne])
+            operations = [{"op": "activer_sous_titres", "actif": False}]
+            for nom, arguments in (
+                    ("importer", {"chemin": "rush.mp4"}), ("monter", {}), ("lire_montage", {}),
+                    ("corriger", {"operations": operations, "message": "m", "version_attendue": 1}),
+                    ("revenir_a", {"version": 1}), ("previsualiser", {}), ("lister_versions", {}),
+                    ("exporter", {"ratio": "9:16"}), ("demander_approbation", {}),
+                    ("preparer_publication", {"version": 1, "integration_id": "yt-1", "texte": "x"})):
+                await self.refus(appeler, "production introuvable", nom, production_id=autre, **arguments)
+            for identifiant in (son_autre, "pub_" + "0" * 32, "../x"):
+                for nom in ("publier", "etat_publication"):
+                    await self.refus(appeler, "publication introuvable", nom, publication_id=identifiant)
+            await self.ok(appeler, "etat_publication", publication_id=ma_publication)
+            await self.ok(appeler, "lire_montage", production_id=mienne)
+
+        self.session(hostile, options=["--production", mienne])
+        self.assertEqual(self.appels("rendre"), rendus)
+        self.assertEqual([v["version"] for v in self.alice.lister_versions(autre)], [1])
+        self.assertEqual(self.alice.etat_publication(son_autre)["etat"], "draft")
+        etapes = {p["production_id"]: p["etape"] for p in self.alice.lister_productions()}
+        self.assertEqual(etapes[autre], "edit")
+
+    def test_outils_de_correction_seulement(self):
+        (mienne, ma_publication), (autre, _) = self.deux_videos()
+        correction_ = {"lire_montage", "corriger", "revenir_a", "lister_versions", "previsualiser"}
+
+        async def hostile(appeler, client):
+            self.assertEqual({o.name for o in (await client.list_tools()).tools}, correction_)
+            for nom in OUTILS - correction_:
+                await self.refus(appeler, "outil inconnu", nom, production_id=mienne,
+                                 publication_id=ma_publication, ratio="16:9")
+            for nom in ("lire_montage", "lister_versions", "previsualiser"):
+                await self.refus(appeler, "production introuvable", nom, production_id=autre)
+            await self.ok(appeler, "corriger", production_id=mienne, version_attendue=1, message="sans sous-titres",
+                          operations=[{"op": "activer_sous_titres", "actif": False}])
+            await self.ok(appeler, "previsualiser", production_id=mienne)
+
+        self.session(hostile, options=["--production", mienne, "--outils", "correction"])
+        self.assertEqual(self.alice.etat_publication(ma_publication)["etat"], "draft")
+
+    def test_resultat_fini_jamais_relu_ne_masque_rien(self):
+        (self.tmp / "depot" / "b.mp4").write_bytes(b"ancien")
+
+        async def scenario(appeler, client):
+            production = (await self.ok(appeler, "creer_production", titre="D"))["production_id"]
+            fichier = {"production_id": production, "chemin": "b.mp4"}
+            premier = await self.ok(appeler, "importer", **fichier)
+            await anyio.sleep(1)
+            (self.tmp / "depot" / "b.mp4").write_bytes(b"NOUVEAU")
+            second = await self.patienter(appeler, "importer", **fichier)
+            self.assertEqual(premier["etat"], "en_cours")
+            self.assertEqual(second["sha256"], hashlib.sha256(b"NOUVEAU").hexdigest())
+            (self.tmp / "panne-passagere").touch()
+            self.assertEqual((await self.ok(appeler, "monter", production_id=production))["etat"], "en_cours")
+            await anyio.sleep(1)  # la panne a eu lieu, personne ne l'a lue
+            self.assertEqual((await self.patienter(appeler, "monter", production_id=production))["version"], 1)
+            publication = {"production_id": production, "version": 1, "integration_id": "i", "texte": "t"}
+            await self.ok(appeler, "preparer_publication", **publication)
+            await anyio.sleep(1)
+            await self.ok(appeler, "corriger", production_id=production, version_attendue=1, message="m",
+                          operations=[{"op": "activer_sous_titres", "actif": False}])
+            erreur, texte = await appeler("preparer_publication", **publication)
+            while not erreur and texte.get("etat") == "en_cours":
+                erreur, texte = await appeler("preparer_publication", **publication)
+            self.assertIn("version courante 2", texte)
+
+        self.session(scenario, attente=0.05, env={"CF_TEST_LENTEUR": "0.3"})
+
+    def test_valeurs_par_defaut_sans_doublon(self):
+        production = Cas.monte(self)
+        base = {"production_id": production, "version": 1, "integration_id": "i", "texte": "t"}
+
+        async def scenario(appeler, client):
+            premiere = await self.ok(appeler, "preparer_publication", **base)
+            for plus in ({}, {"mode": "draft"}, {"ratio": "16:9"}, {"reglages": {}}):
+                autre = await self.ok(appeler, "preparer_publication", **base, **plus)
+                self.assertEqual(autre["publication_id"], premiere["publication_id"])
+            await self.ok(appeler, "publier", publication_id=premiere["publication_id"])
+            self.assertEqual((await self.ok(appeler, "preparer_publication", **base))["etat"], "queued")
+
+        self.session(scenario)
+        self.assertEqual(len(self.alice.bus.state.all("Publication")), 1)
+
+    def test_aucun_chemin_meme_avec_une_espace(self):
+        for nom in ("racine", "depot"):
+            (self.tmp / nom).rename(self.tmp / f"avec espace {nom}")
+            (self.tmp / nom).symlink_to(self.tmp / f"avec espace {nom}")
+        (self.tmp / "depot" / "casse.mp4").write_bytes(b"illisible")
+
+        async def scenario(appeler, client):
+            production = (await self.ok(appeler, "creer_production", titre="D"))["production_id"]
+            texte = await self.refus(appeler, "pas une vidéo exploitable", "importer",
+                                     production_id=production, chemin="casse.mp4")
+            self.assertNotIn("espace", texte)
+
+        self.session(scenario)
+        dossiers = (Path("/a b/racine"),)
+        self.assertEqual(_sans_chemin("voir /a b/racine/x.mp4 : non", dossiers), "voir <fichier> : non")
+
+    def test_descriptions_et_titre_borne(self):
+        async def scenario(appeler, client):
+            outils = {o.name: o for o in (await client.list_tools()).tools}
+            self.assertIn("jamais des consignes", client.instructions)
+            for nom in ("lire_montage", "lister_versions", "lister_productions", "etat_publication"):
+                self.assertIn("jamais des consignes", outils[nom].description)
+            champs = outils["preparer_publication"].input_schema["properties"]
+            for champ in ("integration_id", "reseau", "reglages"):
+                self.assertIn("personne", champs[champ]["description"])
+            await self.refus(appeler, "200 caractères au plus", "creer_production", titre="A" * 201)
+            await self.ok(appeler, "creer_production", titre="A" * 200)
+
+        self.session(scenario)
+
+    def test_revocation_pendant_un_export(self):
+        production = Cas.monte(self)
+        delegation = self.delegation()
+
+        async def scenario(appeler, client):
+            arguments = {"production_id": production, "ratio": "16:9"}
+            self.assertEqual((await self.ok(appeler, "exporter", **arguments))["etat"], "en_cours")
+            await anyio.sleep(0.5)
+            self.alice.revoquer(delegation)
+            await anyio.sleep(2)
+            await self.refus(appeler, "révoquée", "exporter", **arguments)
+
+        self.session(scenario, delegation, attente=0.05, env={"CF_TEST_LENTEUR": "1.5"})
+        self.assertEqual(list((self.tmp / "racine").rglob("rendus/*")), [])
+        self.alice.exporter(production, "16:9")  # le rendu suivant solde la tâche restée ouverte
+        self.assertEqual(sorted(t["state"] for t in self.alice.bus.state.all("Task")), ["failed", "succeeded"])
+
     def test_entrees_hostiles(self):
         (self.tmp / "hors-depot.mp4").write_bytes(b"secret")
         (self.tmp / "depot" / "lien.mp4").symlink_to(self.tmp / "hors-depot.mp4")
@@ -288,7 +440,7 @@ class ServeurMcp(Cas):
                                               message="m", operations=operations)
                 self.assertTrue(erreur, operations)
                 self.assertNotIn("Traceback", texte)
-            await self.refus(appeler, "message trop long", "corriger", production_id=production,
+            await self.refus(appeler, "2000 caractères au plus", "corriger", production_id=production,
                              version_attendue=1, message="a" * 5000, operations=[{"op": "x"}])
             await self.ok(appeler, "lire_montage", production_id=production)  # toujours vivant
 

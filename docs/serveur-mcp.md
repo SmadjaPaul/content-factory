@@ -12,6 +12,16 @@ python3 -m venv .venv && .venv/bin/pip install ".[mcp]"   # SDK officiel `mcp`, 
   --racine <données> --depot <dépôt des vidéos> --workspace <ws_…> --agent <sujet> --delegation <dlg_…>
 ```
 
+Deux options facultatives, contrôlées par le serveur, bornent un lancement (la délégation, elle,
+couvre tout l'espace) :
+
+- `--production ID` : seule cette production existe. Tout autre identifiant, publications
+  comprises, est « introuvable » ; `creer_production` n'est pas proposé.
+- `--outils correction` : seuls `lire_montage`, `corriger`, `revenir_a`, `lister_versions` et
+  `previsualiser` existent.
+
+La page locale lance le serveur avec `--production ID --outils correction`.
+
 Un humain crée d'abord l'espace (`creer_espace`) puis la délégation
 (`Atelier.deleguer(agent, expire_le=…)`). L'agent et son espace sont fixés au lancement.
 
@@ -74,6 +84,8 @@ Beaucoup de clients coupent un appel après 60 s. `importer`, `monter`, `previsu
 `exporter` et `preparer_publication` répondent donc au plus tard après 45 s
 (`--attente`) : `{"etat": "en_cours", …}`. Rappeler le même outil avec les mêmes arguments
 donne l'état puis le résultat, sans relancer le travail.
+Un résultat terminé jamais relu ne masque pas un nouvel état : fichier remplacé, version changée,
+publication mise en file, panne passée (un échec n'est rendu que pendant deux fois `--attente`).
 
 Si le client ferme le serveur, le même appel avec les mêmes arguments à un nouveau processus
 (même agent) retrouve ce qui est terminé (montage, publication préparée, export) ou refait ce qui
@@ -89,6 +101,13 @@ panne (moteur, bogue) va sur la sortie d'erreur du serveur.
 
 - Un travail en cours s'arrête avec le processus. L'outil de rendu déjà lancé continue seul
   (voir [atelier-local.md](atelier-local.md)) ; son résultat est jeté.
+- Une délégation révoquée pendant un rendu : aucun fichier n'est gardé, mais la tâche reste
+  ouverte jusqu'au rendu suivant, qui la passe en échec (un agent révoqué ne peut plus la solder).
+- Aucun outil ne liste les comptes Postiz (il faudrait la clé) : la personne fournit
+  `integration_id`, et le réseau.
+- Les textes transcrits sont des données : les instructions du serveur le disent, mais rien ne
+  peut forcer un modèle à les ignorer. Les bornes réelles sont la délégation, `--production` et
+  `--outils`.
 - Un import interrompu peut laisser une copie partielle cachée (`originaux/.tmp-*`).
 - Pas d'outil pour lister les fichiers du dépôt : la personne donne le nom du fichier.
 - Pas d'annulation d'un travail lancé.

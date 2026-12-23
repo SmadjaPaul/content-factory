@@ -671,6 +671,7 @@ class Atelier:
                     # Le moteur a lu les originaux : rien ne doit les avoir changés entre-temps.
                     for source in document["sources"]:
                         self._original(production_id, assets[source["media_asset_id"]])
+                    self._acces()  # délégation révoquée pendant le rendu : rien n'est gardé
                     os.chmod(copie, 0o600)
                     empreinte = _sha256(copie)
                     os.replace(copie, sortie)

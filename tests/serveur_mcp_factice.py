@@ -21,6 +21,11 @@ class Moteur(FauxMoteur):
 
     def transcrire(self, media, dossier, **options):
         self._tuer("transcrire")
+        drapeau = Path(self.trace).parent / "panne-passagere"
+        if drapeau.exists():
+            time.sleep(float(os.environ.get("CF_TEST_LENTEUR", "0")))
+            drapeau.unlink()
+            raise InvalidRequest("panne passagère")
         return super().transcrire(media, dossier, **options)
 
     def rendre(self, document, medias, ratio, sortie, dossier):
@@ -42,4 +47,10 @@ class Moteur(FauxMoteur):
 if __name__ == "__main__":
     arguments = sys.argv[1:]
     trace = Path(arguments[arguments.index("--racine") + 1]).parent / "appels.txt"
-    mcp_serveur.main(arguments, moteur=Moteur(trace), sonde=sonde)
+    def sonder(chemin):
+        if Path(chemin).read_bytes() == b"illisible":  # comme ffprobe : le chemin dans le message
+            raise InvalidRequest(f"échec de ffprobe : {chemin}: Invalid data")
+        time.sleep(float(os.environ.get("CF_TEST_LENTEUR", "0")))
+        return sonde(chemin)
+
+    mcp_serveur.main(arguments, moteur=Moteur(trace), sonde=sonder)
