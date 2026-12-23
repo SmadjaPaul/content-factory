@@ -80,10 +80,17 @@ avec `CF_VERROU`, le rendu suivant l'attend ; sans lui, les deux se chevauchent.
 
 ## Limites
 
-- Le moteur n'a pas de qualité réduite : `previsualiser` rend au format de la
-  production, et `exporter` au même format réutilise ce fichier.
+- Pas d'aperçu réduit : `previsualiser` rend en pleine taille au format de la
+  production (le fichier sert ensuite à `exporter`). L'adaptateur tire la taille
+  de `RATIOS` ; il lui manque un paramètre, par exemple
+  `rendre(..., echelle=1/3)`, qui réduit largeur et hauteur (les sous-titres
+  suivent, leur taille est proportionnelle à la hauteur).
+  Mesure sur 20 s de montage (M1) : 13 s en 1920×1080, 8 s en 640×360. Le
+  temps d'attente du verrou (autre rendu ou transcription en cours) s'ajoute.
 - Le 9:16 est recadré au centre sauf cadrage porté par le document
   (opération `cadrer`, lue par l’adaptateur MakeMyClip).
 - La cadence du montage est 25 images/s, ou 50 pour une source à 49 images/s ou plus.
-- Après le premier montage, on ne peut plus importer de média.
+- Après le premier montage, on ne peut plus importer de média : ajouter une
+  source à un document déjà corrigé (plans, identifiants des mots) demande une
+  opération dans `correction.py`, qui n'existe pas. Créer une nouvelle production.
 - Les chemins des rendus sont locaux ; rien n'est servi par réseau.

@@ -491,6 +491,19 @@ class Pannes(Cas):
         self.assertEqual([t["state"] for t in self.alice.bus.state.all("Task")], ["failed"])
 
 
+class BasePleine(Cas):
+    def test_base_pleine(self):
+        connexion = self.alice.bus.base._connexion
+        pages = connexion.execute("pragma page_count").fetchone()[0]
+        connexion.execute(f"pragma max_page_count={pages}")
+        with self.assertRaisesRegex(ContentFactoryError, "espace disque insuffisant"):
+            for _ in range(50):
+                self.alice.creer_production("t" * 3000)
+        self.assertFalse(connexion.in_transaction)
+        connexion.execute("pragma max_page_count=1000000")
+        self.alice.creer_production("après")
+
+
 class Droits(Cas):
     def test_agent_n_approuve_pas(self):
         agent = self.agent()
