@@ -846,6 +846,34 @@ esac
             attendre(lambda: a.json("GET", f"/api/exports/{suivant}")[1]["etat"] == "fait")
         self.assertEqual(refus, ["en_cours", "fait", "echec"])
 
+    def test_correction_faite_malgre_un_etat_non_ecrit(self):
+        a = self.client()
+        pid = self.production(a)
+        identifiant = self.app.ajouter("alice", pid, "correction", version=1, message="coupe")
+        with mock.patch.object(self.app, "_finir", side_effect=[None, sqlite3.OperationalError("x"),
+                                                                sqlite3.OperationalError("x")]):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.app.traiter_un(("correction",))
+        self.app.sql("update travaux set etat='en_cours' where id=?", identifiant)
+        self.app._solder(("correction",), "Erreur interne : relancez.")
+        d = a.json("GET", f"/api/demandes/{identifiant}")[1]
+        self.assertEqual((d["etat"], d["resultat"], d["raison"]), ("fait", 2, None))
+
+    def test_agent_arrete_si_son_pid_ne_peut_pas_etre_ecrit(self):
+        a = self.client()
+        pid = self.production(a)
+        vrai, lances = self.app.sql, []
+
+        def sql(requete, *valeurs):
+            if requete.startswith("update travaux set pid"):
+                lances.append(valeurs[0])
+                raise sqlite3.OperationalError("database is locked")
+            return vrai(requete, *valeurs)
+
+        with mock.patch.object(self.app, "sql", sql), mock.patch("sys.stderr"):
+            self.assertEqual(self.demander(a, pid, "lent")["etat"], "echec")
+        self.assertFalse(vivant(lances[0]))
+
     def test_8_textes(self):
         page, script = (web.PAGE / "index.html").read_text(), (web.PAGE / "app.js").read_text()
         self.assertNotIn('$("rush").hidden', script)

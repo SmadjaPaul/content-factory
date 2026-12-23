@@ -323,7 +323,6 @@ class Application:
     def _reprendre(self) -> None:
         """Après un arrêt : agent orphelin arrêté, délégation révoquée, rien ne reste « en cours »."""
         for t in self.sql("select * from travaux where etat='en_cours'"):
-            version = None
             if t["sorte"] == "correction":
                 _tuer_orphelins(t["pid"], t["demarrage"], _sujet_agent(t["id"]))
                 if t["delegation"]:
@@ -334,13 +333,21 @@ class Application:
                         pass
                     finally:
                         atelier.fermer()
-                version = self._version_de(t["utilisateur"], t["production"], _sujet_agent(t["id"]))
+        self._solder((*RENDUS, "correction"), INTERROMPU)
+        self.sql("update travaux set etat='en_attente', raison=null where etat='bloque'")
+
+    def _solder(self, sortes: tuple[str, ...], raison: str) -> None:
+        """Plus rien ne tourne : une correction dont la version existe est faite, le reste a échoué."""
+        for t in self.sql("select * from travaux where etat='en_cours'"):
+            if t["sorte"] not in sortes:
+                continue
+            version = (self._version_de(t["utilisateur"], t["production"], _sujet_agent(t["id"]))
+                       if t["sorte"] == "correction" else None)
             if version:
                 self._finir(t["id"], "fait", resultat=version)
                 self.ajouter_apercu(t["utilisateur"], t["production"], version)
             else:
-                self._finir(t["id"], "echec", raison=INTERROMPU)
-        self.sql("update travaux set etat='en_attente', raison=null where etat='bloque'")
+                self._finir(t["id"], "echec", raison=raison)
 
     def ajouter_apercu(self, utilisateur: str, production: str, version: int) -> None:
         atelier = self.atelier(utilisateur)
@@ -381,8 +388,7 @@ class Application:
             reveil.clear()
             try:
                 if panne:  # l'état n'a pas pu être écrit : ce fil n'a plus rien en cours
-                    self.sql(f"update travaux set etat='echec', raison=? where etat='en_cours' and sorte in "
-                             f"({','.join('?' * len(sortes))})", "Erreur interne : relancez.", *sortes)
+                    self._solder(sortes, "Erreur interne : relancez.")
                     panne = False
                 fait = self.traiter_un(sortes)
             except Exception as erreur:  # base verrouillée, disque plein : le fil survit et réessaie
@@ -566,10 +572,10 @@ class Application:
                     return -1, "", ""
                 processus = self._agent = subprocess.Popen(commande, stdin=lu, stdout=sortie, stderr=erreurs,
                                                            cwd=vide, env=env, start_new_session=True)
+            try:
                 # De quoi le retrouver si ce serveur est tué.
                 self.sql("update travaux set pid=?, demarrage=? where id=?",
                          processus.pid, _heure_de_demarrage(processus.pid), identifiant)
-            try:
                 code: Optional[int] = processus.wait(timeout=self.delai_agent_s)
             except subprocess.TimeoutExpired:
                 code = None
@@ -1078,7 +1084,7 @@ def main(arguments: Optional[list[str]] = None) -> int:
                           delai_agent_s=float(os.environ.get("CF_AGENT_DELAI") or 600),
                           envoi_max=int(os.environ.get("CF_ENVOI_MAX") or ENVOI_MAX))
         serveur = Serveur(app, options.port)
-    except (ContentFactoryError, OSError, ValueError) as erreur:
+    except (ContentFactoryError, OSError, ValueError, OverflowError) as erreur:
         print(f"Démarrage impossible : {erreur}", file=sys.stderr)
         return 1
     if not shutil.which("ffprobe"):
@@ -1087,7 +1093,7 @@ def main(arguments: Optional[list[str]] = None) -> int:
 
     def arreter(*_: Any) -> None:
         for numero in signaux:  # un second signal n'interrompt pas l'arrêt de l'agent
-            signal.signal(numero, signal.SIG_IGN)
+            signal.signal(numero, lambda *_: None)
         sys.exit(0)
 
     try:
@@ -1099,7 +1105,7 @@ def main(arguments: Optional[list[str]] = None) -> int:
         serveur.serve_forever()
     finally:
         for numero in signaux:
-            signal.signal(numero, signal.SIG_IGN)
+            signal.signal(numero, lambda *_: None)
         serveur.server_close()
         app.arreter()
     return 0

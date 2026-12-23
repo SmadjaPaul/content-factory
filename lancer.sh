@@ -13,7 +13,7 @@ fi
 if [ -n "${CF_OUTILS:-}" ]; then
   export CF_OUTILS
   if [ -f "$CF_OUTILS/env.sh" ]; then
-    set +eu; . "$CF_OUTILS/env.sh" || echo "Attention : erreur dans $CF_OUTILS/env.sh." >&2; set -eu
+    set +eu; . "$CF_OUTILS/env.sh" || echo "Attention : $CF_OUTILS/env.sh s'est terminé avec une erreur." >&2; set -eu
   fi
   if [ -z "${CF_VERROU:-}" ] && [ -x "$CF_OUTILS/verrou.sh" ]; then export CF_VERROU="$CF_OUTILS/verrou.sh"; fi
 else

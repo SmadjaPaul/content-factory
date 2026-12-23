@@ -60,7 +60,7 @@ compte de la machine. N'exposez jamais ce port (pas de tunnel, pas de proxy).
 
 La page enregistre la demande (`<racine>/web/travaux.sqlite3`). Un fil traite les
 demandes, un autre les montages, vidéos et exports : un agent lent ne retient pas
-les rendus, mais les demandes passent une par une, tous utilisateurs confondus. Le serveur n'interprète pas la demande :
+les rendus. Les demandes passent une par une, tous utilisateurs confondus. Le serveur n'interprète pas la demande :
 
 1. il crée une délégation au nom de l'utilisateur, pour la durée du délai plus une
    minute, sans publication, création ni import ;

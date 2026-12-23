@@ -42,6 +42,7 @@ async function api(chemin, corps) {
 // Une action à la fois par bouton, erreur affichée, puis rafraîchissement.
 async function agir(bouton, action) {
   signaler("");
+  horsLigne = false;
   if (bouton) bouton.disabled = true;
   try { await action(); } catch (e) { signaler(e.message); }
   if (bouton) bouton.disabled = false;
