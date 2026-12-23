@@ -351,6 +351,53 @@ else:
                     self.assembler(dossier, ecarts)
 
 
+class Pause(unittest.TestCase):
+    def composition(self):
+        doc = document()
+        for piste in doc["tracks"][:2]:
+            for clip in piste["clips"][1:]:
+                clip["start_ms"] += 600
+                clip["pause_avant_ms"] = 600
+        doc["duration_ms"] = doc["output"]["duration_ms"] = doc["duration_ms"] + 600
+        return doc
+
+    def test_la_pause_devient_un_plan_fige(self):
+        clips = traduire(self.composition(), "16:9")["tracks"][0]["clips"]
+        self.assertEqual([2.0, 0.6, 2.0], [round(c["sourceOutSec"] - c["sourceInSec"], 3) for c in clips])
+        self.assertEqual([0.0, 2.0, 2.6], [c["startSec"] for c in clips])
+
+    def test_un_trou_non_declare_reste_refuse(self):
+        doc = self.composition()
+        for piste in doc["tracks"][:2]:
+            del piste["clips"][1]["pause_avant_ms"]
+        with self.assertRaisesRegex(InvalidRequest, "trou"):
+            traduire(doc, "16:9")
+
+    def figer(self, silences):
+        moteur, appels = MakeMyClip({}), []
+        composition = traduire(self.composition(), "16:9")
+        source = composition["tracks"][0]["clips"][1]["source_id"]
+        with mock.patch.object(moteur, "pauses", return_value=silences), \
+                mock.patch.object(moteur, "_lancer", side_effect=lambda c, **k: appels.append(c)):
+            prepares = moteur._figer("ffmpeg", Path("travail"), composition, {source: Path("source.mp4")})
+        clip = composition["tracks"][0]["clips"][1]
+        self.assertEqual(("pause-0", 0.0, 0.6), (clip["source_id"], clip["sourceInSec"], clip["sourceOutSec"]))
+        self.assertEqual(["pause-0"], list(prepares))
+        self.assertNotIn("pause", clip)
+        return " ".join(appels[0])
+
+    def test_fond_pris_dans_le_silence_le_plus_proche(self):
+        commande = self.figer([{"debut_ms": 100, "fin_ms": 600}, {"debut_ms": 2500, "fin_ms": 2900}])
+        self.assertIn("-ss 2.520 -t 0.360 -i source.mp4", commande)
+        self.assertIn("aloop=loop=-1", commande)
+        self.assertIn("-frames:v 15", commande)
+
+    def test_sans_silence_mesure_la_pause_est_muette(self):
+        commande = self.figer([{"debut_ms": 100, "fin_ms": 200}])
+        self.assertIn("anullsrc", commande)
+        self.assertEqual(1, commande.count("-i source.mp4"))
+
+
 class Son(unittest.TestCase):
     #: silence 1 s, voix 1 s, silence 1 s, voix 1 s, silence 1 s
     NIVEAUX = audio.energies(pcm((1000, 0), (1000, 8000), (1000, 0), (1000, 8000), (1000, 0)))

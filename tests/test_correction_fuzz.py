@@ -59,6 +59,9 @@ class Vue:
         self.ordre = [m["id"] for c in piste(document, "video")["clips"] for m in mots
                       if c["source_id"] == m["source_id"] and c["in_ms"] <= (m["debut_ms"] + m["fin_ms"]) / 2 < c["out_ms"]]
 
+    def pauses(self):
+        return sum(c.get("pause_avant_ms", 0) for c in piste(self.document, "video")["clips"])
+
     def dit(self, ids):
         return " ".join(self.textes[i] for i in ids if self.textes[i])
 
@@ -80,6 +83,8 @@ class Vue:
         exige(all(a[0] != b[0] or a[2] <= b[1] for a, b in zip(bornes, bornes[1:])), "intervalle de la source répété")
         depart = 0
         for clip, son in zip(piste(self.document, "video")["clips"], piste(self.document, "audio")["clips"]):
+            exige(clip.get("pause_avant_ms") == son.get("pause_avant_ms"), "pause différente entre image et son")
+            depart += clip.get("pause_avant_ms", 0)
             exige(clip["start_ms"] == son["start_ms"] == depart, "trou ou chevauchement")
             exige((clip["in_ms"], clip["out_ms"]) == (son["in_ms"], son["out_ms"]), "son décalé de l'image")
             depart += clip["out_ms"] - clip["in_ms"]
@@ -132,8 +137,21 @@ def comparer(avant, apres, operation, resume):
     else:
         exige(obtenu == ordre, f"{nom} : ordre changé")
         exige(avant.sons() == apres.sons(), f"{nom} : son changé")
-        if nom != "scinder_plan":
+        if nom not in ("scinder_plan", "ajouter_pause"):
             exige([p[:3] for p in avant.plans] == [p[:3] for p in apres.plans], f"{nom} : plans changés")
+    perdu = avant.pauses() - apres.pauses()
+    if nom == "ajouter_pause":
+        clip = next(p for p in apres.plans if p[3] and p[3][0] == operation["avant_mot"])
+        posee = next(c["pause_avant_ms"] for c in piste(apres.document, "video")["clips"] if c["id"] == clip[0])
+        exige(operation["duree_ms"] <= posee < operation["duree_ms"] + 40, "durée de pause fausse")
+        exige(apres.document["duration_ms"] - avant.document["duration_ms"] == -perdu, "durée non décalée d'autant")
+        exige([c["text"] for c in avant.cues] == [c["text"] for c in apres.cues], "sous-titres changés")
+        for a, b in zip(avant.cues, apres.cues):
+            exige({b["in_ms"] - a["in_ms"], b["out_ms"] - a["out_ms"]} <= {0, -perdu}, "sous-titre mal décalé")
+    elif nom in ("supprimer_mots", "supprimer_plan"):
+        exige(perdu == 0 or perdu > 0 and f"Pause de {perdu} ms retirée" in resume, "pause perdue sans message")
+    else:
+        exige(perdu == 0, f"{nom} : pause perdue")
     if nom not in ("volume", "cadrer"):
         exige(all(apres.reglages[i] == avant.reglages[i] for i in obtenu if i in avant.reglages), "réglages changés")
     # Textes : chaque changement est demandé, dit, ou ramène une correction.
@@ -196,6 +214,7 @@ def operation(hasard, vue):
         "corriger_sous_titre": {"sous_titre_id": i, "texte": texte},
         "corriger_texte": {"premier_mot": i, "dernier_mot": j, "texte": texte},
         "scinder_plan": {"avant_mot": i},
+        "ajouter_pause": {"avant_mot": i, "duree_ms": hasard.choice([100, 130, 600, 2000])},
         "deplacer_mots": {"premier_mot": i, "dernier_mot": j,
                           "avant_mot": hasard.choice([None, hasard.choice(ids), hasard.choice(ids)])},
         "activer_sous_titres": {"actif": not vue.actifs},

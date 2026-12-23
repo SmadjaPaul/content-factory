@@ -31,6 +31,7 @@ schema  # schéma JSON des arguments {"operations": [...]}
 | `supprimer_plan` | `clip_id` |
 | `deplacer_plan` | `clip_id`, `position` (1 = début) |
 | `scinder_plan` | `avant_mot` (premier mot du second plan) |
+| `ajouter_pause` | `avant_mot`, `duree_ms` (100 à 2000, arrondie à l'image supérieure) |
 | `deplacer_mots` | `premier_mot`, `dernier_mot`, `avant_mot` (`null` = à la fin) |
 | `corriger_sous_titre` | `sous_titre_id` (id d'un mot du sous-titre), `texte` (une ligne) |
 | `corriger_texte` | `premier_mot`, `dernier_mot`, `texte` (à cheval sur plusieurs lignes) |
@@ -52,6 +53,20 @@ schema  # schéma JSON des arguments {"operations": [...]}
 - `corriger_texte` redécoupe ensemble les lignes que la correction enjambe. Une zone déjà
   corrigée se reprend en entier.
 - `corriger_sous_titre` avertit quand la ligne ne couvre qu'une partie de la phrase.
+
+## Marquer un temps
+
+`rallonger` ne rend que de la source retirée. `ajouter_pause` crée un temps qui n'existe pas : le plan est
+scindé au besoin, et le clip qui commence à `avant_mot` porte `pause_avant_ms`. Au rendu, sa première
+image est figée pendant cette durée, avec le fond sonore de la pièce (le silence mesuré le plus proche,
+répété) ou un silence s'il n'y en a pas. `start_ms` et les sous-titres suivants sont décalés d'autant ;
+une ligne à cheval reste affichée pendant la pause.
+
+- La pause suit son plan : déplacée avec lui, retirée avec lui (le résumé le dit).
+- Une seconde demande au même mot remplace la durée. Pour l'enlever : `revenir_a`.
+- Contrat : champ facultatif des clips, `start_ms` venant après la pause. Les montages sans pause sont
+  inchangés ; un moteur qui ignore le champ voit un trou et doit le refuser.
+- Choix écarté : ralentir un extrait (`speed`), qui mêle la durée de la pause aux bornes de la source.
 
 ## Contrôles après chaque opération
 

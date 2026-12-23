@@ -173,7 +173,7 @@ def _validate_clips(
         vitesse = clip.get("speed")
         if vitesse is not None and (not isinstance(vitesse, (int, float)) or isinstance(vitesse, bool) or vitesse <= 0):
             erreurs.append(f"{prefixe}speed doit être un nombre > 0")
-        for champ in ("in_ms", "out_ms", "start_ms"):
+        for champ in ("in_ms", "out_ms", "start_ms", "pause_avant_ms"):
             if champ in clip and not _frame_aligned(clip.get(champ), fps):
                 erreurs.append(f"{prefixe}{champ}={clip.get(champ)} non aligné ({fps} fps)")
         source = sources.get(clip.get("source_id"))
@@ -203,9 +203,14 @@ def _validate_overlaps(
 ) -> list[str]:
     erreurs: list[str] = []
     tries = sorted(clips, key=lambda clip: clip.get("start_ms", 0))
+    if tries and tries[0].get("pause_avant_ms", 0) > tries[0].get("start_ms", 0):
+        erreurs.append(f"piste {piste}: la pause avant {tries[0].get('id')} commence avant le montage")
     for precedent, suivant in zip(tries, tries[1:]):
         fin = precedent.get("start_ms", 0) + _clip_length(precedent)
         chevauchement = fin - suivant.get("start_ms", 0)
+        pause = suivant.get("pause_avant_ms", 0)
+        if pause and pause > -chevauchement:
+            erreurs.append(f"piste {piste}: la pause avant {suivant.get('id')} ({pause} ms) déborde sur {precedent.get('id')}")
         if chevauchement <= 0:
             continue
         transition = transitions.get((precedent.get("id"), suivant.get("id")))
