@@ -40,6 +40,7 @@ _LIGNES_MAX = 3
 _MARGES = ((1200, 1200), (2000, 2000), (900, 1200), (1500, 300))  # réécoutes d'une zone (ms)
 _FREQUENCE_SORTIE = 48_000
 _FONDU_COUPE_S = 0.008  # comme MakeMyClip à chaque coupe franche
+_ENCODAGE_IMAGE = ("-c:v", "libx264", "-preset", "fast", "-crf", "23", "-pix_fmt", "yuv420p")  # comme MakeMyClip
 _OCTETS_PAR_PIXEL = 0.35  # intermédiaires H.264 sans perte, estimation prudente
 MODELE_WHISPER = "ggml-large-v3-turbo-q5_0.bin"
 _POLICE = {"fontFamily": "Arial", "fontWeight": 700}
@@ -375,7 +376,16 @@ class MakeMyClip:
                 with pcm.open("rb") as morceau:
                     shutil.copyfileobj(morceau, son)
                 # Image seule : la durée du son décalerait sinon le lot suivant.
-                self._lancer([*base, "-i", str(lot), "-map", "0:v:0", "-c", "copy", str(image)])
+                # MakeMyClip peut rendre une image de moins (recherche dans une source à 29,97 i/s) :
+                # on la comble en répétant la voisine, sans masquer un écart plus grand.
+                rendues = self._images(ffmpeg, lot)
+                if abs(rendues - n) > 2:
+                    raise ErreurMoteur(f"lot {rang + 1} incomplet : {rendues} images au lieu de {n}")
+                reencodage = ["-vf", f"fps={fps}:start_time=0,tpad=stop_mode=clone:stop_duration=1",
+                              "-frames:v", str(n), *_ENCODAGE_IMAGE]
+                self._lancer([*base, "-i", str(lot), "-map", "0:v:0",
+                              *(["-c", "copy"] if rendues == n else reencodage), str(image)],
+                             verrou=rendues != n)
                 lot.unlink()
                 pcm.unlink()
                 liste.append(f"file '{image.name}'\n")
@@ -389,10 +399,16 @@ class MakeMyClip:
                       "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", *filtre,
                       "-c:a", "aac", "-b:a", "192k", "-ar", str(_FREQUENCE_SORTIE),
                       "-movflags", "+faststart", str(destination)], cwd=travail, verrou=True)
+        if (rendues := self._images(ffmpeg, destination)) != images:
+            raise ErreurMoteur(f"assemblage incomplet : {rendues} images au lieu de {images}")
+
+    def _images(self, ffmpeg: str, media: Path) -> int:
         sonde = self._lancer([str(Path(ffmpeg).with_name("ffprobe")), "-v", "error", "-select_streams", "v:0",
-                              "-show_entries", "stream=nb_frames", "-of", "csv=p=0", str(destination)])
-        if sonde.strip() != str(images).encode():
-            raise ErreurMoteur(f"assemblage incomplet : {sonde.strip().decode()} images au lieu de {images}")
+                              "-show_entries", "stream=nb_frames", "-of", "csv=p=0", str(media)])
+        try:
+            return int(sonde.strip())
+        except ValueError:
+            raise ErreurMoteur(f"nombre d'images illisible : {media.name}") from None
 
     def _loudnorm(self, ffmpeg: str, travail: Path, brut: list[str], cible: float) -> list[str]:
         """Filtre `loudnorm` en deux passes, avec les réglages de MakeMyClip, sur tout le son."""
