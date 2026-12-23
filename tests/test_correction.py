@@ -104,7 +104,10 @@ class Cas(unittest.TestCase):
         for k, cue in enumerate(cues):
             if len(cue["words"]) > 1 and not corriges & {w["id"] for w in cue["words"]}:
                 self.assertLessEqual(len(cue["text"]), 42, cue["text"])
-            if len(cues) > 1 and cue["out_ms"] - cue["in_ms"] < 700:  # brève : aucune voisine ne pouvait l'accueillir
+            # Une ligne bornée par une pause ne prend pas de place dedans : elle peut rester brève.
+            bords = {t for c in piste(document, "video")["clips"] if c.get("pause_avant_ms")
+                     for t in (c["start_ms"] - c["pause_avant_ms"], c["start_ms"])}
+            if len(cues) > 1 and cue["out_ms"] - cue["in_ms"] < 700 and not {cue["in_ms"], cue["out_ms"]} & bords:  # brève : aucune voisine ne pouvait l'accueillir
                 for voisine in origine[max(0, k - 1):k] + origine[k + 1:k + 2]:
                     self.assertGreater(len(voisine) + 1 + len(origine[k]), 42, (voisine, origine[k]))
         self.coherent(document, mots)

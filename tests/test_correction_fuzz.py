@@ -8,6 +8,7 @@ tous les cœurs.
 
 import copy
 import random
+import re
 import sys
 import unittest
 from collections import Counter
@@ -103,6 +104,34 @@ class Vue:
                 exige(self.dit(zone) == texte, f"texte corrigé ignoré : {texte}")
 
 
+def sans_pause(avant, apres, operation, posee):
+    """Le même montage, scindé au même mot mais sans ce temps, donne les mêmes lignes aux mêmes instants."""
+    mot, base = operation["avant_mot"], avant.document
+    for op in ({"op": "ajouter_pause", "avant_mot": mot, "duree_ms": 0}, {"op": "scinder_plan", "avant_mot": mot}):
+        try:
+            base = appliquer(base, avant.mots, [op])[0]
+        except InvalidRequest:  # pas de pause à retirer, ou un plan commence déjà là
+            pass
+    base = Vue(base, avant.mots)
+    instant = next(c["start_ms"] for c in piste(base.document, "video")["clips"]
+                   if c["id"] == next(p[0] for p in base.plans if p[3] and p[3][0] == mot))
+    exige([(c["text"], [w["id"] for w in c["words"]]) for c in base.cues]
+          == [(c["text"], [w["id"] for w in c["words"]]) for c in apres.cues], "sous-titres changés")
+    rang = base.ordre.index(mot)
+    suite = set(base.ordre[rang:])
+    for a, b in zip(base.cues, apres.cues):
+        ids = {w["id"] for w in a["words"]}
+        entree, sortie = a["in_ms"], a["out_ms"]
+        if ids <= suite:
+            entree, sortie = max(entree, instant) + posee, sortie + posee
+        elif ids & suite:  # à cheval : la ligne couvre la pause
+            sortie += posee
+        else:
+            sortie = min(sortie, instant)
+        exige((b["in_ms"], b["out_ms"]) == (entree, sortie),
+              f"sous-titre mal décalé : {(b['in_ms'], b['out_ms'])} au lieu de {(entree, sortie)}")
+
+
 def comparer(avant, apres, operation, resume):
     """L'effet obtenu est l'effet demandé, et rien d'autre."""
     nom, ordre, obtenu = operation["op"], avant.ordre, apres.ordre
@@ -140,21 +169,17 @@ def comparer(avant, apres, operation, resume):
         if nom not in ("scinder_plan", "ajouter_pause"):
             exige([p[:3] for p in avant.plans] == [p[:3] for p in apres.plans], f"{nom} : plans changés")
     perdu = avant.pauses() - apres.pauses()
-    if nom == "ajouter_pause":
+    if nom == "ajouter_pause" and operation["duree_ms"] == 0:
+        exige(perdu > 0 and apres.document["duration_ms"] == avant.document["duration_ms"] - perdu, "retrait faux")
+    elif nom == "ajouter_pause":
         clip = next(p for p in apres.plans if p[3] and p[3][0] == operation["avant_mot"])
         posee = next(c["pause_avant_ms"] for c in piste(apres.document, "video")["clips"] if c["id"] == clip[0])
         exige(operation["duree_ms"] <= posee < operation["duree_ms"] + 40, "durée de pause fausse")
         exige(apres.document["duration_ms"] - avant.document["duration_ms"] == -perdu, "durée non décalée d'autant")
-        exige(" ".join(c["text"] for c in avant.cues) == " ".join(c["text"] for c in apres.cues), "texte changé")
-        # Sans creux entre deux mots, la scission peut reprendre une image et regrouper les lignes
-        # autrement (comme `scinder_plan`) : le décalage exact n'est alors pas exigé.
-        if "Pas de creux" not in resume:
-            exige(len(avant.cues) == len(apres.cues), "sous-titres regroupés")
-            for a, b in zip(avant.cues, apres.cues):
-                exige(a["text"] == b["text"] and all(b[c] - a[c] in (0, -perdu) for c in ("in_ms", "out_ms")),
-                      "sous-titre mal décalé")
+        sans_pause(avant, apres, operation, posee)
     elif nom in ("supprimer_mots", "supprimer_plan"):
-        exige(perdu == 0 or perdu > 0 and f"Pause de {perdu} ms retirée" in resume, "pause perdue sans message")
+        dites = sum(map(int, re.findall(r"Pause de (\d+) ms avant le mot \d+ retirée", resume)))
+        exige(perdu == dites, "pause perdue sans message")
     else:
         exige(perdu == 0, f"{nom} : pause perdue")
     if nom not in ("volume", "cadrer"):
@@ -219,7 +244,7 @@ def operation(hasard, vue):
         "corriger_sous_titre": {"sous_titre_id": i, "texte": texte},
         "corriger_texte": {"premier_mot": i, "dernier_mot": j, "texte": texte},
         "scinder_plan": {"avant_mot": i},
-        "ajouter_pause": {"avant_mot": i, "duree_ms": hasard.choice([100, 130, 600, 2000])},
+        "ajouter_pause": {"avant_mot": i, "duree_ms": hasard.choice([0, 100, 130, 600, 2000])},
         "deplacer_mots": {"premier_mot": i, "dernier_mot": j,
                           "avant_mot": hasard.choice([None, hasard.choice(ids), hasard.choice(ids)])},
         "activer_sous_titres": {"actif": not vue.actifs},

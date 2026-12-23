@@ -299,8 +299,9 @@ class MakeMyClip:
             if not clip.pop("pause", False):
                 continue
             source, instant, duree = clip["source_id"], clip["sourceInSec"], _duree_ms(clip)
-            if source not in silences:
-                silences[source] = [(s["debut_ms"], s["fin_ms"]) for s in self.pauses(fichiers[source])]
+            if source not in silences:  # une source sans piste son donne une pause muette
+                silences[source] = ([(s["debut_ms"], s["fin_ms"]) for s in self.pauses(fichiers[source])]
+                                    if self._a_du_son(ffmpeg, fichiers[source]) else [])
             fond = _fond(silences[source], round(instant * 1000))
             echantillons = round(duree * _FREQUENCE_SORTIE / 1000)
             if fond:
@@ -312,7 +313,8 @@ class MakeMyClip:
                 entree, son = [], f"anullsrc=r={_FREQUENCE_SORTIE}:cl=stereo,"
             nom = f"pause-{len(prepares)}"
             fichier = travail / f"{nom}.mp4"
-            graphe = (f"[0:v:0]trim=end_frame=1,tpad=stop_mode=clone:stop_duration={duree / 1000:.3f},fps={fps}[v];"
+            graphe = (f"[0:v:0]trim=end_frame=1,scale=trunc(iw/2)*2:trunc(ih/2)*2,"  # yuv420p : côtés pairs
+                      f"tpad=stop_mode=clone:stop_duration={duree / 1000:.3f},fps={fps}[v];"
                       f"{son}atrim=end_sample={echantillons}[a]")
             self._lancer([ffmpeg, "-v", "error", "-nostdin", "-y", "-ss", f"{instant:.3f}",
                           "-i", str(fichiers[source]), *entree, "-filter_complex", graphe,
@@ -322,6 +324,10 @@ class MakeMyClip:
             clip.update(source_id=nom, sourceInSec=0.0, sourceOutSec=duree / 1000)
             prepares[nom] = fichier
         return prepares
+
+    def _a_du_son(self, ffmpeg: str, media: Path) -> bool:
+        return bool(self._lancer([str(Path(ffmpeg).with_name("ffprobe")), "-v", "error", "-select_streams", "a",
+                                  "-show_entries", "stream=index", "-of", "csv=p=0", str(media)]).strip())
 
     def _exporter(self, outil: list[str], env: Mapping[str, str], projet: Path, composition: Mapping[str, Any],
                   fichiers: Mapping[str, Path], destination: Path) -> None:

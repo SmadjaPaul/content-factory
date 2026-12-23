@@ -420,6 +420,13 @@ class _Montage:
         cues: list[dict[str, Any]] = []
         self.montrees: set[tuple[int, ...]] = set()
         for entree, sortie, bloc in self._lisibles(self._reunir(blocs), depart):
+            # La place libre prise pour être lisible ne traverse pas une pause : une ligne dite
+            # entièrement d'un côté reste de ce côté. Seule une ligne à cheval la couvre.
+            for instant, _ in coupes:
+                if min(a for _, a, _ in bloc) >= instant:
+                    entree = max(entree, instant)
+                elif max(b for _, _, b in bloc) <= instant:
+                    sortie = min(sortie, instant)
             textes, montrees = self._textes([i for i, _, _ in bloc])
             self.montrees |= montrees
             mots = [{"id": self.mots[i]["id"], "text": t, "start_ms": debut(a), "end_ms": fin(b)}

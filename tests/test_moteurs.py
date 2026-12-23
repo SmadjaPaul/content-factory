@@ -415,11 +415,12 @@ class Pause(unittest.TestCase):
         with self.assertRaisesRegex(InvalidRequest, "trou"):
             traduire(doc, "16:9")
 
-    def figer(self, silences):
+    def figer(self, silences, son=True):
         moteur, appels = MakeMyClip({}), []
         composition = traduire(self.composition(), "16:9")
         source = composition["tracks"][0]["clips"][1]["source_id"]
         with mock.patch.object(moteur, "pauses", return_value=silences), \
+                mock.patch.object(moteur, "_a_du_son", return_value=son), \
                 mock.patch.object(moteur, "_lancer", side_effect=lambda c, **k: appels.append(c)):
             prepares = moteur._figer("ffmpeg", Path("travail"), composition, {source: Path("source.mp4")})
         clip = composition["tracks"][0]["clips"][1]
@@ -433,6 +434,11 @@ class Pause(unittest.TestCase):
         self.assertIn("-ss 2.520 -t 0.360 -i source.mp4", commande)
         self.assertIn("aloop=loop=-1", commande)
         self.assertIn("-frames:v 15", commande)
+
+    def test_cotes_pairs_et_source_sans_son(self):
+        commande = self.figer([{"debut_ms": 100, "fin_ms": 600}], son=False)
+        self.assertIn("scale=trunc(iw/2)*2:trunc(ih/2)*2", commande)
+        self.assertIn("anullsrc", commande)
 
     def test_sans_silence_mesure_la_pause_est_muette(self):
         commande = self.figer([{"debut_ms": 100, "fin_ms": 200}])
