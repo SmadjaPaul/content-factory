@@ -37,7 +37,6 @@ from .base import ErreurMoteur
 _SOUS_TITRES_VERTICAL = (1 / 30, 0.08, 0.75)
 _SOUS_TITRES_HORIZONTAL = (1 / 20, 0.10, 0.90)
 _LIGNES_MAX = 3
-_MARGES = ((1200, 1200), (2000, 2000), (900, 1200), (1500, 300))  # réécoutes d'une zone (ms)
 _FREQUENCE_SORTIE = 48_000
 _FONDU_COUPE_S = 0.008  # comme MakeMyClip à chaque coupe franche
 _ENCODAGE_IMAGE = ("-c:v", "libx264", "-preset", "fast", "-crf", "23", "-pix_fmt", "yuv420p")  # comme MakeMyClip
@@ -185,107 +184,28 @@ class MakeMyClip:
         morceaux = audio.troncons(niveaux)
         if not morceaux:
             return []
-        aligneur = self.env.get("CF_ALIGNEUR")
-        with self._jetable(dossier, "transcription-") as travail:
-            listes = self._whisper(whisper, modele, langue, pcm, morceaux, travail / "mots")
-            if aligneur:
-                mots = self._aligner(whisper, modele, langue, pcm, niveaux, morceaux, listes, travail)
-            else:  # sans aligneur : les dates de Whisper, recalées sur l'énergie (moins fiables)
-                mots = audio.recaler([mot for liste in listes for mot in liste], niveaux)
-        return [{"id": i, "source_id": source_id, "texte": mot["texte"],
-                 "debut_ms": mot["debut_ms"], "fin_ms": mot["fin_ms"]} for i, mot in enumerate(mots, premier_id)]
-
-    def _ecrire_sons(self, pcm: bytes, morceaux: list[tuple[int, int]], dossier: Path) -> list[Path]:
         par_ms = audio.FREQUENCE // 1000 * 2  # octets
-        dossier.mkdir()
-        fichiers = [dossier / f"{rang}.wav" for rang in range(len(morceaux))]
-        for fichier, (debut, fin) in zip(fichiers, morceaux):
-            with wave.open(str(fichier), "wb") as son:
-                son.setparams((1, 2, audio.FREQUENCE, 0, "NONE", ""))
-                son.writeframes(pcm[debut * par_ms:fin * par_ms])
-        return fichiers
-
-    def _whisper(self, whisper: str, modele: str, langue: str, pcm: bytes, morceaux: list[tuple[int, int]],
-                 dossier: Path) -> list[list[dict[str, Any]]]:
-        """Mots de chaque morceau, datés sur la source entière."""
-        fichiers = self._ecrire_sons(pcm, morceaux, dossier)
-        # Un seul processus pour tous les morceaux : le modèle n'est chargé qu'une fois.
-        self._lancer([whisper, "-m", modele, "-l", langue, "-ml", "1", "-sow", "-oj", "-np",
-                      *map(str, fichiers)], verrou=True)
-        listes = []
-        for fichier, (debut, fin) in zip(fichiers, morceaux):
-            try:
-                brut = json.loads(Path(f"{fichier}.json").read_bytes().decode("utf-8", "replace"))
-            except (OSError, ValueError) as erreur:
-                raise ErreurMoteur(f"transcription illisible : {erreur}") from None
-            liste = []
-            for mot in mots_de_whisper(brut):
-                depart = min(debut + mot["debut_ms"], fin - audio.PAS_MS)
-                liste.append({"texte": mot["texte"], "debut_ms": depart,
-                              "fin_ms": max(depart + audio.PAS_MS, min(debut + mot["fin_ms"], fin))})
-            listes.append(liste)
-        return listes
-
-    def _portees(self, sons: list[Path], morceaux: list[tuple[int, int]], textes: list[list[str]],
-                 travail: Path) -> list[list[dict[str, Any]]]:
-        """Alignement forcé de chaque texte sur son morceau (voir `aligneur.py`)."""
-        demande, reponse = travail / "alignement.json", travail / "portees.json"
-        rangs = [rang for rang, texte in enumerate(textes) if texte]
-        demande.write_text(json.dumps([{"son": str(sons[r]), "mots": textes[r]} for r in rangs]), "utf-8")
-        modeles = self.env.get("CF_ALIGNEUR_MODELES") or f"{self.env.get('CF_OUTILS', '')}/aligneur/modeles"
-        self._lancer([self._outil("CF_ALIGNEUR", ""), str(Path(__file__).with_name("aligneur.py")), modeles,
-                      str(demande), str(reponse)], verrou=True)
-        try:
-            brut = dict(zip(rangs, json.loads(reponse.read_text("utf-8"))))
-        except (OSError, ValueError) as erreur:
-            raise ErreurMoteur(f"alignement illisible : {erreur}") from None
-        return [[{"texte": t, **p, "debut_ms": morceaux[r][0] + p["debut_ms"], "fin_ms": morceaux[r][0] + p["fin_ms"]}
-                 for t, p in zip(texte, brut.get(r, []))] for r, texte in enumerate(textes)]
-
-    def _aligner(self, whisper: str, modele: str, langue: str, pcm: bytes, niveaux: list[float],
-                 morceaux: list[tuple[int, int]], listes: list[list[dict[str, Any]]],
-                 travail: Path) -> list[dict[str, Any]]:
-        """Whisper donne le texte, l'alignement forcé les dates ; les reprises avalées sont rajoutées."""
-        sons = travail / "mots"
-        fichiers = [sons / f"{rang}.wav" for rang in range(len(morceaux))]
-        textes = [[mot["texte"] for mot in liste] for liste in listes]
-        portees = self._portees(fichiers, morceaux, textes, travail)
-        a_plat = [mot for liste in portees for mot in liste]
-        zones = audio.zones_suspectes(a_plat, niveaux)
-        if zones:
-            # Ce que Whisper avale dépend de la découpe, à quelques millisecondes près :
-            # chaque zone est réécoutée par plusieurs fenêtres.
-            fenetres = [(max(0, a - avant), min(len(niveaux) * audio.PAS_MS, b + apres))
-                        for a, b in zones for avant, apres in _MARGES]
-            portees_seules = [(max(0, a - 200), min(len(niveaux) * audio.PAS_MS, b + 200)) for a, b in zones]
-            ecoutes = self._whisper(whisper, modele, langue, pcm, fenetres + portees_seules, travail / "zones")
-            # Tous les morceaux à la suite : une zone peut être à cheval sur deux.
-            places = [(rang, i) for rang, liste in enumerate(portees) for i in range(len(liste))]
-            ajouts: dict[tuple[int, int], list[str]] = {}
-            for k, (a, b) in enumerate(zones):
-                # Les mots connus couvrent largement les fenêtres : sinon un début déjà écrit passerait pour neuf.
-                ici = [n for n, mot in enumerate(a_plat)
-                       if a - 8000 <= (mot["debut_ms"] + mot["fin_ms"]) // 2 < b + 2000]
-                if not ici:
-                    continue
-                dedans = [n for n in ici if a <= a_plat[n]["debut_ms"] and a_plat[n]["fin_ms"] <= b]
-                if dedans and (cachee := audio.reprise_dans_portee(
-                        [m["texte"] for m in a_plat[:dedans[0]]], [a_plat[n]["texte"] for n in dedans],
-                        [mot["texte"] for mot in ecoutes[len(fenetres) + k]])):
-                    ajouts[places[dedans[0]]] = cachee
-                entendus = []
-                for f in range(len(_MARGES) * k, len(_MARGES) * (k + 1)):
-                    depart = next((r for r, n in enumerate(ici)
-                                   if (a_plat[n]["debut_ms"] + a_plat[n]["fin_ms"]) // 2 >= fenetres[f][0]), len(ici))
-                    entendus.append((depart, [mot["texte"] for mot in ecoutes[f]]))
-                for position, mots in audio.mots_avales([a_plat[n]["texte"] for n in ici], entendus).items():
-                    if position < len(ici):
-                        ajouts.setdefault(places[ici[0] + position], mots)
-            for rang, position in sorted(ajouts, reverse=True):
-                textes[rang][position:position] = ajouts[rang, position]
-            if ajouts:
-                portees = self._portees(fichiers, morceaux, textes, travail)
-        return audio.borner([mot for liste in portees for mot in liste], niveaux)
+        mots: list[dict[str, Any]] = []
+        with self._jetable(dossier, "transcription-") as travail:
+            fichiers = [travail / f"{rang}.wav" for rang in range(len(morceaux))]
+            for fichier, (debut, fin) in zip(fichiers, morceaux):
+                with wave.open(str(fichier), "wb") as son:
+                    son.setparams((1, 2, audio.FREQUENCE, 0, "NONE", ""))
+                    son.writeframes(pcm[debut * par_ms:fin * par_ms])
+            # Un seul processus pour tous les morceaux : le modèle n'est chargé qu'une fois.
+            self._lancer([whisper, "-m", modele, "-l", langue, "-ml", "1", "-sow", "-oj", "-np",
+                          *map(str, fichiers)], verrou=True)
+            for fichier, (debut, fin) in zip(fichiers, morceaux):
+                try:
+                    brut = json.loads(Path(f"{fichier}.json").read_bytes().decode("utf-8", "replace"))
+                except (OSError, ValueError) as erreur:
+                    raise ErreurMoteur(f"transcription illisible : {erreur}") from None
+                for mot in mots_de_whisper(brut):
+                    depart = min(debut + mot["debut_ms"], fin - audio.PAS_MS)
+                    mots.append({"texte": mot["texte"], "debut_ms": depart,
+                                 "fin_ms": max(depart + audio.PAS_MS, min(debut + mot["fin_ms"], fin))})
+        return [{"id": i, "source_id": source_id, **mot}
+                for i, mot in enumerate(audio.recaler(mots, niveaux), premier_id)]
 
     # --- Rendu -------------------------------------------------------------
 
@@ -379,7 +299,7 @@ class MakeMyClip:
                 # MakeMyClip peut rendre une image de moins (recherche dans une source à 29,97 i/s) :
                 # on la comble en répétant la voisine, sans masquer un écart plus grand.
                 rendues = self._images(ffmpeg, lot)
-                if abs(rendues - n) > 2:
+                if rendues not in (n - 1, n):  # seul écart connu : une image au début
                     raise ErreurMoteur(f"lot {rang + 1} incomplet : {rendues} images au lieu de {n}")
                 reencodage = ["-vf", f"fps={fps}:start_time=0,tpad=stop_mode=clone:stop_duration=1",
                               "-frames:v", str(n), *_ENCODAGE_IMAGE]

@@ -299,34 +299,56 @@ class Ecriture(unittest.TestCase):
             self.assertEqual((fin.returncode, list(Path(dossier).iterdir())), (143, []))
 
 
-class Alignement(unittest.TestCase):
-    def test_bornes_elargies_jusqu_aux_pauses_et_duree_minimale(self):
-        niveaux = audio.energies(pcm((500, 0), (1000, 8000), (400, 0), (600, 8000), (500, 0)))
-        portees = [{"texte": t, "debut_ms": a, "fin_ms": b}
-                   for t, a, b in [("un", 520, 640), ("à", 1000, 1020), ("deux", 1040, 1400), ("trois", 1960, 2300)]]
-        mots = audio.borner(portees, niveaux)
-        self.assertEqual([m["texte"] for m in mots], ["un", "à", "deux", "trois"])
-        self.assertTrue(all(m["fin_ms"] - m["debut_ms"] >= 80 for m in mots), mots)
-        self.assertTrue(all(a["fin_ms"] <= b["debut_ms"] for a, b in zip(mots, mots[1:])), mots)
-        self.assertEqual((mots[2]["fin_ms"], mots[3]["debut_ms"]), (1500, 1900))
+class ImageManquante(unittest.TestCase):
+    """`_assembler` avec de faux ffmpeg et ffprobe : un « média » contient son nombre d'images."""
 
-    def test_zones_suspectes_mot_etire_ou_voix_sans_mot(self):
-        niveaux = audio.energies(pcm((6000, 8000)))
-        mots = [{"texte": "oui", "debut_ms": 0, "fin_ms": 2000}, {"texte": "non", "debut_ms": 3500, "fin_ms": 3800}]
-        self.assertEqual(audio.zones_suspectes(mots, niveaux), [(0, 2000), (2000, 3500)])
+    FFMPEG = """
+import sys, pathlib
+a = sys.argv[1:]
+sortie = pathlib.Path(a[-1])
+open(__file__ + ".journal", "a").write(" ".join(a) + "\\n")
+if "print_format=json" in " ".join(a):
+    champs = '"input_i":"-inf","input_tp":"-inf","input_lra":"0","input_thresh":"-inf","target_offset":"0"'
+    print("{" + champs + "}", file=sys.stderr)
+elif sortie.suffix == ".pcm":
+    sortie.write_bytes(b"0000")
+elif "concat" in a:
+    liste = pathlib.Path("images.txt").read_text().split("'")[1::2]
+    sortie.write_text(str(sum(int(pathlib.Path(nom).read_text()) for nom in liste)))
+elif "-frames:v" in a:
+    sortie.write_text(a[a.index("-frames:v") + 1])
+else:
+    sortie.write_text(pathlib.Path(a[a.index("-i") + 1]).read_text())
+"""
 
-    def test_reprise_cachee_sous_un_mot_etire(self):
-        avant = "Comment ? comment vous préparez".split()
-        entendu = "comment vous préparez justement pour".split()
-        self.assertEqual(audio.reprise_dans_portee(avant, ["justement"], entendu), entendu[:3])
-        self.assertEqual(audio.reprise_dans_portee(avant, ["justement"], ["autre", "chose", "justement"]), [])
+    def assembler(self, dossier, ecarts):
+        for nom, code in (("ffmpeg", self.FFMPEG), ("ffprobe", "import sys\nprint(open(sys.argv[-1]).read())")):
+            outil = Path(dossier, nom)
+            outil.write_text(f"#!{sys.executable}\n{code}\n")
+            outil.chmod(0o755)
+        composition = traduire(document(tuple((i * 600, i * 600 + 400) for i in range(14))), "16:9")
+        attendues = iter(n + e for n, e in zip((60, 60, 20), ecarts))
+        travail = Path(dossier, "travail")
+        travail.mkdir()
+        MakeMyClip({})._assembler(str(Path(dossier, "ffmpeg")), travail, composition, lots(composition),
+                                  lambda partie, lot: lot.write_text(str(next(attendues))), travail / "export.mp4")
+        journal = Path(dossier, "ffmpeg.journal").read_text().splitlines()
+        return (travail / "export.mp4").read_text(), [ligne for ligne in journal if ligne.endswith(".image.mp4")]
 
-    def test_mots_avales_repetition_ou_double_ecoute(self):
-        connus = "alors il a dit oui".split()
-        self.assertEqual(audio.mots_avales(connus, [(0, "alors il a il a dit oui".split())]), {1: ["il", "a"]})
-        ajout = "alors il a vraiment très bien dit oui".split()  # ne répète rien
-        self.assertEqual(audio.mots_avales(connus, [(0, ajout)]), {})
-        self.assertEqual(audio.mots_avales(connus, [(0, ajout), (0, ajout)]), {3: ["vraiment", "très", "bien"]})
+    def test_seul_le_lot_ampute_est_complete_a_la_longueur_attendue(self):
+        with tempfile.TemporaryDirectory() as dossier:
+            total, images = self.assembler(dossier, (-1, 0, -1))
+        self.assertEqual(total, "140")
+        self.assertEqual(["-c copy" in ligne for ligne in images], [False, True, False])
+        for ligne, n in ((images[0], 60), (images[2], 20)):
+            self.assertIn("-vf fps=25:start_time=0,tpad=stop_mode=clone:stop_duration=1", ligne)
+            self.assertIn(f"-frames:v {n} ", ligne)
+
+    def test_tout_autre_ecart_est_refuse(self):
+        for ecarts in ((-2, 0, 0), (0, -30, 0), (0, 0, 1)):
+            with self.subTest(ecarts), tempfile.TemporaryDirectory() as dossier:
+                with self.assertRaisesRegex(ErreurMoteur, "incomplet"):
+                    self.assembler(dossier, ecarts)
 
 
 class Son(unittest.TestCase):
