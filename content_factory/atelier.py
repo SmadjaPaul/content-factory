@@ -1,0 +1,849 @@
+"""Atelier local : le service d'application commun au serveur MCP et au serveur web.
+
+Une instance porte **un principal** et **un workspace**. Toute écriture du
+domaine passe par :meth:`CommandBus.execute` avec ce principal ; les fichiers
+vivent sous ``<racine>/<workspace>/<production>/``. Voir ``docs/atelier-local.md``.
+"""
+
+from __future__ import annotations
+
+import errno
+import fcntl
+import functools
+import hashlib
+import importlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import stat
+import tempfile
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
+
+from .canonical import canonical_json, digest
+from .commands import COMMAND_SPECS
+from .entities import make_entity, new_id, utcnow_iso
+from .errors import (
+    ConflictError,
+    ContentFactoryError,
+    IntegrityError,
+    InvalidRequest,
+    PermissionDenied,
+)
+from .hyperframes import RATIOS
+from .identity import AgentPrincipal, HumanPrincipal, Principal
+from .media import FfmpegToolchain
+from .moteurs.base import ErreurMoteur
+from .persistance import BusPersistant, creer_prive
+from .publication import MODES, Livreur, client_depuis_env, verifier_texte
+
+BASE = "atelier.sqlite3"
+MESSAGE_MAX = 2000
+DISQUE_PLEIN = "espace disque insuffisant : libérer de la place puis réessayer"
+EXTENSIONS = frozenset({".mp4", ".mov", ".m4v", ".mkv", ".webm"})
+#: Commandes qu'un humain peut déléguer à l'agent de l'atelier (aucune décision humaine).
+PERMISSIONS_AGENT = tuple(sorted(
+    ("production.create", "production.transition", "media.register", "rendition.register",
+     "task.enqueue", "task.complete", "edit.version.commit", "review.comment.add",
+     # ``publication.publish`` reste refusée si le workspace exige l'approbation.
+     "publication.enqueue", "publication.publish")))
+#: Étape suivante sur le chemin vers ``edit``.
+_VERS_MONTAGE = {"draft": "ingest", "ingest": "analysis", "analysis": "edit",
+                 "review": "edit", "approved": "edit", "failed": "ingest"}
+_PRODUCTION = re.compile(r"prod_[0-9a-f]{32}")
+_ORIGINAL = re.compile(r"[0-9a-f]{64}\.[a-z0-9]{3,4}")
+_RENDU = re.compile(r"v[0-9]+-[0-9]+x[0-9]+\.mp4")
+_PUBLICATION = re.compile(r"pub_[0-9a-f]{32}")
+
+
+class CommandeRefusee(ContentFactoryError):
+    """Commande rejetée par le bus (droit ou règle métier) ; le refus est audité."""
+
+    def __init__(self, message: str, evenement: Optional[Mapping[str, Any]] = None) -> None:
+        super().__init__(message)
+        self.evenement = evenement
+
+
+def _erreurs_claires(fonction: Callable) -> Callable:
+    """Entrée illisible, base occupée, disque plein : une erreur métier, pas une trace."""
+
+    @functools.wraps(fonction)
+    def appel(*args: Any, **kwargs: Any) -> Any:
+        for valeur in (*args, *kwargs.values()):
+            if isinstance(valeur, Path):
+                valeur = str(valeur)
+            if isinstance(valeur, (str, int, float, list, tuple, dict)):
+                try:
+                    texte = canonical_json(valeur)
+                    texte.encode("utf-8")
+                except (TypeError, ValueError, RecursionError):
+                    raise InvalidRequest("entrée illisible : caractère ou nombre invalide") from None
+                if re.search(r"(?<!\\)(?:\\\\)*\\u0000", texte):
+                    raise InvalidRequest("entrée illisible : octet nul interdit")
+        try:
+            return fonction(*args, **kwargs)
+        except OSError as erreur:
+            if erreur.errno in (errno.ENOSPC, errno.EDQUOT):
+                raise ContentFactoryError(DISQUE_PLEIN) from None
+            raise
+        except ErreurMoteur as erreur:
+            # L'outil de montage ne rend que le texte de ffmpeg ou de whisper.
+            if "No space left on device" in str(erreur):
+                raise ContentFactoryError(DISQUE_PLEIN) from None
+            raise
+        except sqlite3.OperationalError as erreur:
+            if "disk is full" in str(erreur):
+                raise ContentFactoryError(DISQUE_PLEIN) from None
+            if "locked" in str(erreur) or "busy" in str(erreur):
+                raise ConflictError("base occupée par une autre opération : réessayer") from None
+            raise ContentFactoryError("base de données inaccessible") from None
+        except sqlite3.DatabaseError:
+            raise ContentFactoryError("base de données illisible") from None
+
+    return appel
+
+
+def _entier(valeur: Any, nom: str) -> int:
+    if type(valeur) is not int:
+        raise InvalidRequest(f"{nom} : nombre entier attendu")
+    return valeur
+
+
+def _message(valeur: Any) -> str:
+    if not isinstance(valeur, str) or not valeur.strip():
+        raise InvalidRequest("le message d'origine est obligatoire")
+    if len(valeur) > MESSAGE_MAX:
+        raise InvalidRequest(f"message trop long : {MESSAGE_MAX} caractères au plus")
+    return valeur
+
+
+def _dossier_prive(chemin: Path) -> Path:
+    """Crée ``chemin`` et ses parents manquants sans accès pour les autres comptes."""
+    if not chemin.is_dir():
+        _dossier_prive(chemin.parent)
+        chemin.mkdir(mode=0o700, exist_ok=True)
+    return chemin
+
+
+def _racine_privee(racine: Path) -> Path:
+    racine = Path(racine).resolve()
+    _dossier_prive(racine)
+    os.chmod(racine, 0o700)
+    return racine
+
+
+def _contient(dossier: Path, chemin: Path) -> bool:
+    """``chemin`` est ``dossier`` ou l'un de ses descendants (casse du disque comprise)."""
+    return dossier.exists() and any(p.exists() and p.samefile(dossier) for p in (chemin, *chemin.parents))
+
+
+def _ouvrir_sous(depot: Path, parties: Sequence[str]) -> int:
+    """Descripteur d'un fichier régulier du dépôt, sans suivre aucun lien à l'ouverture."""
+    descripteur = os.open(depot, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for partie in parties:
+            suivant = os.open(partie, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=descripteur)
+            os.close(descripteur)
+            descripteur = suivant
+        if not stat.S_ISREG(os.fstat(descripteur).st_mode):
+            raise InvalidRequest("fichier absent du dossier de dépôt autorisé")
+    except BaseException:
+        os.close(descripteur)
+        raise
+    return descripteur
+
+
+@_erreurs_claires
+def creer_espace(racine: Path, nom: str, sujet: str, *, role: str = "owner") -> str:
+    """Amorçage local : un workspace et son membre (aucune commande ne les crée)."""
+    bus = BusPersistant(_racine_privee(racine) / BASE)
+    workspace = make_entity("Workspace", id=new_id("Workspace"), name=nom,
+                            slug=f"{re.sub(r'[^a-z0-9]+', '-', nom.lower()).strip('-') or 'espace'}",
+                            created_at=utcnow_iso())
+    membre = make_entity("Membership", id=new_id("Membership"), workspace_id=workspace["id"],
+                         subject=sujet, role=role, created_at=utcnow_iso())
+    with bus.base.transaction():
+        bus.state.put("Workspace", workspace)
+        bus.state.put("Membership", membre)
+    bus.base.fermer()
+    return workspace["id"]
+
+
+def _sha256(chemin: Path) -> str:
+    with chemin.open("rb") as flux:
+        return hashlib.file_digest(flux, "sha256").hexdigest()
+
+
+class Atelier:
+    """Opérations de montage d'un principal dans son workspace."""
+
+    @_erreurs_claires
+    def __init__(self, racine: Path, moteur: Any, principal: Principal, *,
+                 depot: Optional[Path] = None, workspace_id: Optional[str] = None,
+                 correction: Any = None, sonde: Optional[Callable[[Path], Any]] = None) -> None:
+        """``depot`` : seul dossier d'où importer. ``correction`` : module de montage
+        (``content_factory.correction``). ``sonde`` : métadonnées d'un média (ffprobe)."""
+        self.racine = _racine_privee(racine)
+        self.moteur, self.principal = moteur, principal
+        self.depot = Path(depot).resolve() if depot is not None else None
+        if self.depot and (_contient(self.depot, self.racine) or _contient(self.racine, self.depot)):
+            raise InvalidRequest("le dossier de dépôt et la racine ne doivent pas être imbriqués")
+        self.correction = correction or importlib.import_module(".correction", __package__)
+        self.sonde = sonde or FfmpegToolchain().probe
+        self.bus = BusPersistant(self.racine / BASE)
+        self.workspace_id = workspace_id or self._workspace_du_principal()
+        self._acces()
+        with self._verrou_lourd(attendre=False) as libre:
+            if libre:
+                self._effacer_restes()
+
+    def fermer(self) -> None:
+        self.bus.base.fermer()
+
+    # -- Droits ---------------------------------------------------------------
+
+    def _workspace_du_principal(self) -> str:
+        if isinstance(self.principal, HumanPrincipal):
+            espaces = {m["workspace_id"] for m in self.bus.state.find("Membership", subject=self.principal.subject)}
+        else:
+            delegation = self.bus.state.get("Delegation", self.principal.delegation_id)
+            espaces = ({delegation["workspace_id"]}
+                       if delegation and delegation["agent"] == self.principal.subject else set())
+        if len(espaces) != 1:
+            raise PermissionDenied("aucun workspace unique pour ce principal : préciser workspace_id")
+        return espaces.pop()
+
+    def _acces(self) -> None:
+        """Droit de lecture : membre du workspace, ou agent sous délégation valide."""
+        if isinstance(self.principal, AgentPrincipal):
+            self.bus._authorize(self._enveloppe("edit.version.commit", {}), self.principal)
+        elif self.bus.state.role_for(self.workspace_id, self.principal.subject) is None:
+            raise PermissionDenied("aucun rôle dans ce workspace")
+
+    def _exiger(self, kind: str, /, **payload: Any) -> None:
+        """Avant un travail long : la commande sera-t-elle autorisée ?
+
+        Sinon elle est émise telle quelle, pour que le bus la refuse et l'audite.
+        """
+        try:
+            self.bus._authorize(self._enveloppe(kind, payload), self.principal)
+        except PermissionDenied:
+            self._commande(kind, **payload)
+
+    # -- Bus ------------------------------------------------------------------
+
+    def _enveloppe(self, kind: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return {"id": new_id("Command"), "kind": kind, "idempotency_key": uuid.uuid4().hex,
+                "actor": self.principal.subject, "workspace_id": self.workspace_id,
+                "payload": dict(payload), "created_at": utcnow_iso()}
+
+    def _commande(self, kind: str, /, expected_version: Optional[int] = None, **payload: Any) -> Mapping[str, Any]:
+        enveloppe = self._enveloppe(kind, payload)
+        if expected_version is not None:
+            enveloppe["expected_version"] = expected_version
+        resultat = self.bus.execute(enveloppe, principal=self.principal)
+        if resultat.status != "ok":
+            evenement = self.bus.audit.trouver(resultat.audit_id)
+            raise CommandeRefusee(resultat.error, evenement)
+        return resultat.result
+
+    @contextmanager
+    def _groupe(self) -> Iterator[None]:
+        """Plusieurs commandes d'un seul tenant : tout ou rien, refus conservé."""
+        try:
+            with self.bus.base.transaction():
+                yield
+        except CommandeRefusee as refus:
+            if refus.evenement and not self.bus.audit.trouver(refus.evenement["id"]):
+                self.bus.audit.restaurer(refus.evenement)
+            raise
+
+    # -- Rejeu ----------------------------------------------------------------
+
+    def _empreinte(self, demande: Sequence[Any]) -> str:
+        return digest([self.principal.subject, *demande])
+
+    def _deja_fait(self, cle: Optional[str], demande: Sequence[Any]) -> Optional[dict[str, Any]]:
+        if cle is None:
+            return None
+        self._acces()
+        lignes = self.bus.base.lire("select empreinte, resultat from demandes where workspace_id = ? and cle = ?",
+                                    self.workspace_id, cle)
+        if not lignes:
+            return None
+        if lignes[0][0] != self._empreinte(demande):
+            raise ConflictError(f"clé {cle!r} déjà utilisée pour une autre demande")
+        return json.loads(lignes[0][1])
+
+    def _une_fois(self, cle: Optional[str], demande: Sequence[Any],
+                  action: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+        """Exécute ``action`` d'un seul tenant ; même ``cle`` = même résultat, sans nouvel effet."""
+        with self._groupe():
+            fait = self._deja_fait(cle, demande)
+            if fait is not None:
+                return fait
+            resultat = action()
+            if cle is not None:
+                self.bus.base.ecrire("insert into demandes values (?, ?, ?, ?)", self.workspace_id, cle,
+                                     self._empreinte(demande), json.dumps(resultat, ensure_ascii=False))
+            return resultat
+
+    # -- Lecture interne ------------------------------------------------------
+
+    def _production(self, production_id: str) -> dict[str, Any]:
+        self._acces()
+        production = None
+        if isinstance(production_id, str) and _PRODUCTION.fullmatch(production_id):
+            production = self.bus.state.get("Production", production_id)
+        # Même message pour une production absente et pour celle d'un autre workspace.
+        if production is None or production["workspace_id"] != self.workspace_id:
+            raise InvalidRequest("production inconnue")
+        return production
+
+    def _dossier(self, production_id: str) -> Path:
+        return self.racine / self.workspace_id / production_id
+
+    def _cle_objet(self, prefixe: str, production_id: str, nom: str) -> dict[str, str]:
+        return {"bucket": "local", "key": f"{prefixe}/{self.workspace_id}/{production_id}/{nom}"}
+
+    def _assets(self, production_id: str) -> list[dict[str, Any]]:
+        prefixe = self._cle_objet("originals", production_id, "")["key"]
+        return [a for a in self.bus.state.find("MediaAsset", workspace_id=self.workspace_id)
+                if a["object_ref"]["key"].startswith(prefixe)]
+
+    def _original(self, production_id: str, asset: Mapping[str, Any]) -> Path:
+        """Fichier original, après contrôle de son empreinte."""
+        nom = asset["object_ref"]["key"].rsplit("/", 1)[-1]
+        if not _ORIGINAL.fullmatch(nom):
+            raise IntegrityError("référence d'original invalide")
+        chemin = self._dossier(production_id) / "originaux" / nom
+        if not chemin.is_file() or _sha256(chemin) != asset["provenance"]["sha256"]:
+            raise IntegrityError(f"original absent ou modifié : {asset['id']}")
+        return chemin
+
+    def _versions(self, production_id: str) -> list[dict[str, Any]]:
+        return sorted(self.bus.state.find("EditVersion", production_id=production_id), key=lambda v: v["version"])
+
+    def _version(self, production_id: str, version: Optional[int] = None) -> dict[str, Any]:
+        """La version demandée, ou la courante."""
+        versions = self._versions(production_id)
+        if not versions:
+            raise InvalidRequest("aucun montage : utiliser monter")
+        if version is None:
+            return versions[-1]
+        for candidate in versions:
+            if type(version) is int and candidate["version"] == version:
+                return candidate
+        raise InvalidRequest(f"version {version!r} inconnue")
+
+    def _mots(self, production_id: str, document: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """Transcription du montage : les sources dans l'ordre, les mots renumérotés."""
+        mots: list[dict[str, Any]] = []
+        for source in document["sources"]:
+            fichier = self._dossier(production_id) / "transcriptions" / f"{source['sha256']}.json"
+            attendus = {r["sha256"] for r in self.bus.state.find("Rendition", media_asset_id=source["media_asset_id"])
+                        if r["kind"] == "transcript"}
+            if not fichier.is_file() or _sha256(fichier) not in attendus:
+                raise IntegrityError("transcription absente ou modifiée")
+            for mot in json.loads(fichier.read_text("utf-8"))["mots"]:
+                mots.append({**mot, "id": len(mots), "source_id": source["id"]})
+        return mots
+
+    # -- Écriture interne -----------------------------------------------------
+
+    def _amener_au_montage(self, production_id: str) -> None:
+        etape = self.bus.state.get("Production", production_id)["stage"]
+        while etape != "edit":
+            if etape not in _VERS_MONTAGE:
+                raise InvalidRequest(f"production {etape!r} : le montage n'est plus modifiable")
+            etape = self._commande("production.transition", production_id=production_id,
+                                   to_stage=_VERS_MONTAGE[etape])["stage"]
+
+    def _deposer(self, production_id: str, document: Mapping[str, Any], message: str,
+                 resume: Sequence[str]) -> dict[str, Any]:
+        """Nouvelle version et sa note (message d'origine, résumé des changements)."""
+        self._amener_au_montage(production_id)
+        versions = self._versions(production_id)
+        depot = self._commande("edit.version.commit", production_id=production_id, document=document,
+                               expected_version=(versions[-1]["version"] if versions else 0) + 1)
+        self._commande("review.comment.add", production_id=production_id,
+                       edit_version_id=depot["edit_version_id"], body=message,
+                       anchor={"type": "version", "message": message, "resume": list(resume)})
+        return {"production_id": production_id, "version": depot["version"],
+                "edit_version_id": depot["edit_version_id"], "resume": list(resume)}
+
+    def _attendre(self, production_id: str, version_attendue: int) -> dict[str, Any]:
+        courante = self._version(production_id)
+        if courante["version"] != version_attendue:
+            raise ConflictError(f"version attendue {version_attendue}, version courante {courante['version']}")
+        return courante
+
+    @contextmanager
+    def _verrou_lourd(self, *, attendre: bool = True) -> Iterator[bool]:
+        """Un seul rendu ou une seule transcription à la fois pour toute la racine.
+
+        ``attendre=False`` : ne bloque pas et donne ``False`` si le verrou est pris.
+        """
+        creer_prive(self.racine / "verrou-lourd")
+        with open(self.racine / "verrou-lourd", "a") as verrou:
+            try:
+                fcntl.flock(verrou, fcntl.LOCK_EX | (0 if attendre else fcntl.LOCK_NB))
+            except BlockingIOError:
+                yield False
+                return
+            yield True
+
+    @contextmanager
+    def _provisoire(self, dossier: Path, suffixe: str) -> Iterator[Path]:
+        """Chemin provisoire dans ``dossier`` (pour ``os.replace``), effacé s'il reste."""
+        _dossier_prive(dossier)
+        chemin = dossier / f".tmp-{uuid.uuid4().hex}{suffixe}"
+        try:
+            yield chemin
+        finally:
+            chemin.unlink(missing_ok=True)
+
+    # -- Opérations -----------------------------------------------------------
+
+    @_erreurs_claires
+    def creer_production(self, titre: str, *, ratio: str = "16:9", duree_cible_ms: int = 60_000,
+                         cle: Optional[str] = None) -> dict[str, Any]:
+        if ratio not in RATIOS:
+            raise InvalidRequest(f"ratio {ratio!r} inconnu (attendus : {', '.join(RATIOS)})")
+
+        def creer() -> dict[str, Any]:
+            resultat = self._commande("production.create", title=titre, target_ratio=ratio,
+                                      target_duration_ms=duree_cible_ms)
+            return {"production_id": resultat["production_id"]}
+
+        return self._une_fois(cle, ["creer_production", titre, ratio, duree_cible_ms], creer)
+
+    @_erreurs_claires
+    def lister_productions(self) -> list[dict[str, Any]]:
+        self._acces()
+        return [{"production_id": p["id"], "titre": p["title"], "etape": p["stage"], "ratio": p["target_ratio"]}
+                for p in self.bus.state.find("Production", workspace_id=self.workspace_id)]
+
+    @_erreurs_claires
+    def importer(self, production_id: str, chemin: Path | str, *, cle: Optional[str] = None) -> dict[str, Any]:
+        """Copie un fichier du dossier de dépôt, nommé par son SHA-256, en lecture seule."""
+        self._production(production_id)
+        self._exiger("media.register")
+        if self.depot is None:
+            raise PermissionDenied("aucun dossier de dépôt autorisé pour l'import")
+        source = (self.depot / chemin).resolve()  # liens symboliques résolus avant le contrôle
+        if not source.is_relative_to(self.depot):
+            raise InvalidRequest("fichier absent du dossier de dépôt autorisé")
+        try:
+            descripteur = _ouvrir_sous(self.depot, source.relative_to(self.depot).parts)
+        except OSError:
+            raise InvalidRequest("fichier absent du dossier de dépôt autorisé")
+        extension = source.suffix.lower()
+        if extension not in EXTENSIONS:
+            os.close(descripteur)
+            raise InvalidRequest(f"extension non prise en charge (attendues : {', '.join(sorted(EXTENSIONS))})")
+        dossier = self._dossier(production_id) / "originaux"
+        with os.fdopen(descripteur, "rb") as flux, self._provisoire(dossier, extension) as copie:
+            creer_prive(copie)
+            with copie.open("wb") as destination:
+                shutil.copyfileobj(flux, destination)
+            empreinte = _sha256(copie)
+            info = self.sonde(copie)
+            if min(info.duration_ms, info.width, info.height, info.fps) < 1:
+                raise InvalidRequest("ce fichier n'est pas une vidéo exploitable")
+            nom = empreinte + extension
+
+            def enregistrer() -> dict[str, Any]:
+                existant = next((a for a in self._assets(production_id)
+                                 if a["provenance"]["sha256"] == empreinte), None)
+                if existant is not None:
+                    self._original(production_id, existant)
+                    return {"media_asset_id": existant["id"], "sha256": empreinte,
+                            "duree_ms": existant["media"]["duration_ms"]}
+                if self._versions(production_id):
+                    raise InvalidRequest("le montage existe déjà : importer avant de monter")
+                if self.bus.state.get("Production", production_id)["stage"] == "draft":
+                    self._commande("production.transition", production_id=production_id, to_stage="ingest")
+                identifiant = self._commande(
+                    "media.register", provenance={"source": "upload", "sha256": empreinte, "immutable": True},
+                    media={"duration_ms": info.duration_ms, "fps": info.fps, "width": info.width,
+                           "height": info.height, "container": info.container},
+                    object_ref={**self._cle_objet("originals", production_id, nom),
+                                "size_bytes": copie.stat().st_size})["media_asset_id"]
+                os.chmod(copie, 0o400)
+                os.replace(copie, dossier / nom)
+                return {"media_asset_id": identifiant, "sha256": empreinte, "duree_ms": info.duration_ms}
+
+            return self._une_fois(cle, ["importer", production_id, empreinte], enregistrer)
+
+    @_erreurs_claires
+    def monter(self, production_id: str, *, message: str = "Premier montage",
+               cle: Optional[str] = None) -> dict[str, Any]:
+        """Transcrit les originaux puis dépose la version 1."""
+        message = _message(message)
+        demande = ["monter", production_id, message]
+        production = self._production(production_id)
+        fait = self._deja_fait(cle, demande)
+        if fait is not None:
+            return fait
+        self._exiger("edit.version.commit", production_id=production_id)
+        assets = self._assets(production_id)
+        if not assets:
+            raise InvalidRequest("aucun média : utiliser importer")
+        if self._versions(production_id):
+            raise ConflictError("le montage existe déjà : utiliser corriger")
+        sources, transcriptions, pauses = [], [], []
+        with self._verrou_lourd():
+            for rang, asset in enumerate(assets, 1):
+                original = self._original(production_id, asset)
+                sha, identifiant = asset["provenance"]["sha256"], f"src-{rang}"
+                sources.append({"id": identifiant, "media_asset_id": asset["id"], "sha256": sha,
+                                "object_ref": asset["object_ref"], "duration_ms": asset["media"]["duration_ms"],
+                                "width": asset["media"]["width"], "height": asset["media"]["height"],
+                                "fps": asset["media"]["fps"]})
+                dossier = self._dossier(production_id) / "transcriptions"
+                fichier = dossier / f"{sha}.json"
+                if not fichier.is_file():
+                    with tempfile.TemporaryDirectory(dir=self.racine, prefix="travail-") as travail:
+                        contenu = {"mots": self.moteur.transcrire(original, Path(travail), source_id=identifiant,
+                                                                   premier_id=len(transcriptions)),
+                                   "pauses": self.moteur.pauses(original)}
+                    with self._provisoire(dossier, ".json") as copie:
+                        creer_prive(copie)
+                        copie.write_text(json.dumps(contenu, ensure_ascii=False), "utf-8")
+                        os.replace(copie, fichier)
+                contenu = json.loads(fichier.read_text("utf-8"))
+                for mot in contenu["mots"]:
+                    transcriptions.append({**mot, "id": len(transcriptions), "source_id": identifiant})
+                pauses.extend({**p, "source_id": identifiant} for p in contenu["pauses"])
+
+        document = self.correction.document_initial(
+            transcriptions, sources, pauses, production_id=production_id, ratio=production["target_ratio"],
+            fps=50 if assets[0]["media"]["fps"] >= 49 else 25, titre=production["title"])
+
+        def deposer() -> dict[str, Any]:
+            if self._versions(production_id):
+                raise ConflictError("le montage existe déjà : utiliser corriger")
+            if [a["id"] for a in self._assets(production_id)] != [s["media_asset_id"] for s in sources]:
+                raise ConflictError("un média a été importé pendant le montage : relancer monter")
+            for source in sources:
+                sha = source["sha256"]
+                self._commande(
+                    "rendition.register", media_asset_id=source["media_asset_id"], kind="transcript",
+                    object_ref=self._cle_objet("transcripts", production_id, f"{sha}.json"),
+                    sha256=_sha256(self._dossier(production_id) / "transcriptions" / f"{sha}.json"))
+            return self._deposer(production_id, document, message, ["Premier montage à partir des médias importés."])
+
+        return self._une_fois(cle, demande, deposer)
+
+    @_erreurs_claires
+    def corriger(self, production_id: str, operations: Sequence[Mapping[str, Any]], message: str,
+                 version_attendue: int, *, cle: Optional[str] = None) -> dict[str, Any]:
+        """Applique les opérations à la version courante ; tout ou rien."""
+        self._production(production_id)
+        message = _message(message)
+        _entier(version_attendue, "version_attendue")
+        if not isinstance(operations, (list, tuple)):
+            raise InvalidRequest("operations : liste attendue")
+
+        def corriger() -> dict[str, Any]:
+            courante = self._attendre(production_id, version_attendue)
+            document, resume = self.correction.appliquer(
+                courante["document"], self._mots(production_id, courante["document"]), operations)
+            return self._deposer(production_id, document, message, resume)
+
+        return self._une_fois(cle, ["corriger", production_id, list(operations), message, version_attendue], corriger)
+
+    @_erreurs_claires
+    def revenir_a(self, production_id: str, version: int, *, version_attendue: Optional[int] = None,
+                  message: Optional[str] = None, cle: Optional[str] = None) -> dict[str, Any]:
+        """Nouvelle version identique à une version antérieure (« annuler »)."""
+        self._production(production_id)
+        _entier(version, "version")
+        if version_attendue is not None:
+            _entier(version_attendue, "version_attendue")
+        if message is not None:
+            message = _message(message)
+
+        def revenir() -> dict[str, Any]:
+            courante = (self._version(production_id) if version_attendue is None
+                        else self._attendre(production_id, version_attendue))
+            cible = self._version(production_id, version)
+            if cible["digest"] == courante["digest"]:
+                raise InvalidRequest(f"le montage est déjà identique à la version {version}")
+            return self._deposer(production_id, cible["document"], message or f"Revenir à la version {version}",
+                                 [f"Retour à la version {version}."])
+
+        return self._une_fois(cle, ["revenir_a", production_id, version, version_attendue, message], revenir)
+
+    @_erreurs_claires
+    def lister_versions(self, production_id: str) -> list[dict[str, Any]]:
+        self._production(production_id)
+        notes = {c["edit_version_id"]: c["anchor"]
+                 for c in self.bus.state.find("ReviewComment", production_id=production_id)
+                 if (c.get("anchor") or {}).get("type") == "version"}
+        approuvees: dict[str, bool] = {}
+        for decision in self.bus.state.find("Approval", production_id=production_id):
+            approuvees[decision["edit_version_id"]] = decision["decision"] == "approved"
+        return [{"version": v["version"], "edit_version_id": v["id"],
+                 "message": notes.get(v["id"], {}).get("message"), "resume": notes.get(v["id"], {}).get("resume", []),
+                 "cree_par": v["created_by"], "cree_le": v["created_at"],
+                 "duree_ms": v["document"]["duration_ms"], "approuvee": approuvees.get(v["id"], False)}
+                for v in self._versions(production_id)]
+
+    @_erreurs_claires
+    def lire_montage(self, production_id: str, version: Optional[int] = None) -> dict[str, Any]:
+        """Plans, mots et sous-titres avec leurs identifiants."""
+        production = self._production(production_id)
+        entite = self._version(production_id, version)
+        montage = self.correction.lire_montage(entite["document"], self._mots(production_id, entite["document"]))
+        return {"production_id": production_id, "version": entite["version"], "etape": production["stage"], **montage}
+
+    @_erreurs_claires
+    def previsualiser(self, production_id: str, version: Optional[int] = None) -> dict[str, Any]:
+        """Rendu au format de la production (le moteur n'a pas de qualité réduite)."""
+        production = self._production(production_id)
+        return self._rendre(production_id, version, production["target_ratio"])
+
+    @_erreurs_claires
+    def exporter(self, production_id: str, ratio: str, *, version: Optional[int] = None) -> dict[str, Any]:
+        self._production(production_id)
+        return self._rendre(production_id, version, ratio)
+
+    def _rendus(self, production_id: str) -> Iterator[Mapping[str, Any]]:
+        """Fichiers produits par les tâches ``render`` réussies de la production."""
+        for tache in self.bus.state.find("Task", production_id=production_id, state="succeeded"):
+            if tache["kind"] == "render":
+                yield from tache.get("output_refs") or []
+
+    def _effacer_restes(self) -> None:
+        """Sous le verrou lourd : ces fichiers viennent d'un processus arrêté."""
+        for reste in self.racine.glob("travail-*"):
+            shutil.rmtree(reste, ignore_errors=True)
+        for motif in ("ws_*/prod_*/rendus/.tmp-*", "ws_*/prod_*/transcriptions/.tmp-*"):
+            for reste in self.racine.glob(motif):
+                reste.unlink(missing_ok=True)
+
+    def _solder_interrompus(self) -> None:
+        """Sous le verrou lourd, aucun rendu n'est en cours : ce qui reste vient d'un processus tué."""
+        self._effacer_restes()
+        for production in self.bus.state.find("Production", workspace_id=self.workspace_id):
+            for tache in self.bus.state.find("Task", production_id=production["id"], state="pending"):
+                if tache["kind"] == "render":
+                    self._commande("task.complete", task_id=tache["id"], state="failed",
+                                   error="rendu interrompu (processus arrêté)")
+
+    def _rendre(self, production_id: str, version: Optional[int], ratio: str) -> dict[str, Any]:
+        """Un seul rendu par (version, format), écrit d'un coup, puis réutilisé.
+
+        Il n'est réutilisé que si une tâche ``render`` réussie porte son empreinte :
+        c'est la preuve qu'exige la publication.
+        """
+        if ratio not in RATIOS:
+            raise InvalidRequest(f"ratio {ratio!r} inconnu (attendus : {', '.join(RATIOS)})")
+        entite = self._version(production_id, version)
+        nom = f"v{entite['version']}-{ratio.replace(':', 'x')}.mp4"
+        sortie = self._dossier(production_id) / "rendus" / nom
+        resultat = {"chemin": str(sortie), "version": entite["version"], "ratio": ratio}
+        with self._verrou_lourd():
+            if sortie.is_file():
+                empreinte = _sha256(sortie)
+                if any((r["sha256"], r.get("edit_version_id"), r.get("ratio")) == (empreinte, entite["id"], ratio)
+                       for r in self._rendus(production_id)):
+                    return {**resultat, "sha256": empreinte, "reutilise": True}
+            self._exiger("task.enqueue", production_id=production_id, kind="render")
+            self._solder_interrompus()
+            document = entite["document"]
+            assets = {a["id"]: a for a in self._assets(production_id)}
+            medias = {s["id"]: self._original(production_id, assets[s["media_asset_id"]])
+                      for s in document["sources"]}
+            tache = self._commande("task.enqueue", production_id=production_id, kind="render")["task_id"]
+            try:
+                with self._provisoire(sortie.parent, ".mp4") as copie, \
+                        tempfile.TemporaryDirectory(dir=self.racine, prefix="travail-") as travail:
+                    self.moteur.rendre(document, medias, ratio, copie, Path(travail))
+                    if not copie.is_file() or not copie.stat().st_size:
+                        raise InvalidRequest("le moteur n'a produit aucun fichier")
+                    # Le moteur a lu les originaux : rien ne doit les avoir changés entre-temps.
+                    for source in document["sources"]:
+                        self._original(production_id, assets[source["media_asset_id"]])
+                    os.chmod(copie, 0o600)
+                    empreinte = _sha256(copie)
+                    os.replace(copie, sortie)
+            except BaseException as erreur:
+                self._commande("task.complete", task_id=tache, state="failed", error=str(erreur)[:500])
+                raise
+            self._commande("task.complete", task_id=tache, output_refs=[{
+                **self._cle_objet("exports", production_id, nom), "sha256": empreinte,
+                "edit_version_id": entite["id"], "ratio": ratio}])
+        return {**resultat, "sha256": empreinte, "reutilise": False}
+
+    @_erreurs_claires
+    def demander_approbation(self, production_id: str, *, cle: Optional[str] = None) -> dict[str, Any]:
+        """Passe la version courante en revue humaine."""
+        self._production(production_id)
+
+        def demander() -> dict[str, Any]:
+            courante = self._version(production_id)
+            self._commande("production.transition", production_id=production_id, to_stage="review")
+            return {"production_id": production_id, "version": courante["version"], "etape": "review"}
+
+        demande = ["demander_approbation", production_id]
+        return self._une_fois(cle, demande, demander)
+
+    @_erreurs_claires
+    def approuver(self, production_id: str, version: int, *, publication_id: Optional[str] = None,
+                  motif: Optional[str] = None, cle: Optional[str] = None) -> dict[str, Any]:
+        """Décision humaine sur la version que la personne a vue (la courante).
+
+        Avec ``publication_id``, elle couvre aussi le contenu exact de cette publication
+        (exigé quand le workspace impose l'approbation).
+        """
+        self._production(production_id)
+        if publication_id is not None and self._publication(publication_id)["production_id"] != production_id:
+            raise InvalidRequest("publication inconnue")
+        self._exiger("approval.decide", production_id=production_id)
+        _entier(version, "version")
+
+        def approuver() -> dict[str, Any]:
+            courante = self._attendre(production_id, version)
+            etape = self.bus.state.get("Production", production_id)["stage"]
+            if etape != "review" and not (etape == "approved" and publication_id):
+                raise InvalidRequest(f"production {etape!r} : l'approbation suit une demande d'approbation")
+            decision = {"production_id": production_id, "edit_version_id": courante["id"], "decision": "approved"}
+            if motif:
+                decision["reason"] = motif
+            if publication_id:
+                decision["publication_id"] = publication_id
+            approbation = self._commande("approval.decide", **decision)["approval_id"]
+            if etape == "review":
+                self._commande("production.transition", production_id=production_id, to_stage="approved")
+            return {"production_id": production_id, "version": version, "approval_id": approbation,
+                    "etape": "approved"}
+
+        return self._une_fois(cle, ["approuver", production_id, version, publication_id, motif], approuver)
+
+    # -- Publication -----------------------------------------------------------
+
+    def _publication(self, publication_id: str) -> dict[str, Any]:
+        publication = None
+        if isinstance(publication_id, str) and _PUBLICATION.fullmatch(publication_id):
+            publication = self.bus.state.get("Publication", publication_id)
+        try:
+            self._production(publication["production_id"] if publication else "")
+        except InvalidRequest:
+            raise InvalidRequest("publication inconnue") from None
+        return publication
+
+    @_erreurs_claires
+    def preparer_publication(self, production_id: str, version: int, integration: str | Mapping[str, Any],
+                             texte: str, date: Optional[str] = None, mode: str = "draft", *,
+                             ratio: Optional[str] = None, cle: Optional[str] = None) -> dict[str, Any]:
+        """Exporte la version courante et prépare sa publication (rien n'est envoyé).
+
+        ``integration`` : identifiant Postiz, ou ``{"integration_id", "network", "settings"}``.
+        """
+        production = self._production(production_id)
+        cible = {"integration_id": integration} if isinstance(integration, str) else dict(integration)
+        if not isinstance(cible.get("integration_id"), str) or not cible["integration_id"]:
+            raise InvalidRequest("integration_id obligatoire")
+        ratio = ratio or production["target_ratio"]
+        demande = ["preparer_publication", production_id, version, cible, texte, date, mode, ratio]
+        fait = self._deja_fait(cle, demande)
+        if fait is not None:
+            return fait
+        self._exiger("publication.enqueue", production_id=production_id)
+        _entier(version, "version")
+        if not isinstance(texte, str):
+            raise InvalidRequest("texte attendu")
+        if mode not in MODES or (mode == "schedule" and not date):
+            raise InvalidRequest(f"mode attendu : {', '.join(MODES)} (schedule exige une date)")
+        verifier_texte(texte)
+        export = self._rendre(production_id, self._attendre(production_id, version)["version"], ratio)
+
+        def preparer() -> dict[str, Any]:
+            champs = {"production_id": production_id, "target": cible, "caption": texte, "mode": mode,
+                      "edit_version_id": self._attendre(production_id, version)["id"],
+                      "export_sha256": export["sha256"]}
+            if date:
+                champs["date"] = date
+            identifiant = self._commande("publication.enqueue", **champs)["publication_id"]
+            return {"publication_id": identifiant, "version": version, "export_sha256": export["sha256"],
+                    "etat": "draft"}
+
+        return self._une_fois(cle, demande, preparer)
+
+    @_erreurs_claires
+    def publier(self, publication_id: str, *, cle: Optional[str] = None) -> dict[str, Any]:
+        """Met en file ; l'envoi est fait par :meth:`livrer_publications`."""
+        production_id = self._publication(publication_id)["production_id"]
+
+        def publier() -> dict[str, Any]:
+            resultat = self._commande("publication.publish", production_id=production_id,
+                                      publication_id=publication_id)
+            return {"publication_id": publication_id, "etat": resultat["state"],
+                    "sans_approbation": resultat["sans_approbation"]}
+
+        return self._une_fois(cle, ["publier", publication_id], publier)
+
+    @_erreurs_claires
+    def etat_publication(self, publication_id: str) -> dict[str, Any]:
+        publication = self._publication(publication_id)
+        version = self.bus.state.get("EditVersion", publication["edit_version_id"])["version"]
+        return {"publication_id": publication_id, "production_id": publication["production_id"],
+                "version": version, "etat": publication["state"], "mode": publication.get("mode") or "draft",
+                "date": publication.get("date"), "texte": publication.get("caption"),
+                "integration": publication["target"], "erreur": publication.get("error"),
+                "sans_approbation": publication.get("sans_approbation"),
+                "external_post_id": publication.get("external_post_id")}
+
+    def _export_de(self, publication: Mapping[str, Any]) -> Path:
+        production_id = publication["production_id"]
+        for rendu in self._rendus(production_id):
+            nom = rendu["key"].rsplit("/", 1)[-1]
+            if (rendu["sha256"] == publication.get("export_sha256") and _RENDU.fullmatch(nom)
+                    and rendu.get("edit_version_id") == publication["edit_version_id"]):
+                return self._dossier(production_id) / "rendus" / nom
+        raise IntegrityError("export introuvable pour cette publication")
+
+    @_erreurs_claires
+    def livrer_publications(self, client_pour: Callable[[str], Any] = client_depuis_env) -> list[dict[str, Any]]:
+        """Envoie à Postiz les publications en file du workspace. Jamais un outil d'agent.
+
+        Sans ``POSTIZ_URL`` et ``POSTIZ_API_KEY_<workspace>``, elles restent ``queued`` avec
+        l'erreur « en attente de configuration Postiz ».
+        """
+        if isinstance(self.principal, AgentPrincipal):
+            raise PermissionDenied("la livraison n'est pas ouverte à un agent")
+        self._acces()
+        livreur = Livreur(self.bus, self._export_de, client_pour)
+        miennes = {p["id"] for p in self.bus.state.find("Production", workspace_id=self.workspace_id)}
+        resultats = []
+        for publication in self.bus.state.all("Publication"):
+            if publication["production_id"] in miennes and publication["state"] in ("queued", "sending", "uncertain"):
+                try:
+                    livreur.livrer(publication["id"])
+                except Exception as erreur:  # une publication fautive n'arrête pas la file
+                    resultats.append({**self.etat_publication(publication["id"]),
+                                      "erreur": f"livraison impossible ({type(erreur).__name__})"})
+                    continue
+                resultats.append(self.etat_publication(publication["id"]))
+        return resultats
+
+    # -- Délégation ------------------------------------------------------------
+
+    @_erreurs_claires
+    def deleguer(self, agent: str, *, expire_le: str,
+                 permissions: Sequence[str] = PERMISSIONS_AGENT) -> str:
+        """Un humain délègue à ``agent`` une partie de ses droits jusqu'à ``expire_le`` (ISO 8601)."""
+        role = self.bus.state.role_for(self.workspace_id, self.principal.subject)
+        return self._commande("delegation.grant", agent=agent, expires_at=expire_le,
+                              permissions=[p for p in permissions if role in COMMAND_SPECS[p].roles])["delegation_id"]
+
+    @_erreurs_claires
+    def revoquer(self, delegation_id: str) -> None:
+        self._commande("delegation.revoke", delegation_id=delegation_id)
