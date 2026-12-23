@@ -594,6 +594,11 @@ class Atelier:
             etape = self.bus.state.get("Production", production_id)["stage"]
             if etape != "edit" and etape not in _VERS_MONTAGE:
                 raise InvalidRequest(f"production {etape!r} : le montage n'est plus modifiable")
+            # Mêmes droits que l'enregistrement.
+            if etape != "edit":
+                self._exiger("production.transition", production_id=production_id, to_stage=_VERS_MONTAGE[etape])
+            self._exiger("edit.version.commit", production_id=production_id)
+            self._exiger("review.comment.add", production_id=production_id)
             _, resume, avant, apres, zones = self._appliquer(production_id, courante, operations)
             return {"production_id": production_id, "version": courante["version"], "simulation": True,
                     "resume": resume, **parole.touche(avant, apres),

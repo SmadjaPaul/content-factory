@@ -51,11 +51,11 @@ def alertes(zones: Sequence[Mapping[str, Any]], avant: Mapping[str, Any], apres:
         return {(z["source_id"], z["debut_ms"]): sorted((x["debut_ms"], x["fin_ms"]) for x in z["entendu"])
                 for z in entendues(zones, montage["plans"])}
 
-    anciennes = portions(avant)
+    anciennes, nouvelles = portions(avant), portions(apres)
     phrases = []
     for zone in entendues(zones, apres["plans"]):
         cle = (zone["source_id"], zone["debut_ms"])
-        if portions(apres)[cle] == anciennes.get(cle):
+        if nouvelles[cle] == anciennes.get(cle):
             continue
         restes = ", ".join(f"{x['debut_ms'] / 1000:.2f} à {x['fin_ms'] / 1000:.2f} s ({x['plan']})"
                            for x in zone["entendu"])
@@ -73,6 +73,7 @@ def _plans(montage: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
         resultat[p["id"]] = {
             "in_ms": p["in_ms"], "out_ms": p["out_ms"], "gain_db": p["gain_db"],
             "x": p.get("x"), "y": p.get("y"),
+            **({"pause_avant_ms": p["pause_avant_ms"]} if "pause_avant_ms" in p else {}),
             "pause_debut_ms": dedans[0][0] - p["in_ms"] if dedans else None,
             "pause_fin_ms": p["out_ms"] - dedans[-1][1] if dedans else None}
     return resultat

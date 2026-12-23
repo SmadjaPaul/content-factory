@@ -540,6 +540,23 @@ class Essai(Cas):
         self.assertEqual(self.appels("rendre"), 0)
         self.assertEqual(agent.corriger(production, supprimer(0, 1), "coupe", 1)["resume"], essai["resume"])
 
+    def test_simuler_montre_la_pause(self):
+        production = self.monte()
+        essai = self.alice.corriger(production, [{"op": "ajouter_pause", "avant_mot": 3, "duree_ms": 500}],
+                                    "un temps", 1, simuler=True)
+        self.assertIn(520, [p["apres"].get("pause_avant_ms") for p in essai["plans"] if p["apres"]])
+        self.assertGreater(essai["duree_ms"]["apres"], essai["duree_ms"]["avant"])
+
+    def test_simuler_exige_les_droits_d_enregistrement(self):
+        production = self.monte()
+        # Sans edit.version.commit, l'atelier ne s'ouvre même pas.
+        delegation = self.alice.deleguer("sans-note", expire_le=FUTUR)
+        scopes = tuple(p for p in self.alice.bus.state.get("Delegation", delegation)["permissions"]
+                       if p != "review.comment.add")
+        agent = self.atelier(AgentPrincipal("sans-note", scopes=scopes, delegation_id=delegation))
+        with self.assertRaises(CommandeRefusee):
+            agent.corriger(production, supprimer(0, 0), "coupe", 1, simuler=True)
+
     def test_parole_non_transcrite_signalee_et_retirable(self):
         class Moteur(FauxMoteur):
             def transcrire(self, *args, **kwargs):

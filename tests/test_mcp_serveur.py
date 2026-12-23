@@ -490,6 +490,14 @@ class ServeurMcp(Cas):
         self.session(scenario, env={"CF_TEST_LENTEUR": "1.5"}, attente=0.3)
         self.assertEqual(self.appels("rendre") - avant, 2)
 
+    def test_rendu_sans_montage_refuse_clairement(self):
+        async def scenario(appeler, client):
+            production = (await self.ok(appeler, "creer_production", titre="Vide"))["production_id"]
+            for nom, options in (("exporter", {"ratio": "16:9"}), ("previsualiser", {})):
+                await self.refus(appeler, "aucun montage", nom, production_id=production, **options)
+
+        self.session(scenario, attente=0)
+
     async def patienter(self, appeler, nom, **arguments):
         while True:
             resultat = await self.ok(appeler, nom, **arguments)

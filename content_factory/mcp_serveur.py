@@ -113,7 +113,8 @@ def _outils() -> dict[str, tuple[str, dict[str, Any]]]:
             "Traduire soi-même la demande de la personne en opérations et la recopier dans « message ». "
             "Dès qu'une demande comporte un choix, essayer d'abord avec « simuler »: true (même résumé et "
             "mêmes avertissements, partie touchée relue, aucune version), puis enregistrer une seule fois : "
-            "une demande = une version. " + DONNEES,
+            "une demande = une version. « ajouter_pause » marque un temps avant un mot : duree_ms en "
+            "millisecondes, 0 retire la pause. " + DONNEES,
             _schema_corriger()),
         "revenir_a": (
             "Annule : crée une nouvelle version identique à une version antérieure.",
@@ -215,6 +216,7 @@ class Serveur:
         self.travaux: dict[str, Future] = {}
         #: Rendus demandés sans « version » : demande -> (version figée au premier appel, clé du travail).
         self.figees: dict[str, tuple[int, str]] = {}
+        self._verrou_figees = threading.Lock()  # écrit par les fils de travail et la boucle
 
     def outils(self) -> dict[str, tuple[str, dict[str, Any]]]:
         """Les outils de ce lancement : ce qui n'y est pas ne peut pas être appelé."""
@@ -265,7 +267,8 @@ class Serveur:
             if nom in ("previsualiser", "exporter") and "version" not in arguments:
                 # Sans cela, chaque nouvelle version créée pendant le rendu en relancerait un autre.
                 demande = json.dumps([nom, arguments], sort_keys=True)
-                version, ancienne = self.figees.get(demande, (None, ""))
+                with self._verrou_figees:
+                    version, ancienne = self.figees.get(demande, (None, ""))
                 travail = self.travaux.get(ancienne)
                 if travail and travail.done() and time.monotonic() - travail.fini > 2 * self.attente_s:
                     version = None  # résultat jamais relu : la demande repart de la version courante
@@ -273,9 +276,8 @@ class Serveur:
                     versions = atelier.lister_versions(arguments["production_id"])
                     version = versions[-1]["version"] if versions else None
                 if version is None:
-                    demande = None
-                else:
-                    arguments["version"] = version
+                    raise InvalidRequest("aucun montage : utiliser monter")
+                arguments["version"] = version
             fichier = None
             if nom == "importer" and atelier.depot is not None:
                 try:  # un fichier remplacé sous le même nom est une autre demande
@@ -285,7 +287,8 @@ class Serveur:
                     pass
             cle = json.dumps([nom, arguments, fichier], sort_keys=True)
             if demande:
-                self.figees[demande] = (arguments["version"], cle)
+                with self._verrou_figees:
+                    self.figees[demande] = (arguments["version"], cle)
             return cle
 
         return self._avec_atelier(cle)
@@ -334,7 +337,9 @@ class Serveur:
             figee = {"version": arguments["version"]} if nom in ("previsualiser", "exporter") else {}
             return {"etat": "en_cours", "message": SUITE, **figee}
         self.travaux.pop(cle, None)
-        self.figees = {d: f for d, f in self.figees.items() if f[1] != cle}
+        with self._verrou_figees:
+            for demande in [d for d, f in self.figees.items() if f[1] == cle]:
+                del self.figees[demande]
         return travail.result()
 
 
