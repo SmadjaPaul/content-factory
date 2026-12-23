@@ -53,6 +53,14 @@ schema  # schéma JSON des arguments {"operations": [...]}
   corrigée se reprend en entier.
 - `corriger_sous_titre` avertit quand la ligne ne couvre qu'une partie de la phrase.
 
+## Contrôles après chaque opération
+
+Sinon la demande est refusée : aucun mot entendu deux fois, ordre de lecture inchangé sauf
+déplacement demandé, aucune plage de la source jouée deux fois (`rallonger` s'arrête au plan
+voisin et le dit), chaque scission conservée (`correction.scissions` : ids des mots qui ouvrent un
+plan). Un texte corrigé s'affiche ; une coupe ou un déplacement qui le sépare est dit dans le
+résumé, et les mots reprennent leur texte d'origine.
+
 « Annuler » est une nouvelle version identique à une ancienne : c'est le service d'application
 qui le fait.
 
@@ -83,15 +91,15 @@ qui le fait.
 
 ## Limites
 
-- Un bord de coupe ne tombe pas dans un mot conservé : sans image dans la pause, il entame le
-  mot retiré (moins d'une image). Il entre dans un mot conservé, d'une demi-image au plus, quand
-  les deux côtés sont gardés (scission, déplacement) ou quand le mot retiré est trop court. Le
-  résumé le dit dans les deux cas. Des mots qui se chevauchent ajoutent leur chevauchement.
+- Un bord ne passe jamais le milieu d'un mot : chaque mot garde son plan. Sans image dans la
+  pause, il entame le mot retiré ; il entre dans un mot conservé quand les deux côtés sont gardés
+  ou quand le mot retiré est trop court. Le résumé le dit. S'il n'existe aucune image entre les
+  milieux des deux mots, la demande est refusée.
 - Les bords suivent les dates de la transcription : un mot mal daté reste mal coupé.
 - Seuls les documents faits par `document_initial` sont corrigeables : ni transitions, ni
   overlays, ni vitesse modifiée.
 - La limite de 42 caractères par ligne ne s'applique pas à un texte corrigé.
-- `rallonger` ne répète jamais un mot déjà monté.
+- `rallonger` ne répète ni un mot ni une image déjà montés, et ne traverse pas une scission.
 - `retablir_mots` recoupe les silences d'au moins `couper_ms`, même gardés au départ grâce aux
   `pauses`.
 - Les opérations par phrases sont essayées en mémoire sur les mots d'une vraie vidéo, sans
