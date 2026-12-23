@@ -100,6 +100,9 @@ qui le fait.
   pause, il entame le mot retiré ; il entre dans un mot conservé quand les deux côtés sont gardés
   ou quand le mot retiré est trop court. Le résumé le dit. S'il n'existe aucune image entre les
   milieux des deux mots, la demande est refusée.
+- Un montage fait par une version antérieure peut contenir un son répété : certaines corrections du
+  plan touché sont alors refusées. Une correction de texte qu'il affichait au milieu d'un mot rétabli
+  est masquée à la première opération, et le résumé le dit.
 - Les bords suivent les dates de la transcription : un mot mal daté reste mal coupé.
 - Seuls les documents faits par `document_initial` sont corrigeables : ni transitions, ni
   overlays, ni vitesse modifiée.

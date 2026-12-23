@@ -503,6 +503,18 @@ class TestParPhrases(Cas):
         self.assertIn("« XX YY » entamée ou séparée", resume[0])
         self.assertEqual(textes(self.document), textes(rendu))
 
+    def test_ancien_document_zone_masquee_a_la_premiere_operation(self):
+        coupe = self.appliquer(self.document, mots_op("supprimer_mots", 1, 1), mots=JEUX)
+        corrige = self.appliquer(coupe, mots_op("corriger_texte", 0, 2, texte="XX YY"), mots=JEUX)
+        ancien = self.appliquer(corrige, mots_op("retablir_mots", 1, 1), mots=JEUX)
+        # L'ancienne version laissait la correction à l'écran autour du mot rétabli.
+        mots = piste(ancien, "subtitle")["cues"][0]["words"]
+        mots[0]["text"], mots[2]["text"] = "XX YY", ""
+        _, resume = appliquer(ancien, JEUX, [{"op": "volume", "clip_id": None, "gain_db": 2},
+                                             {"op": "volume", "clip_id": None, "gain_db": 3}])
+        self.assertIn("« XX YY » entamée ou séparée", resume[0])
+        self.assertNotIn("XX YY", resume[1])
+
     def test_ligne_partielle_signalee(self):
         _, resume = self.appliquer_resume(self.document, {"op": "corriger_sous_titre", "sous_titre_id": 0,
                                                           "texte": "Cela vaut pour tous."})

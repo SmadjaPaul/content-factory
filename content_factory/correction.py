@@ -984,6 +984,14 @@ def document_initial(
     return montage.ecrire(document)
 
 
+def _zones_ecrites(document: Mapping[str, Any]) -> set[tuple[int, ...]]:
+    """Zones corrigées affichées par les sous-titres du document, même écrit par une version antérieure."""
+    textes = {w["id"]: w["text"] for p in document["tracks"] if p["kind"] == "subtitle"
+              for c in p["cues"] for w in c["words"]}
+    return {tuple(z["mots"]) for z in document["correction"]["texte"]
+            if all(i in textes for i in z["mots"]) and textes[z["mots"][0]] == z["texte"]}
+
+
 @_sans_surprise
 def appliquer(
     document: Mapping[str, Any],
@@ -999,6 +1007,7 @@ def appliquer(
         raise InvalidRequest("liste d'opérations non vide attendue")
     montage = _lire(document, mots)
     resume = []
+    ecrites = _zones_ecrites(document)
     for numero, operation in enumerate(operations, 1):
         nom = operation.get("op") if isinstance(operation, Mapping) else None
         if not isinstance(nom, str) or nom not in _OPERATIONS:
@@ -1010,7 +1019,7 @@ def appliquer(
         if erreurs:
             raise InvalidRequest(f"opération {numero} ({nom}) : {'; '.join(erreurs)}")
         montage.cues()
-        montrees = montage.montrees
+        montrees = montage.montrees | (ecrites if numero == 1 else set())
         bords, plans = montage.bords(), {p["id"]: (p["in_ms"], p["out_ms"]) for p in montage.plans}
         lecture = montage.lecture()
         try:
