@@ -14,6 +14,9 @@
   </header>
   <p class="avertissement">Essai local. Choisir un utilisateur de test <strong>n'est pas une connexion sécurisée</strong> : toute personne qui utilise ce navigateur peut choisir n'importe lequel.</p>
   <p id="erreur" class="erreur" role="alert" hidden></p>
+  <div id="agent" class="avertissement" role="status" hidden>
+    <span id="agent-message"></span> <code id="agent-commande"></code>
+  </div>
   <main>
     <section id="accueil" hidden>
       <h1>Qui êtes-vous ?</h1>
@@ -62,6 +65,7 @@
               <button type="button" id="valider">Valider cette version</button>
               <button type="button" id="revenir" class="discret">Revenir à cette version</button>
             </div>
+            <p id="pourquoi" class="vide" hidden>C'est déjà la dernière version : choisissez-en une plus ancienne pour y revenir.</p>
           </section>
 
           <section id="correction" class="carte">

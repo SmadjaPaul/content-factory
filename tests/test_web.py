@@ -5,8 +5,11 @@ import json
 import os
 import re
 import shlex
+import shutil
+import signal
 import socket
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -30,7 +33,10 @@ message = sys.stdin.read().split("--- DEMANDE ---\\n", 1)[1].strip()
 config = json.loads(Path(sys.argv[1]).read_text())["mcpServers"]["content_factory"]
 args = config["args"][2:]
 o = dict(zip(args[::2], args[1::2]))
-Path(sys.argv[2]).write_text(json.dumps({"message": message, "args": o, "argv": sys.argv}))
+Path(sys.argv[2]).write_text(json.dumps({"message": message, "args": o, "argv": sys.argv, "pid": os.getpid(),
+    "postiz": sorted(n for n in os.environ if n.startswith("POSTIZ_"))}))
+if message == "survivant":
+    time.sleep(8)
 if message == "echec":
     print("detail " + o["--racine"], file=sys.stderr); sys.exit(3)
 if message == "deconnecte":
@@ -44,6 +50,8 @@ atelier = Atelier(Path(o["--racine"]), None, AgentPrincipal(o["--agent"], scopes
                   delegation_id=o["--delegation"]), depot=Path(o["--depot"]), workspace_id=o["--workspace"],
                   sonde=lambda p: None)
 production = os.environ["CF_PRODUCTION"]
+if message.startswith("ailleurs "):
+    production = message.split()[1]
 version = atelier.lister_versions(production)[-1]["version"]
 atelier.corriger(production, [{"op": "supprimer_mots", "premier_mot": 0, "dernier_mot": 0}], message, version)
 print("Fait.")
@@ -242,7 +250,7 @@ class Parcours(Cas):
         with mock.patch("sys.stderr"):
             d = self.demander(a, pid, "deconnecte")
         self.assertEqual(d["etat"], "bloque")
-        self.assertIn("/login", d["raison"])
+        self.assertIn("auth login", d["raison"])
         self.app.delai_agent_s = 0.5
         debut = time.monotonic()
         with mock.patch("sys.stderr"):
@@ -253,8 +261,8 @@ class Parcours(Cas):
 
     def test_commande_par_defaut(self):
         self.app.commande_agent = None
-        with mock.patch.object(web.shutil, "which", return_value="/bin/claude"), \
-                mock.patch.object(web.importlib.util, "find_spec", return_value=object()):
+        with mock.patch.object(web, "trouver_claude", return_value="/bin/claude"), \
+                mock.patch.object(self.app, "etat_agent", return_value={"pret": True}):
             commande = self.app._commande_agent(Path("mcp.json"))
         self.assertEqual(commande[:2], ["/bin/claude", "-p"])
         self.assertIn("--strict-mcp-config", commande)
@@ -262,7 +270,7 @@ class Parcours(Cas):
         outils = commande[commande.index("--allowedTools") + 1].split(",")
         self.assertTrue(all(o.startswith("mcp__content_factory__") for o in outils), outils)
         self.assertNotRegex(" ".join(commande), r"Bash|Read|Write|WebFetch|approuver|publier|skip-permissions")
-        with mock.patch.object(web.shutil, "which", return_value=None):
+        with mock.patch.object(web, "trouver_claude", return_value=None):
             with self.assertRaises(web.Refus):
                 self.app._commande_agent(Path("mcp.json"))
 
@@ -450,6 +458,281 @@ class Securite(Cas):
             self.assertNotIn(interdit, script)
         for nom in ("index.html", "app.css", "app.js"):
             self.assertNotRegex((web.PAGE / nom).read_text(), r"(https?:)?//[a-z0-9-]+\.[a-z]{2,}")
+
+
+#: Vrai serveur dans son propre processus, moteur et sonde factices.
+SERVEUR = '''
+import sys
+from pathlib import Path
+from content_factory import atelier, web
+from tests.test_atelier import FauxMoteur, sonde
+atelier.FfmpegToolchain = lambda: type("S", (), {"probe": staticmethod(sonde)})()
+web.MakeMyClip = lambda: FauxMoteur(Path(sys.argv[2]))
+sys.exit(web.main(["--racine", sys.argv[1], "--port", "0"]))
+'''
+
+
+def vivant(pid):
+    ps = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    return bool(ps.stdout.strip()) and not ps.stdout.strip().startswith("Z")
+
+
+def attendre(condition, delai=20):
+    fin = time.monotonic() + delai
+    while not condition():
+        if time.monotonic() > fin:
+            raise AssertionError("condition jamais remplie")
+        time.sleep(0.05)
+
+
+class ArretBrutal(Cas):
+    """Point 1 : de vrais processus tués."""
+
+    def _tuer_pendant_un_agent(self, numero):
+        a = self.client()
+        pid_production = self.production(a)
+        self.serveur.shutdown()
+        self.app.arreter()
+        env = {**os.environ, "CF_AGENT_COMMANDE": self.app.commande_agent}
+        serveur = subprocess.Popen([sys.executable, "-c", SERVEUR, str(self.tmp / "donnees"),
+                                    str(self.tmp / "appels.txt")], env=env, cwd=env["PYTHONPATH"],
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        self.addCleanup(serveur.wait)
+        self.addCleanup(serveur.kill)
+        self.addCleanup(serveur.stdout.close)
+        port = int(serveur.stdout.readline().split("127.0.0.1:")[1].split("/")[0])
+        client = Client(port).connecter("alice")
+        demande = client.json("POST", f"/api/productions/{pid_production}/demandes", {"message": "survivant"})[1]["id"]
+        attendre(lambda: self.trace_agent.is_file() and self.trace_agent.read_text().endswith("}"))
+        agent = json.loads(self.trace_agent.read_text())["pid"]
+        serveur.send_signal(numero)
+        serveur.wait(timeout=15)
+        return pid_production, demande, agent
+
+    def _verifier(self, production, demande, agent):
+        app = web.Application(self.tmp / "donnees", self.moteur, sonde=sonde)
+        self.addCleanup(app.arreter)
+        attendre(lambda: not vivant(agent), 5)
+        ligne = app.travail("alice", demande, "correction")
+        self.assertEqual((ligne["etat"], ligne["raison"]), ("echec", web.INTERROMPU))
+        atelier = app.atelier("alice")
+        self.addCleanup(atelier.fermer)
+        self.assertEqual(len(atelier.lister_versions(production)), 1)
+        self.assertTrue(all(d.get("revoked_at") for d in atelier.bus.state.all("Delegation")))
+        self.assertEqual(list(app.prive.glob("agent-*")), [])
+
+    def test_sigkill(self):
+        production, demande, agent = self._tuer_pendant_un_agent(signal.SIGKILL)
+        self.assertTrue(vivant(agent), "l'agent survit au serveur tué : c'est le cas à traiter")
+        self._verifier(production, demande, agent)
+
+    def test_sigterm(self):
+        production, demande, agent = self._tuer_pendant_un_agent(signal.SIGTERM)
+        attendre(lambda: not vivant(agent), 5)
+        self._verifier(production, demande, agent)
+
+    def test_sighup(self):
+        production, demande, agent = self._tuer_pendant_un_agent(signal.SIGHUP)
+        attendre(lambda: not vivant(agent), 5)
+        self._verifier(production, demande, agent)
+
+    def test_un_pid_reattribue_est_epargne(self):
+        def dormir(*arguments):
+            p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", *arguments],
+                                 start_new_session=True)
+            self.addCleanup(p.wait)
+            self.addCleanup(p.kill)
+            return p
+
+        autre, notre, orphelin = dormir(), dormir(), dormir("agent-page-dem_x")
+        web._tuer_orphelins(autre.pid, "Thu Jan  1 00:00:00 1970", "agent-page-dem_y")
+        self.assertIsNone(autre.poll())
+        web._tuer_orphelins(notre.pid, web._heure_de_demarrage(notre.pid), "agent-page-dem_y")
+        self.assertEqual(notre.wait(5), -signal.SIGKILL)
+        web._tuer_orphelins(None, None, "agent-page-dem_x")
+        self.assertEqual(orphelin.wait(5), -signal.SIGKILL)
+        self.assertIsNone(autre.poll())
+
+
+#: CLI ``claude`` factice : ``auth status`` puis un appel ``-p`` en flux JSON.
+CLAUDE = '''#!/bin/sh
+if [ "$1" = auth ]; then echo "{\\"loggedIn\\": $(cat "$(dirname "$0")/connecte")}"; exit 0; fi
+D="$(dirname "$0")"
+printf '%s\\n' "$@" > "$D/argv"
+ls -A . > "$D/dossier"
+env | cut -d= -f1 > "$D/noms"
+echo "$CLAUDE_CODE_DISABLE_CLAUDE_MDS$CLAUDE_CODE_DISABLE_AUTO_MEMORY" > "$D/memoire"
+cat > /dev/null
+echo '{"type":"system","subtype":"init","tools":["mcp__content_factory__lire_montage"]}'
+echo '{"type":"result","result":"Je ne peux pas.","permission_denials":[{"tool_name":"Bash"}]}'
+'''
+
+
+class Retours(Cas):
+    """Relecture de la PR 31, points 2 à 10."""
+
+    def faux_claude(self, connecte="true"):
+        dossier = self.tmp / "Application Support" / "claude dir"
+        dossier.mkdir(parents=True, exist_ok=True)
+        (dossier / "claude").write_text(CLAUDE)
+        (dossier / "claude").chmod(0o700)
+        (dossier / "connecte").write_text(connecte)
+        return dossier
+
+    def test_2_une_seule_production(self):
+        a = self.client()
+        visee, autre = self.production(a, "Visée"), self.production(a, "Autre", contenu=b"autre rush")
+        d = self.demander(a, visee, "coupe")
+        args = json.loads(self.trace_agent.read_text())["args"]
+        self.assertEqual((args["--production"], args["--outils"]), (visee, "correction"))
+        self.assertEqual(d["etat"], "fait")
+        # Un serveur MCP qui ne bornerait rien : la page le voit après coup.
+        d = self.demander(a, visee, f"ailleurs {autre}")
+        self.assertEqual(d["etat"], "echec")
+        self.assertIn("« Autre »", d["raison"])
+
+    def test_3_cli_connexion_mcp_et_postiz(self):
+        dossier = self.faux_claude("false")
+        a = self.client()
+        pid = self.production(a)
+        self.app.commande_agent = None
+        env = {"CF_CLAUDE": str(dossier / "claude"), "POSTIZ_API_KEY_X": "valeur-d-essai",
+               "POSTIZ_URL": "http://localhost:9", "CF_AGENT_MODELE": ""}
+        with mock.patch.dict("os.environ", env), mock.patch.object(web, "_mcp_disponible", return_value=True), \
+                mock.patch("sys.stderr"):
+            d = self.demander(a, pid, "coupe")
+            self.assertEqual(d["etat"], "bloque")
+            self.assertIn(f"{shlex.quote(str(dossier / 'claude'))} auth login", d["raison"])
+            agent = a.json("GET", "/api/productions")[1]["agent"]
+            self.assertFalse(agent["pret"])
+            self.assertTrue(agent["commande"].endswith(" auth login"))
+            (dossier / "connecte").write_text("true")
+            a.json("POST", f"/api/demandes/{d['id']}/relancer")
+            self.travailler()
+        argv = (dossier / "argv").read_text().split("\n")
+        self.assertEqual(argv[argv.index("--model") + 1], "sonnet")
+        noms = (dossier / "noms").read_text().split()
+        self.assertFalse([n for n in noms if n.startswith("POSTIZ_")])
+        # Point 9 : dossier vide, ni CLAUDE.md ni mémoire.
+        self.assertEqual((dossier / "dossier").read_text(), "")
+        self.assertEqual((dossier / "memoire").read_text().strip(), "11")
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "")
+        self.assertEqual(a.json("GET", f"/api/demandes/{d['id']}")[1]["reponse"], "Je ne peux pas.")
+        # Sans le paquet mcp dans l'interpréteur choisi : en attente.
+        with mock.patch.dict("os.environ", {**env, "CF_MCP_PYTHON": "/usr/bin/false"}):
+            self.assertFalse(web._mcp_disponible())
+            etat = self.app.etat_agent(neuf=True)
+        self.assertFalse(etat["pret"])
+        self.assertIn("mcp", etat["message"])
+
+    def test_3_recherche_de_la_cli(self):
+        maison = self.tmp / "maison"
+        livree = maison / "Library/Application Support/Claude/claude-code-fixed/a/claude.app/Contents/MacOS/claude"
+        livree.parent.mkdir(parents=True)
+        livree.write_text("#!/bin/sh\n")
+        livree.chmod(0o700)
+        vide = {"HOME": str(maison), "PATH": "/nulle-part", "CF_CLAUDE": ""}
+        with mock.patch.dict("os.environ", vide), mock.patch.object(web.sys, "platform", "darwin"):
+            self.assertEqual(web.trouver_claude(), str(livree))
+            self.assertEqual(web.commande_de_connexion(str(livree)),
+                             f'"$HOME/{livree.relative_to(maison)}" auth login')
+            dossier = self.faux_claude()
+            with mock.patch.dict("os.environ", {"PATH": str(dossier)}):
+                self.assertEqual(web.trouver_claude(), str(dossier / "claude"))
+                self.assertEqual(web.commande_de_connexion(str(dossier / "claude")), "claude auth login")
+            with mock.patch.dict("os.environ", {"CF_CLAUDE": str(livree), "PATH": str(dossier)}):
+                self.assertEqual(web.trouver_claude(), str(livree))
+
+    def test_3_lancer_sh(self):
+        racine = Path(web.__file__).parent.parent
+        outils, venv, journal = self.tmp / "outils", self.tmp / "venv", self.tmp / "lancement"
+        outils.mkdir()
+        faux = self.tmp / "python"
+        # Ce « python » note ses appels ; ``-m venv`` crée une copie de lui-même sans le paquet mcp.
+        faux.write_text(f'''#!/bin/sh
+echo "$0 $*" >> "{journal}"
+case "$*" in
+  "-m venv "*) mkdir -p "$3/bin"; cp "{faux}" "$3/bin/python" ;;
+  "-c import mcp") test -e "{self.tmp}/installe" ;;
+  "-m pip install"*) touch "{self.tmp}/installe" ;;
+esac
+''')
+        faux.chmod(0o700)
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(self.tmp), "CF_PYTHON": str(faux), "CF_VENV": str(venv),
+               "CF_OUTILS": str(outils)}
+        for attendu in (1, 1):  # la seconde fois, rien à installer
+            fait = subprocess.run([str(racine / "lancer.sh"), "--port", "1"], env=env, capture_output=True,
+                                  text=True, timeout=60)
+            self.assertEqual(fait.returncode, 0, fait.stderr)
+            appels = journal.read_text()
+            self.assertEqual(appels.count("-m pip install"), attendu, appels)
+        self.assertIn("mcp==", appels)
+        self.assertIn(f"{venv}/bin/python -m content_factory.web --port 1", appels)
+
+    def test_4_restes_effaces_au_demarrage(self):
+        self.app.arreter()
+        (self.app.depots / "alice" / "moitie.mp4").write_bytes(b"x")
+        (self.app.prive / "agent-abc").mkdir()
+        app = web.Application(self.tmp / "donnees", self.moteur, sonde=sonde)
+        self.addCleanup(app.arreter)
+        self.assertEqual(list(app.depots.glob("*/*")) + list(app.prive.glob("agent-*")), [])
+
+    def test_5_ancien_onglet(self):
+        a = self.client()
+        pid = self.production(a)
+        a.json("POST", "/api/connexion", {"utilisateur": "bruno"})
+        for methode, chemin in (("GET", "/api/productions"), ("GET", f"/api/productions/{pid}"),
+                                ("POST", "/api/productions")):
+            statut, objet = a.json(methode, chemin, entetes={"X-Utilisateur": "alice"})
+            self.assertEqual((statut, objet.get("recharger")), (409, True), chemin)
+            self.assertNotIn("productions", objet)
+        self.assertEqual(a.json("GET", "/api/productions", entetes={"X-Utilisateur": "bruno"})[0], 200)
+
+    @unittest.skipUnless(shutil.which("node"), "node absent")
+    def test_6_duree(self):
+        ligne = next(l for l in (web.PAGE / "app.js").read_text().splitlines() if l.startswith("const duree"))
+        sortie = subprocess.run(["node", "-e", ligne + "console.log([59600, 119600, 61000].map(duree).join('|'))"],
+                                capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(sortie, "1 min 00 s|2 min 00 s|1 min 01 s")
+
+    def test_6_autres_methodes_et_file_attente(self):
+        a = self.client()
+        for methode in ("HEAD", "PUT", "OPTIONS", "DELETE", "PATCH", "TRACE", "INCONNUE"):
+            statut, octets, h = a.requete(methode, "/")
+            self.assertEqual(statut, {"HEAD": 200, "INCONNUE": 501}.get(methode, 405), methode)
+            self.assertIn("default-src 'none'", h["Content-Security-Policy"], methode)
+            if methode == "HEAD":
+                self.assertEqual(octets, b"")
+            if methode != "INCONNUE":
+                self.assertEqual(a.requete(methode, "/", entetes={"Host": "evil.test"})[0], 421, methode)
+                self.assertEqual(a.requete(methode, "/", entetes={"Origin": "http://evil.test"})[0], 403, methode)
+        pid = self.production(a)
+        statut, octets, h = a.requete("HEAD", f"/api/productions/{pid}/versions/1/video")
+        self.assertEqual((statut, octets, h["Content-Length"]), (200, b"", "8"))
+        self.assertGreaterEqual(web.Serveur.request_queue_size, 128)
+
+    def test_7_un_agent_lent_ne_bloque_pas_les_rendus(self):
+        a, b = self.client(), self.client("bruno")
+        pa, pb = self.production(a), self.production(b, contenu=b"rush b")
+        self.app.demarrer()
+        demande = a.json("POST", f"/api/productions/{pa}/demandes", {"message": "survivant"})[1]["id"]
+        attendre(lambda: a.json("GET", f"/api/demandes/{demande}")[1]["etat"] == "en_cours")
+        export = b.json("POST", f"/api/productions/{pb}/versions/1/exports", {"ratio": "9:16"})[1]["id"]
+        attendre(lambda: b.json("GET", f"/api/exports/{export}")[1]["etat"] == "fait", 6)
+        self.assertEqual(a.json("GET", f"/api/demandes/{demande}")[1]["etat"], "en_cours")
+
+    def test_8_textes(self):
+        page, script = (web.PAGE / "index.html").read_text(), (web.PAGE / "app.js").read_text()
+        self.assertNotIn('$("rush").hidden', script)
+        self.assertIn("déjà la dernière version", page)
+        self.assertIn('v.auteur === "agent" && v.message', script)
+
+    def test_10_la_page_est_dans_le_paquet(self):
+        import tomllib
+        racine = Path(web.__file__).parent.parent
+        donnees = tomllib.loads((racine / "pyproject.toml").read_text())["tool"]["setuptools"]["package-data"]
+        inclus = {p for motif in donnees["content_factory"] for p in (racine / "content_factory").glob(motif)}
+        self.assertLessEqual({web.PAGE / n for n, _ in web.STATIQUES.values()}, inclus)
 
 
 if __name__ == "__main__":

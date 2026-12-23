@@ -14,7 +14,6 @@ import base64
 import fcntl
 import hashlib
 import hmac
-import importlib.util
 import json
 import os
 import re
@@ -56,6 +55,9 @@ SESSION_S = 12 * 3600
 PERMISSIONS_CORRECTION = ("production.transition", "edit.version.commit", "review.comment.add",
                           "rendition.register", "task.enqueue", "task.complete")
 OUTILS_AGENT = ("lire_montage", "corriger", "revenir_a", "lister_versions")
+RENDUS = ("montage", "apercu", "export")
+ETAT_AGENT_S = 30
+INTERROMPU = "Interrompu par un arrêt du serveur."
 EN_TETES = {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; "
                                "img-src 'self' data:; media-src 'self'; connect-src 'self'; "
@@ -73,6 +75,98 @@ class Refus(Exception):
 
 
 INTROUVABLE = (404, "introuvable")
+
+
+def trouver_claude() -> Optional[str]:
+    """CF_CLAUDE, puis le PATH, puis (macOS) la CLI livrée avec l'application Claude."""
+    choix = os.environ.get("CF_CLAUDE")
+    if choix or shutil.which("claude"):
+        return shutil.which(choix or "claude")
+    if sys.platform != "darwin":
+        return None
+    livrees = Path.home().glob("Library/Application Support/Claude/claude-code-fixed/*/claude.app/Contents/MacOS/claude")
+    recentes = sorted((c for c in livrees if os.access(c, os.X_OK)), key=lambda c: c.stat().st_mtime)
+    return str(recentes[-1]) if recentes else None
+
+
+def commande_de_connexion(claude: str) -> str:
+    """La commande exacte à taper, sans le nom du compte dans le chemin."""
+    if not os.environ.get("CF_CLAUDE") and shutil.which("claude") == claude:
+        return "claude auth login"
+    maison = str(Path.home()) + os.sep
+    if claude.startswith(maison) and not re.search(r'["$`\\]', claude):
+        return f'"$HOME/{claude[len(maison):]}" auth login'
+    return f"{shlex.quote(claude)} auth login"
+
+
+def _env_agent() -> dict[str, str]:
+    """Aucune clé Postiz ; ni CLAUDE.md ni mémoire personnelle."""
+    env = {n: v for n, v in os.environ.items() if not n.startswith("POSTIZ_")}
+    env.update(CLAUDE_CODE_DISABLE_CLAUDE_MDS="1", CLAUDE_CODE_DISABLE_AUTO_MEMORY="1")
+    return env
+
+
+def _python_mcp() -> str:
+    return os.environ.get("CF_MCP_PYTHON") or sys.executable
+
+
+def _env_mcp() -> dict[str, str]:
+    env = {nom: valeur for nom, valeur in os.environ.items()
+           if nom == "PATH" or nom.startswith(("CF_", "MAKEMYCLIP_", "HYPERFRAMES_"))}
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(Path(__file__).resolve().parent.parent),
+                                                      os.environ.get("PYTHONPATH")]))
+    return env
+
+
+def _mcp_disponible() -> bool:
+    """Le paquet ``mcp`` et le serveur s'importent dans l'interpréteur qui le lancera."""
+    try:
+        return subprocess.run([_python_mcp(), "-c", "import mcp.server.stdio, content_factory.mcp_serveur"],
+                              env={**_env_agent(), **_env_mcp()}, capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _heure_de_demarrage(pid: int) -> Optional[str]:
+    ps = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
+                        env={**os.environ, "LC_ALL": "C"})
+    return ps.stdout.strip() or None
+
+
+def _tuer_orphelins(pid: Optional[int], demarrage: Optional[str], sujet: str) -> None:
+    """Agent resté après un arrêt brutal. Le PID seul ne suffit pas : il a pu être réattribué,
+    d'où l'heure de démarrage, puis le sujet unique dans la ligne de commande (serveur MCP)."""
+    if pid and demarrage and _heure_de_demarrage(pid) == demarrage:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    liste = subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True).stdout
+    for ligne in liste.splitlines():
+        numero, _, commande = ligne.strip().partition(" ")
+        if sujet in commande and int(numero) != os.getpid():
+            try:
+                os.kill(int(numero), signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def lire_reponse(sortie: str) -> tuple[str, list[str], list[str]]:
+    """Réponse, outils chargés et outils refusés d'un flux ``stream-json`` ; sinon le texte brut."""
+    reponse, outils, refus = None, [], []
+    for ligne in sortie.splitlines():
+        try:
+            objet = json.loads(ligne)
+        except ValueError:
+            continue
+        if not isinstance(objet, dict):
+            continue
+        if objet.get("type") == "system" and objet.get("subtype") == "init":
+            outils = list(objet.get("tools") or [])
+        elif objet.get("type") == "result":
+            reponse = str(objet.get("result") or "")
+            refus = [str(d.get("tool_name")) for d in objet.get("permission_denials") or []]
+    return (sortie if reponse is None else reponse), outils, refus
 
 
 class Application:
@@ -115,10 +209,23 @@ class Application:
                  "production text not null, sorte text not null, etat text not null, version integer, "
                  "ratio text, message text, raison text, reponse text, resultat integer, chemin text, "
                  "cree_le text not null)")
-        self._reveil, self._arret = threading.Event(), threading.Event()
+        for colonne in ("pid integer", "demarrage text", "delegation text"):
+            try:
+                self.sql(f"alter table travaux add column {colonne}")
+            except sqlite3.OperationalError:  # déjà là
+                pass
+        self._arret = threading.Event()
+        self._reveils = (threading.Event(), threading.Event())
         self._agent: Optional[subprocess.Popen] = None
-        self._fil: Optional[threading.Thread] = None
+        self._agent_verrou = threading.Lock()
+        self._etat_agent: tuple[float, dict[str, Any]] = (0, {})
+        self._fils: list[threading.Thread] = []
         self._reprendre()
+        # Restes d'un arrêt brutal : rushes à moitié envoyés et dossiers d'agent.
+        for reste in self.depots.glob("*/*"):
+            reste.unlink(missing_ok=True)
+        for reste in self.prive.glob("agent-*"):
+            shutil.rmtree(reste, ignore_errors=True)
 
     # -- Base -----------------------------------------------------------------
 
@@ -167,7 +274,7 @@ class Application:
                      "cree_le) values (?, ?, ?, ?, 'en_attente', ?, ?, ?, ?)", identifiant, utilisateur,
                      production, sorte, version, ratio, message,
                      datetime.now(timezone.utc).isoformat(timespec="seconds"))
-        self._reveil.set()
+        self._reveiller()
         return identifiant
 
     def travail(self, utilisateur: str, identifiant: str, sorte: str) -> sqlite3.Row:
@@ -181,7 +288,7 @@ class Application:
         if self.travail(utilisateur, identifiant, "correction")["etat"] not in ("bloque", "echec"):
             raise Refus(409, "Cette demande n'est pas à relancer.")
         self.sql("update travaux set etat='en_attente', raison=null, reponse=null where id=?", identifiant)
-        self._reveil.set()
+        self._reveiller()
 
     def fichier(self, utilisateur: str, production: str, version: int, ratio: str) -> Optional[Path]:
         for t in self.sql("select chemin from travaux where utilisateur=? and production=? and version=? and "
@@ -205,15 +312,25 @@ class Application:
         return max(faites, default=None)
 
     def _reprendre(self) -> None:
-        """Après un arrêt : rien ne reste « en cours », les demandes bloquées repassent."""
+        """Après un arrêt : agent orphelin arrêté, délégation révoquée, rien ne reste « en cours »."""
         for t in self.sql("select * from travaux where etat='en_cours'"):
-            version = (self._version_de(t["utilisateur"], t["production"], _sujet_agent(t["id"]))
-                       if t["sorte"] == "correction" else None)
+            version = None
+            if t["sorte"] == "correction":
+                _tuer_orphelins(t["pid"], t["demarrage"], _sujet_agent(t["id"]))
+                if t["delegation"]:
+                    atelier = self.atelier(t["utilisateur"])
+                    try:
+                        atelier.revoquer(t["delegation"])
+                    except ContentFactoryError:  # déjà révoquée
+                        pass
+                    finally:
+                        atelier.fermer()
+                version = self._version_de(t["utilisateur"], t["production"], _sujet_agent(t["id"]))
             if version:
                 self._finir(t["id"], "fait", resultat=version)
                 self.ajouter_apercu(t["utilisateur"], t["production"], version)
             else:
-                self._finir(t["id"], "echec", raison="Interrompu par un arrêt du serveur.")
+                self._finir(t["id"], "echec", raison=INTERROMPU)
         self.sql("update travaux set etat='en_attente', raison=null where etat='bloque'")
 
     def ajouter_apercu(self, utilisateur: str, production: str, version: int) -> None:
@@ -227,28 +344,38 @@ class Application:
     # -- Travailleur -----------------------------------------------------------
 
     def demarrer(self) -> None:
-        self._fil = threading.Thread(target=self._boucle, name="travailleur", daemon=True)
-        self._fil.start()
+        """Deux fils : un agent lent ne retient pas les rendus des autres."""
+        for reveil, sortes in zip(self._reveils, (RENDUS, ("correction",))):
+            fil = threading.Thread(target=self._boucle, args=(reveil, sortes), daemon=True)
+            fil.start()
+            self._fils.append(fil)
+
+    def _reveiller(self) -> None:
+        for reveil in self._reveils:
+            reveil.set()
 
     def arreter(self) -> None:
-        self._arret.set()
-        self._reveil.set()
-        if self._agent:
-            _tuer(self._agent)
-        if self._fil:
-            self._fil.join(timeout=10)
-        if not self._fil or not self._fil.is_alive():
+        with self._agent_verrou:
+            self._arret.set()
+            if self._agent:
+                _tuer(self._agent)
+        self._reveiller()
+        for fil in self._fils:
+            fil.join(timeout=10)
+        if not any(fil.is_alive() for fil in self._fils):
             self._base.close()
         self._verrou_serveur.close()
 
-    def _boucle(self) -> None:
+    def _boucle(self, reveil: threading.Event, sortes: tuple[str, ...]) -> None:
         while not self._arret.is_set():
-            self._reveil.clear()
-            if not self.traiter_un():
-                self._reveil.wait(2)
+            reveil.clear()
+            if not self.traiter_un(sortes):
+                reveil.wait(2)
 
-    def traiter_un(self) -> bool:
-        lignes = self.sql("select * from travaux where etat='en_attente' order by rowid limit 1")
+    def traiter_un(self, sortes: tuple[str, ...] = (*RENDUS, "correction")) -> bool:
+        marques = ",".join("?" * len(sortes))
+        lignes = self.sql(f"select * from travaux where etat='en_attente' and sorte in ({marques}) "
+                          "order by rowid limit 1", *sortes)
         if not lignes:
             return False
         travail = lignes[0]
@@ -278,32 +405,66 @@ class Application:
 
     # -- Agent ----------------------------------------------------------------
 
-    def _commande_agent(self, config: Path) -> list[str]:
+    def etat_agent(self, *, neuf: bool = False) -> dict[str, Any]:
+        """``pret`` ou la raison, pour la page ; gardé 30 s."""
+        quand, etat = self._etat_agent
+        if neuf or time.monotonic() - quand > ETAT_AGENT_S:
+            etat = self._examiner_agent()
+            self._etat_agent = (time.monotonic(), etat)
+        return etat
+
+    def _examiner_agent(self) -> dict[str, Any]:
+        def attente(message: str, commande: Optional[str] = None) -> dict[str, Any]:
+            return {"pret": False, "message": message, "commande": commande}
+
         if self.commande_agent:
             morceaux = shlex.split(self.commande_agent)
             if not morceaux or not shutil.which(morceaux[0]):
-                raise Refus(503, "La commande d'agent configurée (CF_AGENT_COMMANDE) est introuvable.")
-            return [m.replace("{mcp_config}", str(config)) for m in morceaux]
-        claude = shutil.which(os.environ.get("CF_CLAUDE") or "claude")
+                return attente("La commande d'agent configurée (CF_AGENT_COMMANDE) est introuvable.")
+            return {"pret": True, "message": None, "commande": None}
+        claude = trouver_claude()
         if not claude:
-            raise Refus(503, "Aucun agent sur cet ordinateur : la commande « claude » est introuvable.")
-        if importlib.util.find_spec("content_factory.mcp_serveur") is None:
-            raise Refus(503, "Le serveur MCP de Content Factory n'est pas encore installé.")
-        return [claude, "-p", "--setting-sources", "", "--strict-mcp-config", "--mcp-config", str(config),
+            return attente("Aucun agent sur cet ordinateur : la commande « claude » est introuvable.")
+        if not _mcp_disponible():
+            return attente("Le serveur MCP n'est pas prêt : paquet « mcp » absent. Lancez la page avec lancer.sh.")
+        try:
+            statut = subprocess.run([claude, "auth", "status", "--json"], env=_env_agent(), capture_output=True,
+                                    text=True, timeout=30, stdin=subprocess.DEVNULL, cwd=self.prive)
+            connecte = json.loads(statut.stdout).get("loggedIn") is True
+        except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
+            connecte = False
+        if not connecte:
+            return attente("L'agent n'est pas connecté. Dans un terminal, lancez cette commande puis "
+                           "relancez la demande :", commande_de_connexion(claude))
+        return {"pret": True, "message": None, "commande": None}
+
+    def _commande_agent(self, config: Path) -> list[str]:
+        etat = self.etat_agent(neuf=True)
+        if not etat["pret"]:
+            raise Refus(503, " ".join(filter(None, [etat["message"], etat["commande"]])))
+        if self.commande_agent:
+            return [m.replace("{mcp_config}", str(config)) for m in shlex.split(self.commande_agent)]
+        return [str(trouver_claude()), "-p", "--model", os.environ.get("CF_AGENT_MODELE") or "sonnet",
+                "--output-format", "stream-json", "--verbose",
+                "--setting-sources", "", "--strict-mcp-config", "--mcp-config", str(config),
                 "--tools", "", "--allowedTools", ",".join(f"mcp__content_factory__{o}" for o in OUTILS_AGENT),
                 "--permission-mode", "dontAsk", "--disable-slash-commands", "--no-session-persistence"]
 
-    def _config_mcp(self, utilisateur: str, agent: str, delegation: str) -> dict[str, Any]:
-        depot_code = str(Path(__file__).resolve().parent.parent)
-        env = {nom: valeur for nom, valeur in os.environ.items()
-               if nom == "PATH" or nom.startswith(("CF_", "MAKEMYCLIP_", "HYPERFRAMES_"))}
-        env["PYTHONPATH"] = os.pathsep.join(filter(None, [depot_code, os.environ.get("PYTHONPATH")]))
+    def _config_mcp(self, utilisateur: str, production: str, agent: str, delegation: str) -> dict[str, Any]:
         return {"mcpServers": {"content_factory": {
-            "command": os.environ.get("CF_MCP_PYTHON") or sys.executable,
+            "command": _python_mcp(),
             "args": ["-m", "content_factory.mcp_serveur", "--racine", str(self.racine),
                      "--depot", str(self.depots / utilisateur), "--workspace", self.espaces[utilisateur],
-                     "--agent", agent, "--delegation", delegation],
-            "env": env}}}
+                     "--agent", agent, "--delegation", delegation,
+                     "--production", production, "--outils", "correction"],
+            "env": _env_mcp()}}}
+
+    def _hors_production(self, atelier: Atelier, agent: str, production: str) -> list[str]:
+        """Titres des autres vidéos que cet agent a modifiées, d'après le journal d'audit."""
+        touchees = {e.get("production_id") for e in atelier.bus.audit.events
+                    if e["actor"] == agent and (e.get("payload") or {}).get("status") == "ok"} - {production}
+        titres = {p["production_id"]: p["titre"] for p in atelier.lister_productions()}
+        return sorted(titres.get(p, "inconnue") for p in touchees)
 
     def _corriger(self, t: sqlite3.Row) -> None:
         utilisateur, production, identifiant = t["utilisateur"], t["production"], t["id"]
@@ -322,20 +483,36 @@ class Application:
                 expire = datetime.now(timezone.utc) + timedelta(seconds=self.delai_agent_s + 60)
                 delegation = atelier.deleguer(agent, expire_le=expire.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
                                               permissions=PERMISSIONS_CORRECTION)
+                self.sql("update travaux set delegation=? where id=?", delegation, identifiant)
                 creer_prive(config)
-                config.write_text(json.dumps(self._config_mcp(utilisateur, agent, delegation)), "utf-8")
-                code, sortie = self._lancer_agent(commande, _consigne(production, courante, t["message"]),
-                                                  Path(travail), config, production)
+                config.write_text(json.dumps(self._config_mcp(utilisateur, production, agent, delegation)), "utf-8")
+                code, sortie, erreurs = self._lancer_agent(commande, _consigne(production, courante, t["message"]),
+                                                           Path(travail), config, identifiant, production)
+            reponse, outils, refuses = lire_reponse(sortie)
+            if outils or refuses:
+                print(f"agent {identifiant} : outils chargés {outils} ; refusés {refuses}", file=sys.stderr)
             version = self._version_de(utilisateur, production, agent)
-            reponse = self.propre(sortie).strip()[-800:] or None
+            ailleurs = self._hors_production(atelier, agent, production)
+            deconnecte = code and "Not logged in" in reponse
+            if code != 0:
+                print(f"agent (code {code}) : {erreurs or reponse}", file=sys.stderr)
+            reponse = self.propre(reponse).strip()[-800:] or None
             if version:
-                self._finir(identifiant, "fait", resultat=version, reponse=reponse)
                 self.ajouter_apercu(utilisateur, production, version)
+            if ailleurs:
+                self._finir(identifiant, "echec", resultat=version, raison="L'agent a aussi modifié « "
+                            + " », « ".join(ailleurs) + " » : vérifiez cette vidéo et revenez à sa version précédente.")
+            elif version:
+                self._finir(identifiant, "fait", resultat=version, reponse=reponse)
+            elif self._arret.is_set():
+                self._finir(identifiant, "echec", raison=INTERROMPU)
             elif code is None:
                 self._finir(identifiant, "echec", raison=f"L'agent a dépassé le délai de {self.delai_agent_s:g} s.")
-            elif code and "Not logged in" in sortie:
-                self._finir(identifiant, "bloque", raison="L'agent n'est pas connecté : dans un terminal, "
-                            "lancez « claude » puis « /login », et relancez la demande.")
+            elif deconnecte:
+                self._etat_agent = (0, {})
+                claude = trouver_claude()
+                self._finir(identifiant, "bloque", raison="L'agent n'est pas connecté. Dans un terminal : "
+                            + (commande_de_connexion(claude) if claude else "claude auth login"))
             elif code:
                 self._finir(identifiant, "echec", raison=f"L'agent a échoué (code {code}). "
                             "Détail dans le terminal du serveur.")
@@ -348,30 +525,38 @@ class Application:
             atelier.fermer()
 
     def _lancer_agent(self, commande: list[str], consigne: str, travail: Path, config: Path,
-                      production: str) -> tuple[Optional[int], str]:
-        """Sans shell ; la demande passe par stdin. ``None`` : délai dépassé."""
-        env = {n: v for n, v in os.environ.items() if not n.startswith("POSTIZ_")}
-        env.update(CF_MCP_CONFIG=str(config), CF_PRODUCTION=production)
+                      identifiant: str, production: str) -> tuple[Optional[int], str, str]:
+        """Sans shell, dans un dossier vide ; la demande passe par stdin. ``None`` : délai dépassé."""
+        env = {**_env_agent(), "CF_MCP_CONFIG": str(config), "CF_PRODUCTION": production}
+        vide = travail / "vide"
+        vide.mkdir()
         entree = travail / "entree"
         entree.write_text(consigne, "utf-8")
-        with entree.open("rb") as lu, (travail / "sortie").open("w+b") as sortie, \
-                (travail / "erreurs").open("w+b") as erreurs:
-            self._agent = subprocess.Popen(commande, stdin=lu, stdout=sortie, stderr=erreurs, cwd=travail,
-                                           env=env, start_new_session=True)
+        journaux = self.prive / "journaux"
+        journaux.mkdir(mode=0o700, exist_ok=True)
+        journal = journaux / f"{identifiant}.jsonl"
+        creer_prive(journal)
+        with entree.open("rb") as lu, journal.open("w+b") as sortie, (travail / "erreurs").open("w+b") as erreurs:
+            with self._agent_verrou:
+                if self._arret.is_set():
+                    return -1, "", ""
+                processus = self._agent = subprocess.Popen(commande, stdin=lu, stdout=sortie, stderr=erreurs,
+                                                           cwd=vide, env=env, start_new_session=True)
+                # De quoi le retrouver si ce serveur est tué.
+                self.sql("update travaux set pid=?, demarrage=? where id=?",
+                         processus.pid, _heure_de_demarrage(processus.pid), identifiant)
             try:
-                code: Optional[int] = self._agent.wait(timeout=self.delai_agent_s)
+                code: Optional[int] = processus.wait(timeout=self.delai_agent_s)
             except subprocess.TimeoutExpired:
                 code = None
             finally:
-                _tuer(self._agent)
+                _tuer(processus)
                 self._agent = None
             texte = []
-            for flux in (sortie, erreurs):
-                flux.seek(max(0, flux.seek(0, os.SEEK_END) - 4000))
+            for flux, maximum in ((sortie, 4_000_000), (erreurs, 4000)):
+                flux.seek(max(0, flux.seek(0, os.SEEK_END) - maximum))
                 texte.append(flux.read().decode("utf-8", "replace"))
-        if code != 0:
-            print(f"agent (code {code}) : {texte[1] or texte[0]}", file=sys.stderr)
-        return code, texte[0]
+        return code, texte[0], texte[1]
 
 
 def _sujet_agent(demande: str) -> str:
@@ -483,22 +668,39 @@ class Gestionnaire(BaseHTTPRequestHandler):
 
     do_POST = do_GET
 
+    do_HEAD = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_TRACE = do_GET
+
+    def end_headers(self) -> None:
+        # Sur toute réponse, y compris les erreurs de la bibliothèque standard.
+        for nom, valeur in EN_TETES.items():
+            self.send_header(nom, valeur)
+        super().end_headers()
+
     def _traiter(self) -> None:
         self._cookie, self._lu, self._repondu = None, False, False
         try:
             self._controler_origine()
             chemin = urlsplit(self.path).path
-            if self.command == "GET" and chemin in STATIQUES:
+            methode_lue = "GET" if self.command == "HEAD" else self.command
+            if methode_lue not in ("GET", "POST"):
+                raise Refus(405, "méthode refusée")
+            if methode_lue == "GET" and chemin in STATIQUES:
                 nom, type_ = STATIQUES[chemin]
                 self._repondre(200, (PAGE / nom).read_bytes(), f"{type_}; charset=utf-8")
                 return
             for methode, motif, nom in self.ROUTES:
                 trouve = motif.fullmatch(chemin)
-                if methode == self.command and trouve:
+                if methode == methode_lue and trouve:
                     break
             else:
                 raise Refus(*INTROUVABLE)
             session = self._lire_session()
+            attendu = self.headers.get("X-Utilisateur")
+            if (attendu is not None and nom not in self.SANS_UTILISATEUR
+                    and attendu != (session or {}).get("u")):
+                # Un autre onglet a changé d'utilisateur : la page doit repartir de zéro.
+                self._erreur(409, "L'utilisateur a changé dans un autre onglet.", recharger=True)
+                return
             if nom not in self.SANS_UTILISATEUR and not (session and session["u"] in UTILISATEURS):
                 raise Refus(401, "Choisissez d'abord un utilisateur.")
             if self.command == "POST":
@@ -519,7 +721,7 @@ class Gestionnaire(BaseHTTPRequestHandler):
         except Exception as erreur:
             self._erreur(500, self.app.raison(erreur))
 
-    def _erreur(self, statut: int, message: str) -> None:
+    def _erreur(self, statut: int, message: str, **autres: Any) -> None:
         if self._repondu:
             return
         # Vider un petit corps non lu, sinon le navigateur peut perdre la réponse.
@@ -529,12 +731,12 @@ class Gestionnaire(BaseHTTPRequestHandler):
                 self.rfile.read(min(int(taille), 1 << 20))
             except OSError:
                 pass
-        self._json({"erreur": message}, statut)
+        self._json({"erreur": message, **autres}, statut)
 
     def _entetes(self, statut: int, type_: str, taille: int, **autres: str) -> None:
         self._repondu = True
         self.send_response(statut)
-        for nom, valeur in {**EN_TETES, "Content-Type": type_, "Content-Length": str(taille),
+        for nom, valeur in {"Content-Type": type_, "Content-Length": str(taille),
                             **{n.replace("_", "-"): v for n, v in autres.items()}}.items():
             self.send_header(nom, valeur)
         if self._cookie:
@@ -543,7 +745,8 @@ class Gestionnaire(BaseHTTPRequestHandler):
 
     def _repondre(self, statut: int, corps: bytes, type_: str) -> None:
         self._entetes(statut, type_, len(corps))
-        self.wfile.write(corps)
+        if self.command != "HEAD":
+            self.wfile.write(corps)
 
     def _json(self, objet: Any, statut: int = 200) -> None:
         self._repondre(statut, json.dumps(objet, ensure_ascii=False).encode("utf-8", "replace"),
@@ -604,7 +807,8 @@ class Gestionnaire(BaseHTTPRequestHandler):
     def r_lister(self, session) -> None:
         atelier = self._ouvrir(session)
         try:
-            self._json({"productions": list(reversed(atelier.lister_productions()))})
+            self._json({"productions": list(reversed(atelier.lister_productions())),
+                        "agent": self.app.etat_agent()})
         finally:
             atelier.fermer()
 
@@ -818,7 +1022,7 @@ class Gestionnaire(BaseHTTPRequestHandler):
             reste = fin - debut + 1
             self._entetes(statut, "video/mp4", reste, **autres)
             flux.seek(debut)
-            while reste > 0:
+            while reste > 0 and self.command != "HEAD":
                 bloc = flux.read(min(reste, 1 << 16))
                 if not bloc:
                     break
@@ -828,6 +1032,7 @@ class Gestionnaire(BaseHTTPRequestHandler):
 
 class Serveur(ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 128
 
     def __init__(self, app: Application, port: int = 8765) -> None:
         super().__init__(("127.0.0.1", port), Gestionnaire)  # jamais une autre adresse
@@ -854,13 +1059,17 @@ def main(arguments: Optional[list[str]] = None) -> int:
     if not shutil.which("ffprobe"):
         print("Attention : ffprobe est introuvable, l'envoi d'un rush échouera.", file=sys.stderr)
     app.demarrer()
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    signaux = (signal.SIGTERM, signal.SIGHUP)
+    for numero in signaux:
+        signal.signal(numero, lambda *_: sys.exit(0))
     print(f"Page locale : http://127.0.0.1:{serveur.server_address[1]}/  (Ctrl+C pour arrêter)", flush=True)
     try:
         serveur.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        for numero in (*signaux, signal.SIGINT):
+            signal.signal(numero, signal.SIG_IGN)  # ne pas interrompre l'arrêt de l'agent
         serveur.server_close()
         app.arreter()
     return 0

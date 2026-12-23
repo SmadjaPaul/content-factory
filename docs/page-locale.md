@@ -7,27 +7,31 @@ aucune ressource externe.
 
 ## Lancer
 
-Depuis la racine du dépôt, avec les outils vidéo (ffmpeg, whisper, MakeMyClip,
-voir `moteur-montage.md`) :
+Depuis la racine du dépôt, une commande :
 
 ```sh
-source /chemin/outils/env.sh
-export CF_VERROU=/chemin/outils/verrou.sh   # un seul rendu à la fois sur la machine
-mise exec node@24 python@3.12 -- python3 -m content_factory.web
+./lancer.sh            # options : --port 8765, --racine ~/.content-factory
 ```
 
-La commande affiche l'adresse (`http://127.0.0.1:8765/`). Elle prépare les trois
-utilisateurs de test (Alice, Bruno, Chloé), un espace chacun. `Ctrl+C` arrête.
+`lancer.sh` crée au besoin un environnement Python avec le paquet `mcp`
+(`~/.content-factory/venv`, téléchargé de PyPI), charge `$CF_OUTILS/env.sh` et
+lance la page. La commande affiche l'adresse (`http://127.0.0.1:8765/`) et prépare
+les trois utilisateurs de test (Alice, Bruno, Chloé). `Ctrl+C` arrête.
 
 | Réglage | Défaut | Rôle |
 |---|---|---|
+| `CF_OUTILS` | `../content-factory-nuit/outils` | MakeMyClip, modèle, `env.sh`, `verrou.sh` (voir `moteur-montage.md`) |
+| `CF_NODE`, `CF_PYTHON` | par `mise` | Node 24 ; Python 3.11+ |
+| `CF_VERROU` | `$CF_OUTILS/verrou.sh` | un seul rendu à la fois sur la machine |
+| `CF_VENV` | `~/.content-factory/venv` | environnement avec `mcp` |
 | `--racine`, `CF_WEB_RACINE` | `~/.content-factory` | données |
 | `--port`, `CF_WEB_PORT` | `8765` | port sur 127.0.0.1 |
 | `CF_ENVOI_MAX` | 2 Go | taille maximale d'un rush, en octets |
 | `CF_AGENT_COMMANDE` | `claude -p …` | commande d'agent |
-| `CF_CLAUDE` | `claude` | chemin de la CLI quand elle n'est pas dans le `PATH` |
+| `CF_CLAUDE` | `PATH`, puis l'application Claude (macOS) | chemin de la CLI |
+| `CF_AGENT_MODELE` | `sonnet` | modèle de l'agent |
 | `CF_AGENT_DELAI` | 600 | délai de l'agent, en secondes |
-| `CF_MCP_PYTHON` | ce Python | Python du serveur MCP (avec l'extra `mcp`) |
+| `CF_MCP_PYTHON` | le Python de `CF_VENV` | Python du serveur MCP |
 
 ## Ce n'est pas une authentification
 
@@ -54,21 +58,25 @@ compte de la machine. N'exposez jamais ce port (pas de tunnel, pas de proxy).
 
 ## Demandes de correction
 
-La page enregistre la demande (`<racine>/web/travaux.sqlite3`). Un seul fil traite
-les montages, vidéos, exports et demandes, un par un. Le serveur n'interprète pas
-la demande :
+La page enregistre la demande (`<racine>/web/travaux.sqlite3`). Un fil traite les
+demandes, un autre les montages, vidéos et exports : un agent lent ne retient pas
+les rendus. Le serveur n'interprète pas la demande :
 
 1. il crée une délégation au nom de l'utilisateur, pour la durée du délai plus une
    minute, sans publication, création ni import ;
-2. il écrit la configuration MCP (contrat de `ARCHITECTURE`, section 7) dans un
-   dossier temporaire ;
-3. il lance l'agent sans shell, la consigne et la demande sur l'entrée standard ;
-4. il révoque la délégation, puis regarde si cet agent a créé une version.
+2. il écrit la configuration MCP (contrat de `ARCHITECTURE`, section 7), avec
+   `--production <id> --outils correction` ;
+3. il lance l'agent sans shell, dans un dossier vide, la demande sur l'entrée
+   standard, sans variable `POSTIZ_*` ;
+4. il révoque la délégation, vérifie dans le journal d'audit que seule cette vidéo a
+   changé, puis regarde si une version a été créée.
 
-Commande par défaut : `claude -p` avec `--tools ""` (aucun outil intégré),
-`--strict-mcp-config`, `--setting-sources ""`, `--permission-mode dontAsk` et
-`--allowedTools` limité à `lire_montage`, `corriger`, `revenir_a` et
-`lister_versions` du serveur `content_factory`.
+Commande par défaut : `claude -p --model sonnet --tools "" --strict-mcp-config
+--setting-sources "" --permission-mode dontAsk`, avec `--allowedTools` limité à
+`lire_montage`, `corriger`, `revenir_a` et `lister_versions`. `CLAUDE.md` et la
+mémoire personnelle sont coupés (`CLAUDE_CODE_DISABLE_CLAUDE_MDS`,
+`CLAUDE_CODE_DISABLE_AUTO_MEMORY`). Le flux de chaque appel (outils chargés, refus,
+réponse) est gardé dans `<racine>/web/journaux/<demande>.jsonl`.
 
 `CF_AGENT_COMMANDE` remplace toute la commande (découpée comme par un shell, sans
 shell). `{mcp_config}` y désigne le fichier de configuration MCP ; les variables
@@ -79,16 +87,18 @@ shell). `{mcp_config}` y désigne le fichier de configuration MCP ; les variable
 |---|---|
 | En attente, En cours | dans la file |
 | Terminé | une nouvelle version existe |
-| En attente d'un agent | agent ou serveur MCP absent ; bouton « Relancer » |
-| Échec | erreur, délai dépassé ou aucune nouvelle version ; la raison est affichée |
+| En attente d'un agent | CLI absente ou non connectée, ou paquet `mcp` absent ; bouton « Relancer » |
+| Échec | erreur, délai dépassé, aucune version ou autre vidéo touchée ; la raison est affichée |
 
-Au redémarrage, un travail interrompu passe en échec (sauf une demande qui avait
-déjà créé sa version) et les demandes en attente d'agent repartent.
+La page vérifie la connexion avec `claude auth status` et affiche la commande
+`… auth login` à taper. Elle ne se connecte jamais elle-même.
 
-La CLI `claude` doit être connectée (`claude` puis `/login` dans un terminal) et la
-page lancée depuis ce terminal : un programme lancé depuis une session de
-l'application Claude n'utilise pas sa connexion. La page affiche alors « agent non
-connecté ».
+## Arrêt
+
+`Ctrl+C`, `SIGTERM` et `SIGHUP` arrêtent l'agent avec le serveur. Après `SIGKILL`
+(ou une panne), l'agent peut rester : le démarrage suivant l'arrête (PID **et** heure
+de démarrage), révoque sa délégation, marque la demande « interrompu » et efface
+`depots/*` et `web/agent-*`. Entre les deux, sa délégation expire seule.
 
 La validation reste un geste humain dans la page : aucun outil d'agent ne l'offre.
 
@@ -104,5 +114,3 @@ CSRF, traversée de chemin, `Range`, texte hostile et envois trop gros.
 - Se déconnecter remplace le cookie ; une copie de l'ancien reste valable jusqu'à
   son expiration.
 - Pas de suppression de vidéo ni de publication depuis la page.
-- Le paquet installé par `pip` n'inclut pas `content_factory/page/` : lancer
-  depuis le dépôt.

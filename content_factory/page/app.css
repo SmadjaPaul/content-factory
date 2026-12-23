@@ -32,6 +32,7 @@ button:disabled { opacity: .45; cursor: default; }
 :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
 .rangee { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .75rem; }
 .vide { color: var(--doux); }
+code { display: block; white-space: pre-wrap; user-select: all; color: var(--texte); }
 .pastille { display: inline-block; margin: 0; padding: .15rem .7rem; border: 1px solid var(--ligne); border-radius: 99px; font-size: .9rem; }
 video { display: block; width: 100%; max-height: 70vh; background: #000; border-radius: 8px; margin-top: .5rem; }
 video.horizontal { aspect-ratio: 16 / 9; }

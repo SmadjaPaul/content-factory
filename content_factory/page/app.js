@@ -21,14 +21,19 @@ function signaler(message) {
 }
 
 async function api(chemin, corps) {
-  const options = corps === undefined ? {} : {
+  // L'utilisateur que cette page affiche : le serveur refuse si un autre onglet l'a changé.
+  const headers = session.utilisateur ? { "X-Utilisateur": session.utilisateur } : {};
+  const options = corps === undefined ? { headers } : {
     method: "POST", body: JSON.stringify(corps),
-    headers: { "Content-Type": "application/json", "X-CSRF": session.csrf } };
+    headers: { ...headers, "Content-Type": "application/json", "X-CSRF": session.csrf } };
   let reponse;
   try { reponse = await fetch("/api/" + chemin, options); }
   catch { throw new Error("Le serveur local ne répond pas. Est-il toujours lancé ?"); }
   const objet = await reponse.json().catch(() => ({}));
-  if (reponse.status === 401) { await demarrer(); }
+  if (reponse.status === 401 || objet.recharger) {
+    location.reload();
+    return new Promise(() => {});
+  }
   if (!reponse.ok) throw new Error(objet.erreur || "La demande a échoué.");
   return objet;
 }
@@ -72,7 +77,11 @@ async function rafraichir() {
   if (!session || !session.utilisateur) return;
   clearTimeout(minuterie);
   try {
-    const { productions } = await api("productions");
+    const { productions, agent } = await api("productions");
+    $("agent").hidden = agent.pret;
+    $("agent-message").textContent = agent.message || "";
+    $("agent-commande").textContent = agent.commande || "";
+    $("agent-commande").hidden = !agent.commande;
     $("liste-vide").hidden = productions.length > 0;
     si("liste", [productions, courante], () => $("liste").replaceChildren(...productions.map((p) => {
       const b = el("button", p.titre, { type: "button", "aria-current": String(p.production_id === courante) });
@@ -116,7 +125,7 @@ function si(cle, donnees, dessiner) {
 
 const numero = (id) => Number($(id).value);
 const version = (n) => fiche.versions.find((v) => v.version === n);
-const duree = (ms) => `${Math.floor(ms / 60000)} min ${String(Math.round(ms / 1000) % 60).padStart(2, "0")} s`;
+const duree = (ms) => { const s = Math.round(ms / 1000); return `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, "0")} s`; };
 
 function options(select, defaut) {
   const garde = select.value;
@@ -152,12 +161,14 @@ function videos() {
   lecteur("video-droite", numero("droite"));
   const v = version(numero("version"));
   if (!v) return;
+  // Seule une version de l'agent répond à une demande écrite.
   si("resume", v, () => $("resume").replaceChildren(
-    ...[v.message && `Demande : ${v.message}`, ...v.resume].filter(Boolean).map((t) => el("li", t))));
+    ...[v.auteur === "agent" && v.message && `Demande : ${v.message}`, ...v.resume].filter(Boolean).map((t) => el("li", t))));
   const derniere = fiche.versions[fiche.versions.length - 1];
   $("valider").disabled = v !== derniere || fiche.production.etape === "approved";
   $("valider").textContent = v.approuvee ? "Version validée" : "Valider cette version";
   $("revenir").disabled = v === derniere;
+  $("pourquoi").hidden = v !== derniere || fiche.versions.length < 2;
 }
 
 function afficher() {
@@ -175,8 +186,11 @@ function afficher() {
     el("p", `${SORTES[t.sorte]} : ${ETATS[t.etat].toLowerCase()}${t.raison ? ". " + t.raison : "…"}`, { class: `travail ${t.etat}` }))));
 
   const monte = versions.length > 0;
-  $("rush").hidden = monte;
-  $("rush-etat").textContent = production.etape === "draft" ? "Aucun rush pour le moment." : "Rush reçu. Vous pouvez lancer le montage.";
+  // L'étape 1 reste visible : la numérotation ne saute pas.
+  $("envoi").hidden = monte;
+  $("monter").hidden = monte;
+  $("rush-etat").textContent = monte ? "Fait : rush reçu et monté. Pour un autre rush, créez une nouvelle vidéo."
+    : production.etape === "draft" ? "Aucun rush pour le moment." : "Rush reçu. Vous pouvez lancer le montage.";
   $("monter").disabled = production.etape === "draft" || enCours.some((t) => t.sorte === "montage");
   for (const id of ["video", "correction", "comparer", "export"]) $(id).hidden = !monte;
   if (!monte) return;
@@ -243,6 +257,7 @@ $("envoi").onsubmit = (ev) => {
     x.open("POST", `/api/productions/${id}/rush`);
     x.setRequestHeader("Content-Type", "application/octet-stream");
     x.setRequestHeader("X-CSRF", session.csrf);
+    x.setRequestHeader("X-Utilisateur", session.utilisateur);
     x.setRequestHeader("X-Nom", encodeURIComponent(fichier.name));
     barre.hidden = false;
     barre.value = 0;
@@ -250,6 +265,7 @@ $("envoi").onsubmit = (ev) => {
     x.onload = () => {
       let r = {};
       try { r = JSON.parse(x.responseText); } catch { /* réponse illisible */ }
+      if (r.recharger) { location.reload(); return; }
       finir(x.status < 300 ? null : r.erreur || "L'envoi a échoué.");
     };
     x.onerror = () => finir("L'envoi a été interrompu.");
