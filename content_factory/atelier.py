@@ -40,7 +40,7 @@ from .identity import AgentPrincipal, HumanPrincipal, Principal
 from .media import FfmpegToolchain
 from .moteurs.base import ErreurMoteur
 from .persistance import BusPersistant, creer_prive
-from .publication import MODES, Livreur, client_depuis_env, verifier_texte
+from .publication import MODES, Livreur, approbation_obligatoire, client_depuis_env, verifier_texte
 
 BASE = "atelier.sqlite3"
 MESSAGE_MAX = 2000
@@ -670,6 +670,33 @@ class Atelier:
     def exporter(self, production_id: str, ratio: str, *, version: Optional[int] = None) -> dict[str, Any]:
         self._production(production_id)
         return self._rendre(production_id, version, ratio)
+
+    @_erreurs_claires
+    def export_termine(self, production_id: str, ratio: str, *, version: Optional[int] = None) -> dict[str, Any]:
+        """Un export déjà rendu, prêt à sortir de l'atelier (dépôt Postmill). Ne rend rien.
+
+        Même preuve que pour le réutiliser : une tâche ``render`` réussie porte son empreinte.
+        Une version refusée ne sort pas, ni une version non approuvée si l'espace l'exige.
+        """
+        production = self._production(production_id)
+        self._exiger("publication.enqueue", production_id=production_id)
+        if ratio not in RATIOS:
+            raise InvalidRequest(f"ratio {ratio!r} inconnu (attendus : {', '.join(RATIOS)})")
+        entite = self._version(production_id, version)
+        decisions = self.bus.state.find("Approval", edit_version_id=entite["id"])
+        if decisions and decisions[-1]["decision"] != "approved":
+            raise InvalidRequest(f"version {entite['version']} refusée ou à corriger : rien n'est déposé")
+        if not decisions and approbation_obligatoire(self.bus.state, self.workspace_id):
+            raise InvalidRequest("approbation obligatoire : la version doit être approuvée avant le dépôt")
+        fichier = self._dossier(production_id) / "rendus" / f"v{entite['version']}-{ratio.replace(':', 'x')}.mp4"
+        if fichier.is_file():
+            empreinte = _sha256(fichier)
+            if any((r["sha256"], r.get("edit_version_id"), r.get("ratio")) == (empreinte, entite["id"], ratio)
+                   for r in self._rendus(production_id)):
+                return {"chemin": str(fichier), "version": entite["version"], "ratio": ratio,
+                        "sha256": empreinte, "titre": production["title"]}
+        raise InvalidRequest(f"aucun export terminé pour la version {entite['version']} en {ratio} : "
+                             "utiliser exporter")
 
     def _rendus(self, production_id: str) -> Iterator[Mapping[str, Any]]:
         """Fichiers produits par les tâches ``render`` réussies de la production."""
