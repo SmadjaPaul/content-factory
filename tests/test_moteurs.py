@@ -18,6 +18,7 @@ from unittest import mock
 
 from content_factory.errors import ContentFactoryError, DependencyMissing, InvalidRequest
 from content_factory.moteurs import ErreurMoteur, MakeMyClip, audio
+from content_factory.moteurs.aligneur import Placement, appliquer
 from content_factory.moteurs.makemyclip import _publier, lots, mots_de_whisper, traduire
 
 
@@ -278,6 +279,17 @@ class Ecriture(unittest.TestCase):
             self.assertEqual(sortie.read_bytes(), b"neuf")
             self.assertEqual(sorted(p.name for p in Path(dossier).iterdir()), ["s.mp4"])
 
+    def test_la_publication_suit_le_umask(self):
+        with tempfile.TemporaryDirectory() as dossier:
+            ancien = os.umask(0o027)
+            try:
+                source = Path(dossier, "neuf")
+                source.write_bytes(b"neuf")
+                _publier(source, Path(dossier, "s.mp4"))
+            finally:
+                os.umask(ancien)
+            self.assertEqual(Path(dossier, "s.mp4").stat().st_mode & 0o777, 0o640)
+
     def test_erreur_disque_devient_erreur_metier(self):
         with tempfile.TemporaryDirectory() as dossier:
             fichier = Path(dossier, "f")
@@ -344,6 +356,23 @@ else:
             self.assertIn("-vf fps=25:start_time=0,tpad=stop_mode=clone:stop_duration=1", ligne)
             self.assertIn(f"-frames:v {n} ", ligne)
 
+    def test_l_export_d_un_seul_tenant_est_controle_de_meme(self):
+        with tempfile.TemporaryDirectory() as dossier:
+            self.assembler(dossier, (0, 0, 0))
+            ffmpeg, lot, sortie = (str(Path(dossier, "ffmpeg")), Path(dossier, "lot.mp4"), Path(dossier, "s.mp4"))
+            completer = MakeMyClip({})._completer
+            lot.write_text("49")
+            completer(ffmpeg, lot, sortie, 50, 25, son=True)
+            self.assertEqual(sortie.read_text(), "50")
+            ligne = Path(dossier, "ffmpeg.journal").read_text().splitlines()[-1]
+            self.assertIn("-map 0:a:0 -c:a copy", ligne)
+            lot.write_text("50")
+            completer(ffmpeg, lot, sortie, 50, 25, son=True)
+            self.assertFalse(lot.exists())
+            lot.write_text("48")
+            with self.assertRaisesRegex(ErreurMoteur, "incomplet"):
+                completer(ffmpeg, lot, sortie, 50, 25, son=True)
+
     def test_tout_autre_ecart_est_refuse(self):
         for ecarts in ((-2, 0, 0), (0, -30, 0), (0, 0, 1)):
             with self.subTest(ecarts), tempfile.TemporaryDirectory() as dossier:
@@ -365,6 +394,19 @@ class Pause(unittest.TestCase):
         clips = traduire(self.composition(), "16:9")["tracks"][0]["clips"]
         self.assertEqual([2.0, 0.6, 2.0], [round(c["sourceOutSec"] - c["sourceInSec"], 3) for c in clips])
         self.assertEqual([0.0, 2.0, 2.6], [c["startSec"] for c in clips])
+
+    def test_un_montage_sans_pause_est_rendu_comme_avant(self):
+        ancien = document()
+        sans = traduire(ancien, "16:9")
+        self.assertNotIn("pause", json.dumps(sans))
+        for piste in ancien["tracks"][:2]:
+            for clip in piste["clips"]:
+                clip["pause_avant_ms"] = 0
+        self.assertEqual(sans, traduire(ancien, "16:9"))
+        moteur = MakeMyClip({})
+        with mock.patch.object(moteur, "_lancer") as lancer:
+            self.assertEqual({}, moteur._figer("ffmpeg", Path("travail"), sans, {}))
+        lancer.assert_not_called()
 
     def test_un_trou_non_declare_reste_refuse(self):
         doc = self.composition()
@@ -396,6 +438,103 @@ class Pause(unittest.TestCase):
         commande = self.figer([{"debut_ms": 100, "fin_ms": 200}])
         self.assertIn("anullsrc", commande)
         self.assertEqual(1, commande.count("-i source.mp4"))
+
+
+class Alignement(unittest.TestCase):
+    MOTS = [{"texte": t, "debut_ms": a, "fin_ms": b}
+            for t, a, b in (("Une", 0, 60), ("mot ?", 60, 900), ("fin", 900, 1500))]
+    FACTICE = """#!{python}
+import json, sys, pathlib
+a = sys.argv
+d = json.loads(pathlib.Path(a[a.index("--batch") + 1]).read_text("utf-8"))
+assert d["words"] == ["Une", "mot?", "fin"] and len(d["anchors"]) == 3
+pathlib.Path(a[a.index("-o") + 1]).write_text(json.dumps(
+    {{"clip_id": d["clip_id"], "intervals": [[0.1, 0.404], [0.398, 0.8], None], "presence": [0.99, 0.2, 0.0]}}))
+sys.exit({code})
+"""
+
+    def aligner(self, code=0, **env):
+        with tempfile.TemporaryDirectory() as dossier:
+            programme, modele = Path(dossier, "aligneur"), Path(dossier, "modele.gguf")
+            programme.write_text(self.FACTICE.format(python=sys.executable, code=code), "utf-8")
+            programme.chmod(0o755)
+            modele.write_bytes(b"x")
+            env = {"CF_FUSEALIGN": str(programme), "CF_FUSEALIGN_MODELE": str(modele), **env}
+            moteur = MakeMyClip({c: v for c, v in env.items() if v})
+            mots = moteur._aligner(bytes(2 * 16 * 2000), self.MOTS, Path(dossier, "travail"))
+            self.assertEqual([], list(Path(dossier).glob("travail/*")))
+            return mots
+
+    def test_dates_alignees_et_mots_douteux(self):
+        mots = self.aligner()
+        self.assertEqual([(100, 400), (400, 800), (900, 1500)], [(m["debut_ms"], m["fin_ms"]) for m in mots])
+        self.assertEqual([False, True, True], [m.get("douteux", False) for m in mots])
+        self.assertEqual(["Une", "mot ?", "fin"], [m["texte"] for m in mots])
+
+    def test_sans_reglage_les_dates_whisper(self):
+        self.assertEqual(self.MOTS, self.aligner(CF_FUSEALIGN="", CF_FUSEALIGN_MODELE=""))
+
+    def test_repli_annonce_si_l_outil_manque_ou_echoue(self):
+        for cas in ({"CF_FUSEALIGN": "/absent"}, {"CF_FUSEALIGN_MODELE": "/absent"}, {"code": 1}):
+            with self.subTest(cas), self.assertLogs("content_factory.moteurs.makemyclip", "WARNING") as journal:
+                self.assertEqual(self.MOTS, self.aligner(**cas))
+                self.assertIn("dates Whisper conservées", journal.output[0])
+
+    def test_dates_bornees_et_ordonnees(self):
+        places = [Placement((1.0, 1.0), 1.0), Placement((0.2, 0.3), 1.0), Placement((5.0, 6.0), 1.0)]
+        mots = appliquer(self.MOTS, places, 1500)
+        for avant, apres in zip(mots, mots[1:]):
+            self.assertLessEqual(avant["fin_ms"], apres["debut_ms"])
+        self.assertTrue(all(0 <= m["debut_ms"] < m["fin_ms"] for m in mots))
+        self.assertLess(mots[-1]["debut_ms"], 1500)
+
+    def mots(self, *dates):
+        return [{"texte": f"m{i}", "debut_ms": a, "fin_ms": b} for i, (a, b) in enumerate(dates)]
+
+    def valides(self, mots, duree_ms):
+        fin = 0
+        for mot in mots:
+            self.assertTrue(fin <= mot["debut_ms"] < mot["fin_ms"] <= duree_ms, (fin, mot))
+            fin = mot["fin_ms"]
+
+    def test_une_date_aberrante_n_entraine_pas_les_voisins(self):
+        mots = self.mots((0, 400), (400, 800), (800, 1200), (1200, 1600), (1600, 2000))
+        justes = [(0.0, 0.4), (0.4, 0.8), (0.8, 1.2), (1.2, 1.6), (1.6, 2.0)]
+        for aberrant in ((9.0, 9.2), (0.0, 0.1), (0.8, 9.0)):
+            with self.subTest(aberrant):
+                places = [Placement(aberrant if i == 2 else d, 1.0) for i, d in enumerate(justes)]
+                rendu = appliquer(mots, places, 10_000)
+                self.assertEqual([(m["debut_ms"], m["fin_ms"]) for m in mots],
+                                 [(m["debut_ms"], m["fin_ms"]) for m in rendu])
+                self.assertEqual([2], [i for i, m in enumerate(rendu) if m.get("douteux")])
+
+    def test_fin_de_fichier_sans_chevauchement(self):
+        rendu = appliquer(self.mots((0, 100), (100, 200)),
+                          [Placement((1.995, 2.0), 1.0), Placement((1.0, 1.2), 1.0)], 2000)
+        self.valides(rendu, 2000)
+        hasard = random.Random(0)
+        for _ in range(500):
+            n = hasard.randint(1, 30)
+            places = []
+            for _ in range(n):
+                a = hasard.uniform(-0.1, 2.5)
+                places.append(Placement(None if hasard.random() < 0.1 else (a, a + hasard.uniform(-0.05, 0.8)), 1.0))
+            departs = sorted(hasard.randrange(0, 1990, 10) for _ in range(n))
+            rendu = appliquer(self.mots(*((a, a + 10) for a in departs)), places, 2000)
+            self.assertEqual(len(rendu), n)
+            self.valides(rendu, 2000)
+
+    def test_un_mot_au_milieu_d_un_silence_est_douteux(self):
+        rendu = appliquer(self.mots((0, 400), (400, 800)),
+                          [Placement((0.0, 0.4), 1.0), Placement((0.5, 0.7), 1.0)], 1000, [(450, 900)])
+        self.assertEqual([False, True], [m.get("douteux", False) for m in rendu])
+
+    def test_datage_dit_d_ou_viennent_les_dates(self):
+        moteur = MakeMyClip({})
+        with self.assertNoLogs("content_factory.moteurs.makemyclip"):
+            moteur._aligner(bytes(64000), self.MOTS, Path("inutile"))
+        self.assertEqual("whisper", moteur.datage["dates"])
+        self.assertIn("aucun aligneur", moteur.datage["raison"])
 
 
 class Son(unittest.TestCase):
