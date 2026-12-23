@@ -6,12 +6,14 @@ import hashlib
 import json
 import math
 import os
+import random
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
-from unittest import mock
 
 from content_factory.errors import ContentFactoryError, DependencyMissing, InvalidRequest
 from content_factory.moteurs import ErreurMoteur, MakeMyClip, audio
@@ -82,10 +84,8 @@ class Traduction(unittest.TestCase):
     def test_cadrage_par_plan(self):
         doc = document()
         doc["correction"] = {"cadrage": {"p2": {"x": 0.8, "y": 0.4}}}
-        # Le champ `correction` entre dans le schéma avec la PR #15 : hors sujet ici.
-        with mock.patch("content_factory.moteurs.makemyclip.assert_valid_edit_document"):
-            premier, second = traduire(doc, "9:16")["tracks"][0]["clips"]
-            meme_forme = traduire(doc, "16:9")["tracks"][0]["clips"]
+        premier, second = traduire(doc, "9:16")["tracks"][0]["clips"]
+        meme_forme = traduire(doc, "16:9")["tracks"][0]["clips"]
         self.assertNotIn("transform", premier)
         self.assertEqual(second["transform"], {"x": 0.8, "y": 0.4})
         self.assertFalse(any("transform" in c for c in meme_forme))
@@ -97,6 +97,11 @@ class Traduction(unittest.TestCase):
         self.assertEqual(morceaux[-1][1], 74000)
         self.assertTrue(all(b - a <= 28000 for a, b in morceaux))
         self.assertEqual(audio.troncons(audio.energies(pcm((3000, 0)))), [])
+        # Une pause avant 15 s vaut mieux qu'une coupe dans la voix ; pas de miette à la fin.
+        niveaux = audio.energies(pcm((13500, 8000), (1000, 0), (16000, 8000)))
+        self.assertEqual(audio.troncons(niveaux), [(0, 14000), (14000, 30500)])
+        morceaux = audio.troncons(audio.energies(pcm((28020, 8000))))
+        self.assertGreaterEqual(min(b - a for a, b in morceaux), 5000)
 
     def test_sous_titres_desactives(self):
         doc = document(cues=[CUE])
@@ -126,7 +131,46 @@ class Traduction(unittest.TestCase):
         with self.assertRaisesRegex(InvalidRequest, "ratio"):
             traduire(document(), "4:3")
         with self.assertRaisesRegex(InvalidRequest, "trop long"):
-            traduire(document(cues=[{**CUE, "text": "mot " * 200}]), "9:16")
+            traduire(document(cues=[{**CUE, "text": "mot " * 600}]), "9:16")
+
+    def test_entrees_non_conformes(self):
+        def avec(**champs):
+            return {**document(), **champs}
+
+        gains = [avec(audio={"mix": [{"clip_id": "son-p1", "gain_db": g}]}) for g in (1e9, 6000, float("nan"), "3")]
+        cas = [(d, None) for d in [None, "x", avec(tracks=[None]), avec(audio=[1]), avec(correction=[1]),
+                                   avec(correction={"cadrage": {"p1": {"x": 9}}}), *gains]]
+        cas += [(document(), c) for c in ("abc", {"x": float("nan")}, {"y": 2}, {"fit": "zoom"})]
+        for doc, cadrage in cas:
+            with self.subTest(doc=str(doc)[-80:], cadrage=cadrage), self.assertRaises(ContentFactoryError):
+                traduire(doc, "9:16", cadrage)
+
+    def test_caracteres_refuses(self):
+        for texte in ("a\x00b", "a \ud800", "\u202eabc", "a\u200fb"):
+            with self.subTest(repr(texte)), self.assertRaises(ContentFactoryError):
+                traduire(document(cues=[{**CUE, "text": texte}]), "16:9")
+
+    def test_mot_ou_sous_titre_long_reparti_sur_plusieurs_lignes(self):
+        for texte in ("x" * 90, "extraordinairement " * 11):
+            lignes = traduire(document(cues=[{**CUE, "text": texte.strip()}]), "9:16")["tracks"][1]["clips"]
+            self.assertGreater(len(lignes), 1)
+            self.assertEqual("".join(c["text"] for c in lignes).replace(" ", ""), texte.replace(" ", ""))
+            self.assertGreater(min(c["style"]["baselineY"] for c in lignes), 0)
+
+    def test_sortie_qui_ecraserait_un_media_ou_un_dossier(self):
+        with tempfile.TemporaryDirectory() as dossier:
+            media = Path(dossier, "m.mp4")
+            media.write_bytes(b"original")
+            lien, dur = Path(dossier, "lien.mp4"), Path(dossier, "dur.mp4")
+            lien.symlink_to(media)
+            os.link(media, dur)
+            faux = shutil.which("true")
+            moteur = MakeMyClip({"CF_NODE": faux, "CF_MAKEMYCLIP_CLI": faux, "MAKEMYCLIP_FFMPEG_PATH": faux})
+            doc = document(sha=hashlib.sha256(b"original").hexdigest())
+            for sortie in (media, lien, dur, Path(dossier)):
+                with self.subTest(sortie.name), self.assertRaisesRegex(InvalidRequest, "sortie"):
+                    moteur.rendre(doc, {"src": media}, "16:9", sortie, Path(dossier, "t"))
+            self.assertEqual(media.read_bytes(), b"original")
 
     def test_fichier_different_de_l_empreinte(self):
         with tempfile.TemporaryDirectory() as dossier:
@@ -158,6 +202,29 @@ class Son(unittest.TestCase):
         self.assertEqual(premier["fin_ms"], second["debut_ms"])
         self.assertIn(premier["fin_ms"], range(1500, 1540))
 
+    def test_mots_dates_dans_le_silence_final(self):
+        niveaux = audio.energies(pcm((500, 0), (20000, 8000), (2000, 0)))
+        dates = [(600, 900), (19800, 20300), (21500, 21900), (22000, 22300), (30000, 30500)]
+        mots = audio.recaler([{"texte": str(a), "debut_ms": a, "fin_ms": b} for a, b in dates], niveaux)
+        # « 21500 » prend la place restante ; les suivants sont écartés, « 19800 » n'est pas écrasé.
+        self.assertEqual([m["texte"] for m in mots], ["600", "19800", "21500"])
+        self.assertGreaterEqual(mots[1]["fin_ms"] - mots[1]["debut_ms"], 500)
+        self.assertEqual(mots[-1]["fin_ms"], 20500)
+        libre = audio.recaler([{"texte": "fin", "debut_ms": 21000, "fin_ms": 21300}], niveaux)
+        self.assertEqual((libre[0]["debut_ms"], libre[0]["fin_ms"]), (20200, 20500))
+
+    def test_sortie_toujours_triee_et_bornee(self):
+        hasard = random.Random(1)
+        for _ in range(300):
+            niveaux = [hasard.choice([-90.0, -20.0, -35.0]) for _ in range(hasard.randint(1, 300))]
+            duree = len(niveaux) * 10
+            departs = sorted(hasard.randrange(duree + 500) for _ in range(hasard.randint(1, 12)))
+            fin = 0
+            for mot in audio.recaler([{"debut_ms": d, "fin_ms": d + hasard.choice([10, 300, 1500])}
+                                      for d in departs], niveaux):
+                self.assertTrue(fin <= mot["debut_ms"] < mot["fin_ms"] <= duree, (mot, fin, duree))
+                fin = mot["fin_ms"]
+
     def test_parole_non_transcrite(self):
         mots = [{"debut_ms": 1000, "fin_ms": 2000}]
         self.assertEqual(audio.parole_non_transcrite(mots, self.NIVEAUX), [{"debut_ms": 3000, "fin_ms": 4000}])
@@ -169,6 +236,41 @@ class Son(unittest.TestCase):
 
 
 class SousProcessus(unittest.TestCase):
+    def test_le_delai_arrete_aussi_les_petits_fils(self):
+        with tempfile.TemporaryDirectory() as dossier:
+            temoin = Path(dossier, "pid")
+            code = ("import subprocess; p = subprocess.Popen(['sleep', '30']); "
+                    f"open({str(temoin)!r}, 'w').write(str(p.pid))")
+            with self.assertRaisesRegex(ErreurMoteur, "délai"):
+                MakeMyClip({}, delai_s=1)._lancer([sys.executable, "-c", code])
+            for _ in range(100):
+                try:
+                    os.kill(int(temoin.read_text()), 0)
+                except ProcessLookupError:
+                    return
+                time.sleep(0.05)
+            self.fail("le petit-fils tourne encore")
+
+    def test_transcrire_numerote_a_partir_de_premier_id(self):
+        with tempfile.TemporaryDirectory() as dossier:
+            def outil(nom, code):
+                chemin = Path(dossier, nom)
+                chemin.write_text(f"#!{sys.executable}\nimport sys, json, math, array\n{code}\n")
+                chemin.chmod(0o755)
+                return str(chemin)
+
+            son = outil("ffmpeg", "sys.stdout.buffer.write(array.array('h', "
+                                  "[int(8000 * math.sin(i * 0.3)) for i in range(32000)]).tobytes())")
+            whisper = outil("whisper", "for f in sys.argv:\n    if f.endswith('.wav'):\n"
+                                       "        json.dump({'transcription': [{'text': 'oui', "
+                                       "'offsets': {'from': 100, 'to': 500}}]}, open(f + '.json', 'w'))")
+            media = Path(dossier, "m")
+            media.write_bytes(b"x")
+            mots = MakeMyClip({"MAKEMYCLIP_FFMPEG_PATH": son, "CF_WHISPER_PATH": whisper,
+                               "MAKEMYCLIP_WHISPER_MODEL": str(media)}).transcrire(
+                media, Path(dossier, "t"), source_id="b", premier_id=40)
+            self.assertEqual([(m["id"], m["source_id"]) for m in mots], [(40, "b")])
+
     def test_erreurs_claires(self):
         python = shutil.which("python3")
         with self.assertRaisesRegex(ErreurMoteur, "délai"):

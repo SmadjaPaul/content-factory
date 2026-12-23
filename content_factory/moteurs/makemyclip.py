@@ -10,19 +10,23 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import signal
 import subprocess
 import tempfile
+import threading
+import unicodedata
 import wave
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional
 
+from ..correction import GAIN_MAX_DB, GAIN_MIN_DB
 from ..edit import assert_valid_edit_document
-from ..errors import DependencyMissing, InvalidRequest
+from ..errors import ContentFactoryError, DependencyMissing, InvalidRequest
 from ..hyperframes import RATIOS
 from . import audio
 from .base import ErreurMoteur
@@ -36,6 +40,28 @@ _LIGNES_MAX = 3
 MODELE_WHISPER = "ggml-large-v3-turbo-q5_0.bin"
 _POLICE = {"fontFamily": "Arial", "fontWeight": 700}
 _FIT = ("contain", "cover", "blur")
+_BIDI = {0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)}
+
+
+@contextmanager
+def _arret_sur_sigterm() -> Iterator[None]:
+    """SIGTERM devient une exception, pour que le groupe lancé soit arrêté.
+
+    Seulement dans le fil principal et si personne n'a déjà son propre gestionnaire.
+    """
+    if (threading.current_thread() is not threading.main_thread()
+            or signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL):
+        yield
+        return
+
+    def arreter(*_: Any) -> None:
+        raise SystemExit(128 + signal.SIGTERM)
+
+    signal.signal(signal.SIGTERM, arreter)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
 
 
 class MakeMyClip:
@@ -63,15 +89,22 @@ class MakeMyClip:
         nom = Path(commande[0]).name
         if verrou and self.env.get("CF_VERROU"):
             commande = [self._fichier("CF_VERROU"), *commande]
-        processus = subprocess.Popen(commande, cwd=cwd, env=dict(env or self.env), stdin=subprocess.DEVNULL,
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-        try:
-            sortie, erreur = processus.communicate(timeout=self.delai_s)
-        except subprocess.TimeoutExpired:
-            raise ErreurMoteur(f"{nom} : délai de {self.delai_s:g} s dépassé") from None
-        finally:
-            if processus.poll() is None:  # tout le groupe : node et ffmpeg sont des petits-fils
-                os.killpg(processus.pid, signal.SIGKILL)
+        with _arret_sur_sigterm():
+            try:
+                processus = subprocess.Popen(commande, cwd=cwd, env=dict(env or self.env), stdin=subprocess.DEVNULL,
+                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+            except OSError as echec:
+                raise ErreurMoteur(f"{nom} : lancement impossible ({echec})") from None
+            try:
+                sortie, erreur = processus.communicate(timeout=self.delai_s)
+            except subprocess.TimeoutExpired:
+                raise ErreurMoteur(f"{nom} : délai de {self.delai_s:g} s dépassé") from None
+            finally:
+                # Toujours tout le groupe : un petit-fils peut survivre à son parent.
+                try:
+                    os.killpg(processus.pid, signal.SIGKILL)
+                except OSError:  # groupe déjà vide
+                    pass
                 processus.communicate()
         if processus.returncode:
             detail = (erreur or sortie).decode("utf-8", "replace").strip()[-1500:]
@@ -108,7 +141,12 @@ class MakeMyClip:
         return audio.parole_non_transcrite(mots, self._energies(media))
 
     def transcrire(self, media: Path, dossier: Path, *, source_id: str = "src-1",
-                   langue: str = "fr") -> list[dict[str, Any]]:
+                   langue: str = "fr", premier_id: int = 0) -> list[dict[str, Any]]:
+        """Mots d'une source, numérotés à partir de `premier_id`.
+
+        Les ids ne sont uniques que dans un appel : avec plusieurs sources,
+        l'appelant passe `premier_id` ou renumérote (comme l'atelier).
+        """
         # Pas de VAD (donc pas MAKEMYCLIP_WHISPER_PATH, qui l'ajoute) : il décale les dates des mots.
         whisper = self._outil("CF_WHISPER_PATH", "whisper-cli")
         modele = self._fichier("MAKEMYCLIP_WHISPER_MODEL",
@@ -138,7 +176,8 @@ class MakeMyClip:
                     depart = min(debut + mot["debut_ms"], fin - audio.PAS_MS)
                     mots.append({"texte": mot["texte"], "debut_ms": depart,
                                  "fin_ms": max(depart + audio.PAS_MS, min(debut + mot["fin_ms"], fin))})
-        return [{"id": i, "source_id": source_id, **mot} for i, mot in enumerate(audio.recaler(mots, niveaux))]
+        return [{"id": i, "source_id": source_id, **mot}
+                for i, mot in enumerate(audio.recaler(mots, niveaux), premier_id)]
 
     # --- Rendu -------------------------------------------------------------
 
@@ -150,7 +189,12 @@ class MakeMyClip:
         node, cli = self._outil("CF_NODE", "node"), self._fichier(
             "CF_MAKEMYCLIP_CLI", f"{self.env.get('CF_OUTILS', '')}/makemyclip/dist/cli.js")
         ffmpeg = self._outil("MAKEMYCLIP_FFMPEG_PATH", "ffmpeg")
-        sortie = Path(sortie).resolve()
+        sortie = Path(sortie)
+        if sortie.is_dir():
+            raise InvalidRequest(f"la sortie est un dossier : {sortie}")
+        if sortie.exists() and any(Path(m).exists() and os.path.samefile(sortie, m) for m in medias.values()):
+            raise InvalidRequest("la sortie désigne un des médias : il serait écrasé")
+        sortie = sortie.resolve()
         with self._jetable(dossier, "rendu-") as travail:
             env = {**self.env, "MAKEMYCLIP_WORKSPACE": str(travail), "MAKEMYCLIP_FFMPEG_PATH": ffmpeg,
                    "PATH": f"{Path(ffmpeg).parent}{os.pathsep}{self.env.get('PATH', '')}"}
@@ -201,7 +245,18 @@ def traduire(document: Mapping[str, Any], ratio: str,
 
     Lève :class:`InvalidRequest` pour tout ce qui ne serait pas rendu fidèlement.
     """
-    assert_valid_edit_document(document)
+    if not isinstance(document, Mapping):
+        raise InvalidRequest("document de montage attendu")
+    try:
+        assert_valid_edit_document(document)
+        return _composition(document, ratio, cadrage)
+    except ContentFactoryError:
+        raise
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as echec:
+        raise InvalidRequest(f"document ou réglage non conforme : {type(echec).__name__} {echec}") from None
+
+
+def _composition(document: Mapping[str, Any], ratio: str, cadrage: Optional[Mapping[str, Any]]) -> dict[str, Any]:
     if ratio not in RATIOS:
         raise InvalidRequest(f"ratio {ratio!r} non pris en charge (attendus : {', '.join(RATIOS)})")
     pistes: dict[str, list[Mapping[str, Any]]] = {}
@@ -250,10 +305,12 @@ def traduire(document: Mapping[str, Any], ratio: str,
             par_place[place(son)] = reglages[son["id"]]
 
     largeur, hauteur = RATIOS[ratio]
-    cadrage = dict(cadrage or {})
+    if cadrage is not None and not isinstance(cadrage, Mapping):
+        raise InvalidRequest("cadrage attendu : {\"fit\", \"x\", \"y\"}")
+    cadrage = cadrage or {}
     fit = cadrage.get("fit") or ("cover" if hauteur > largeur else "contain")
     x, y = cadrage.get("x", 0.5), cadrage.get("y", 0.5)
-    if fit not in _FIT or not all(isinstance(v, (int, float)) and 0 <= v <= 1 for v in (x, y)):
+    if fit not in _FIT or not all(_entre(v, 0, 1) for v in (x, y)):
         raise InvalidRequest(f"cadrage invalide : fit parmi {_FIT}, x et y entre 0 et 1")
 
     par_plan = (document.get("correction") or {}).get("cadrage") or {}
@@ -267,6 +324,8 @@ def traduire(document: Mapping[str, Any], ratio: str,
         # Le cadrage porté par le document (par plan) prime sur celui de l'appel.
         choisi = par_plan.get(plan["id"]) or {}
         px, py = choisi.get("x", x), choisi.get("y", y)
+        if not (_entre(px, 0, 1) and _entre(py, 0, 1)):
+            raise InvalidRequest(f"clip {plan['id']} : cadrage x et y entre 0 et 1 attendus")
         if fit == "cover" and (px, py) != (0.5, 0.5):
             element["transform"] = {"x": px, "y": py}
         clips.append(element)
@@ -284,11 +343,20 @@ def traduire(document: Mapping[str, Any], ratio: str,
         pistes_rendu.append({"id": "captions", "kind": "video", "muted": False, "transitions": [], "clips": textes})
 
     cible = melange.get("loudness_lufs")
+    if cible is not None and not _entre(cible, -70, -5):
+        raise InvalidRequest("loudness_lufs entre -70 et -5 attendu")
     return {"width": largeur, "height": hauteur, "fps": document["timebase"]["fps"], "fit": fit,
             "loudness": {"targetLufs": -14 if cible is None else cible}, "tracks": pistes_rendu}
 
 
+def _entre(valeur: Any, bas: float, haut: float) -> bool:
+    return (isinstance(valeur, (int, float)) and not isinstance(valeur, bool)
+            and math.isfinite(valeur) and bas <= valeur <= haut)
+
+
 def _effets(reglage: Mapping[str, Any]) -> list[dict[str, Any]]:
+    if not _entre(reglage.get("gain_db", 0.0), GAIN_MIN_DB, GAIN_MAX_DB):
+        raise InvalidRequest(f"gain_db entre {GAIN_MIN_DB} et {GAIN_MAX_DB} attendu")
     effets: list[dict[str, Any]] = []
     gain = 0.0 if reglage.get("muted") else 10 ** (reglage.get("gain_db", 0.0) / 20)
     while gain > 2:  # un effet MakeMyClip est borné à x2 (+6 dB) : on les empile
@@ -308,9 +376,21 @@ def _largeur_em(texte: str) -> float:
                for c in texte)
 
 
+def _morceaux(mots: list[str], maximum_em: float) -> Iterator[str]:
+    """Un mot plus large qu'une ligne est réparti sur plusieurs."""
+    for mot in mots:
+        while len(mot) > 1 and _largeur_em(mot) > maximum_em:
+            n = len(mot) - 1
+            while n > 1 and _largeur_em(mot[:n]) > maximum_em:
+                n -= 1
+            yield mot[:n]
+            mot = mot[n:]
+        yield mot
+
+
 def _lignes(texte: str, maximum_em: float) -> list[str]:
     lignes: list[str] = []
-    for mot in texte.split():
+    for mot in _morceaux(texte.split(), maximum_em):
         if lignes and _largeur_em(f"{lignes[-1]} {mot}") <= maximum_em:
             lignes[-1] += f" {mot}"
         else:
@@ -324,13 +404,17 @@ def _sous_titre(cue: Mapping[str, Any], largeur: int, hauteur: int, deja: int) -
     taille = plancher = round(hauteur * corps)
     plancher = round(plancher * 0.6)
     utile = largeur * (1 - 2 * marge)
-    while True:  # un sous-titre long rapetisse plutôt que de déborder
-        lignes = _lignes(cue["text"], utile / taille)
-        if len(lignes) <= _LIGNES_MAX and all(_largeur_em(l) * taille <= utile for l in lignes):
+    texte = cue["text"]
+    if any(unicodedata.category(c) == "Cs" or (unicodedata.category(c) == "Cc" and c not in "\n\t")
+           or ord(c) in _BIDI for c in texte):
+        raise InvalidRequest(f"sous-titre {cue['index']} : caractère de contrôle ou marque de direction refusé")
+    while True:  # un sous-titre long rapetisse, puis prend plus de lignes
+        lignes = _lignes(texte, utile / taille)
+        if len(lignes) <= _LIGNES_MAX or taille <= plancher:
             break
-        if taille <= plancher:
-            raise InvalidRequest(f"sous-titre {cue['index']} trop long pour tenir à l'écran")
         taille = max(plancher, taille - 2)
+    if len(lignes) * taille * 1.45 > hauteur * base:
+        raise InvalidRequest(f"sous-titre {cue['index']} trop long pour tenir à l'écran")
     return [{
         "kind": "text", "id": f"clip_t{deja + n:07x}", "startSec": cue["in_ms"] / 1000,
         "durationSec": (cue["out_ms"] - cue["in_ms"]) / 1000, "effects": [], "text": ligne,
