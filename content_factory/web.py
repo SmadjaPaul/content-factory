@@ -988,9 +988,9 @@ class Gestionnaire(BaseHTTPRequestHandler):
             if atelier.lister_versions(identifiant)[-1]["version"] != version:
                 raise Refus(409, "Seule la dernière version peut être validée : rechargez la page.")
             etape = self._production(atelier, identifiant)["etape"]
-            if etape == "approved":
+            if etape == "approved" and atelier.lister_versions(identifiant)[-1]["approuvee"]:
                 raise Refus(409, "Cette version est déjà validée.")
-            if etape != "review":
+            if etape not in ("review", "approved"):
                 atelier.demander_approbation(identifiant)
             atelier.approuver(identifiant, version)
         finally:
@@ -1008,7 +1008,8 @@ class Gestionnaire(BaseHTTPRequestHandler):
         try:
             self._production(atelier, identifiant)
             atelier.decider_publication(identifiant, publication, empreinte, accord=decision == "approuver",
-                                        motif=motif.strip() if decision == "refuser" else None)
+                                        motif=motif.strip() if decision == "refuser" else None,
+                                        refus_vu=corps.get("refus_vu"))
         finally:
             atelier.fermer()
         self._json({"decision": decision})

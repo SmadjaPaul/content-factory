@@ -170,7 +170,7 @@ function videos() {
   si("resume", v, () => $("resume").replaceChildren(
     ...[v.auteur === "agent" && v.message && `Demande : ${v.message}`, ...v.resume].filter(Boolean).map((t) => el("li", t))));
   const derniere = fiche.versions[fiche.versions.length - 1];
-  $("valider").disabled = v !== derniere || fiche.production.etape === "approved";
+  $("valider").disabled = v !== derniere || (fiche.production.etape === "approved" && v.approuvee);
   $("valider").textContent = v.approuvee ? "Version validée" : "Valider cette version";
   $("revenir").disabled = v === derniere;
   $("pourquoi").hidden = v !== derniere || fiche.versions.length < 2;
@@ -190,23 +190,25 @@ function publication(p) {
   li.append(el("video", null, { controls: "", preload: "metadata", playsinline: "",
     class: p.ratio === "9:16" ? "vertical" : "horizontal",
     src: `/api/productions/${id}/publications/${p.publication_id}/video`, "aria-label": "Vidéo de cette publication" }));
+  if (p.refus) li.append(el("p", `Refusée : ${p.refus.motif || "sans motif"}`, { class: "raison" }));
   const motif = el("textarea", null, { rows: "2", maxlength: "2000" });
   const etiquette = el("label", "Motif du refus ");
   etiquette.append(motif);
   const oui = el("button", "Approuver", { type: "button" });
   const non = el("button", "Refuser", { type: "button", class: "discret" });
   const decider = (b, decision) => agir(b, () => api(`productions/${id}/publications/${p.publication_id}/decision`,
-    { decision, empreinte: p.empreinte, motif: motif.value }));
+    { decision, empreinte: p.empreinte, refus_vu: p.refus && p.refus.id, motif: motif.value }));
   oui.onclick = () => {
     if (confirm(`Approuver cette publication ? Cet accord valide aussi la version ${p.version}.`)) decider(oui, "approuver");
   };
   non.onclick = () => {
     if (!motif.value.trim()) { signaler("Écrivez le motif du refus."); return; }
-    if (confirm(`Refuser ? Le dépôt de toute la version ${p.version} est bloqué jusqu'à un nouvel accord.`)) decider(non, "refuser");
+    if (confirm(`Refuser ? Plus aucun export de la version ${p.version} n'est déposé avant un nouvel accord sur la version, et ce contenu reste bloqué tant que vous ne l'approuvez pas.`)) decider(non, "refuser");
   };
   const gestes = el("div", null, { class: "rangee" });
-  gestes.append(oui, non);
-  li.append(etiquette, gestes);
+  gestes.append(oui);
+  if (!p.refus) { gestes.append(non); li.append(etiquette); }
+  li.append(gestes);
   return li;
 }
 

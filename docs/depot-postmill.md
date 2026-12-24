@@ -34,8 +34,12 @@ que 200 ou 201 (aucune redirection suivie) ; fichier de plus de 1 Gio.
 - Si l'espace exige l'approbation (`approbation_publication = obligatoire`, `facultative` par
   défaut), l'accord se donne dans la page locale, publication par publication (voir
   `page-locale.md`). La page ne liste que les publications de la version courante.
-- Un refus vaut aussi refus de la version : aucun de ses exports n'est déposé avant un
-  nouvel accord sur cette version.
+- Refuser une publication a deux effets. La version est refusée : aucun de ses exports n'est
+  déposé avant un nouvel accord sur elle (« Valider cette version », ou l'accord d'une
+  publication). Le contenu refusé reste bloqué : son export n'est déposé qu'après un accord
+  sur ce même contenu, depuis la publication marquée « Refusée ».
+- Après une nouvelle version du montage, la page ne propose plus de lever un refus sur
+  l'ancienne.
 - Une version approuvée mais dépassée par une plus récente peut encore être déposée ;
   l'envoi Postiz, lui, la refuse.
 - En mode facultatif, après une nouvelle approbation sur la même version, un export refusé puis

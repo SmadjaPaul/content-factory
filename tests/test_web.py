@@ -405,9 +405,9 @@ class AccordPublication(Cas):
         self.assertEqual([p["publication_id"] for p in publications], [self.pub])
         return publications[0]
 
-    def decider(self, client, decision, empreinte, *, pid=None, pub=None, motif="Texte à revoir"):
+    def decider(self, client, decision, empreinte, *, pid=None, pub=None, motif="Texte à revoir", refus_vu=None):
         return client.json("POST", f"/api/productions/{pid or self.pid}/publications/{pub or self.pub}/decision",
-                           {"decision": decision, "empreinte": empreinte, "motif": motif})
+                           {"decision": decision, "empreinte": empreinte, "motif": motif, "refus_vu": refus_vu})
 
     def video(self, client, pid=None):
         return client.requete("GET", f"/api/productions/{pid or self.pid}/publications/{self.pub}/video")
@@ -442,7 +442,58 @@ class AccordPublication(Cas):
         decisions = self.atelier().bus.state.all("Approval")
         self.assertEqual([(d["decision"], d["reason"], d["publication_id"]) for d in decisions],
                          [("rejected", "Texte à revoir", self.pub)])
+        self.assertEqual(self.affichee()["refus"]["motif"], "Texte à revoir")
+
+    def refuser(self):
+        p = self.affichee()
+        self.assertEqual(self.decider(self.a, "refuser", p["empreinte"])[0], 200)
+        return self.affichee()
+
+    def decisions(self):
+        return [d["decision"] for d in self.atelier().bus.state.all("Approval")]
+
+    def test_refus_puis_accord_sur_le_meme_contenu(self):
+        p = self.refuser()
+        # Un onglet qui n'a pas vu le refus ne le lève pas, et un refus ne se répète pas.
+        self.assertEqual(self.decider(self.a, "approuver", p["empreinte"])[0], 409)
+        self.assertEqual(self.decider(self.a, "refuser", p["empreinte"], refus_vu=p["refus"]["id"])[0], 409)
+        self.depot_bloque()
+        statut, objet = self.decider(self.a, "approuver", p["empreinte"], refus_vu=p["refus"]["id"])
+        self.assertEqual(statut, 200, objet)
+        self.assertEqual(self.atelier().export_termine(self.pid, "9:16")["sha256"], p["sha256"])
+        self.assertEqual(self.decisions(), ["rejected", "approved"])
         self.assertEqual(self.detail(self.a, self.pid)["publications"], [])
+
+    def test_refus_sur_production_deja_approuvee_puis_sortie(self):
+        self.assertEqual(self.decider(self.a, "approuver", self.affichee()["empreinte"])[0], 200)
+        premiere = self.pub
+        self.pub = self.atelier().preparer_publication(self.pid, 1, "yt-1", "Autre texte",
+                                                       ratio="16:9")["publication_id"]
+        self.refuser()
+        self.depot_bloque()  # le refus vaut aussi pour la version
+        valider = lambda: self.a.json("POST", f"/api/productions/{self.pid}/valider", {"version": 1})
+        statut, objet = valider()
+        self.assertEqual(statut, 200, objet)
+        self.assertEqual(valider()[0], 409)
+        self.assertTrue(self.atelier().export_termine(self.pid, "9:16"))
+        with self.assertRaisesRegex(ContentFactoryError, "publication de cet export refusée"):
+            self.atelier().export_termine(self.pid, "16:9")
+        self.assertIsNotNone(self.affichee()["refus"])
+        self.assertNotEqual(premiere, self.pub)
+
+    def test_role_sans_droit_ne_leve_pas_un_refus(self):
+        self.refuser()
+        atelier = self.atelier()
+        [membre] = atelier.bus.state.find("Membership", subject="alice")
+        for role in ("editor", "publisher"):
+            atelier.bus.state.put("Membership", dict(membre, role=role))
+            p = self.affichee()  # le refus reste visible
+            statut, objet = self.decider(self.a, "approuver", p["empreinte"], refus_vu=p["refus"]["id"])
+            self.assertEqual(statut, 400, objet)
+            self.assertIn("non autorisé", objet["erreur"])
+            self.assertEqual(self.a.json("POST", f"/api/productions/{self.pid}/valider", {"version": 1})[0], 400)
+        self.assertEqual(self.decisions(), ["rejected"])
+        self.depot_bloque()
 
     def test_role_sans_droit_refuse(self):
         p = self.affichee()

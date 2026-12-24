@@ -58,7 +58,7 @@ compte de la machine. N'exposez jamais ce port (pas de tunnel, pas de proxy).
 
 ## Accord sur une publication
 
-Pour chaque publication préparée de la version courante, sans décision, la page montre le
+Pour chaque publication préparée de la version courante, sans accord, la page montre le
 format, le compte, les réglages, le texte, la date, le mode et la vidéo dont le SHA-256 est
 lié à la publication. Deux gestes : « Approuver » et « Refuser » (motif obligatoire).
 
@@ -67,7 +67,11 @@ lié à la publication. Deux gestes : « Approuver » et « Refuser » (motif ob
   `editor`) : un `reviewer` attend donc la demande d'approbation.
 - L'accord est refusé si le contenu affiché ou le fichier vidéo a changé.
 - Approuver une publication valide aussi la version. Refuser une publication refuse aussi
-  la version jusqu'à un nouvel accord.
+  la version jusqu'à un nouvel accord : « Valider cette version » redevient actif.
+- Une publication refusée reste affichée avec son motif. « Approuver » lève le refus de ce
+  contenu exact. Les décisions précédentes sont conservées.
+- La vidéo liée est vérifiée (SHA-256 du fichier entier) à chaque requête, `Range` comprise :
+  la lecture d'un gros fichier est plus lente.
 
 ## Demandes de correction
 
