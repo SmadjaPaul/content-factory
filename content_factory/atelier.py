@@ -68,6 +68,15 @@ _VOIX = re.compile(r"(?:(ws_[0-9a-f]{32})/voix/)?([0-9a-f]{64}\.wav)")
 VOLUME_SOUS_LA_VOIX_DB = -12.0
 
 
+#: Longueur maximale du texte d'une publication, par type Postiz. Valeurs usuelles d'un compte sans
+#: option payante, non vérifiées auprès des réseaux.
+LIMITES_TEXTE = {"x": 280, "bluesky": 300, "mastodon": 500, "threads": 500, "instagram": 2200,
+                 "instagram-standalone": 2200, "tiktok": 2200, "linkedin": 3000, "linkedin-page": 3000,
+                 "youtube": 5000, "facebook": 63206}
+SORTIE_SANS_PAROLE = ("pour avoir les mots, créer une nouvelle production (creer_production), y importer les "
+                      "mêmes fichiers originaux, puis monter sans « sans_parole »")
+
+
 class CommandeRefusee(ContentFactoryError):
     """Commande rejetée par le bus (droit ou règle métier) ; le refus est audité."""
 
@@ -127,6 +136,21 @@ def _message(valeur: Any) -> str:
     if len(valeur) > MESSAGE_MAX:
         raise InvalidRequest(f"message trop long : {MESSAGE_MAX} caractères au plus")
     return valeur
+
+
+def _avec_attribution(texte: str, attribution: str, reseau: Optional[str]) -> str:
+    """``texte`` suivi de l'attribution de la voix, une seule fois ; refus plutôt que coupure."""
+    if " ".join(attribution.split()) not in " ".join(texte.split()):
+        texte = f"{texte.rstrip()}\n\n{attribution}".lstrip()
+    limite = LIMITES_TEXTE.get(reseau)
+    # Compte en unités UTF-16 : un emoji en vaut deux.
+    longueur = len(texte.encode("utf-16-le")) // 2
+    if limite and longueur > limite:
+        raise InvalidRequest(f"le texte avec l'attribution obligatoire de la voix off fait {longueur} "
+                             f"caractères, la limite de « {reseau} » est {limite} (attribution seule : "
+                             f"{len(attribution)}). Rien n'est coupé : raccourcir le texte, choisir un autre "
+                             "réseau, ou retirer la voix off (revenir_a).")
+    return texte
 
 
 def _dossier_prive(chemin: Path) -> Path:
@@ -593,8 +617,9 @@ class Atelier:
         assets = self._assets(production_id)
         if not assets:
             raise InvalidRequest("aucun média : utiliser importer")
-        if self._versions(production_id):
-            raise ConflictError("le montage existe déjà : utiliser corriger")
+        if existantes := self._versions(production_id):
+            raise ConflictError("le montage existe déjà : " + (SORTIE_SANS_PAROLE
+                                if existantes[-1]["document"].get("sans_parole") else "utiliser corriger"))
         sources, transcriptions, pauses = [], [], []
         with self._verrou_lourd():
             for rang, asset in enumerate(assets, 1):
@@ -668,7 +693,7 @@ class Atelier:
             raise InvalidRequest("operations : liste attendue")
         if self._version(production_id)["document"].get("sans_parole"):
             raise InvalidRequest("ce montage est sans paroles : il n'y a aucun mot à corriger "
-                                 "(poser_voix_off, revenir_a et exporter restent possibles)")
+                                 "(poser_voix_off, revenir_a et exporter restent possibles). " + SORTIE_SANS_PAROLE)
 
         if simuler:
             courante = self._attendre(production_id, version_attendue)
@@ -737,7 +762,9 @@ class Atelier:
         if entite["document"].get("sans_parole"):
             video = next(p for p in entite["document"]["tracks"] if p["kind"] == "video")["clips"]
             montage, zones = {
-                "sans_parole": True, "duree_ms": entite["document"]["duration_ms"], "phrases": [], "mots": [],
+                "sans_parole": True, "parole": "non transcrite, choix de l'appelant",
+                "pour_les_mots": SORTIE_SANS_PAROLE,
+                "duree_ms": entite["document"]["duration_ms"], "phrases": [], "mots": [],
                 "plans": [{k: c[k] for k in ("id", "source_id", "start_ms", "in_ms", "out_ms")} for c in video],
                 "sous_titres": []}, []
             datation = []
@@ -788,8 +815,11 @@ class Atelier:
             if any((r["sha256"], r.get("edit_version_id"), r.get("ratio")) == (empreinte, entite["id"], ratio)
                    for r in self._rendus(production_id)):
                 self._verifier_accord(decisions, empreinte)
-                return {"chemin": str(fichier), "version": entite["version"], "ratio": ratio,
-                        "sha256": empreinte, "titre": production["title"]}
+                resultat = {"chemin": str(fichier), "version": entite["version"], "ratio": ratio,
+                            "sha256": empreinte, "titre": production["title"]}
+                if entite["document"].get("voix_off"):
+                    resultat["attribution"] = synthese.ATTRIBUTION
+                return resultat
         raise InvalidRequest(f"aucun export terminé pour la version {entite['version']} en {ratio} : "
                              "utiliser exporter")
 
@@ -970,6 +1000,11 @@ class Atelier:
                     "attribution": synthese.ATTRIBUTION}
 
         demande = ["poser_voix_off", production_id, voix_off, message, version_attendue]
+        if cle is None:
+            # Relance après une réponse perdue : la même pose rend le même résultat. Le message n'en fait
+            # pas partie.
+            demande = ["poser_voix_off", production_id, voix_off, version_attendue]
+            cle = "voix_off:" + self._empreinte(demande)
         return self._une_fois(cle, demande, poser)
 
     @_erreurs_claires
@@ -1128,18 +1163,26 @@ class Atelier:
             raise InvalidRequest("texte attendu")
         if mode not in MODES or (mode == "schedule" and not date):
             raise InvalidRequest(f"mode attendu : {', '.join(MODES)} (schedule exige une date)")
-        verifier_texte(texte)
+        document = self._version(production_id, version)["document"]
+        attribution = synthese.ATTRIBUTION if document.get("voix_off") else None
+        legende = _avec_attribution(texte, attribution, cible.get("network")) if attribution else texte
+        verifier_texte(legende)
         export = self._rendre(production_id, self._attendre(production_id, version)["version"], ratio)
 
         def preparer() -> dict[str, Any]:
-            champs = {"production_id": production_id, "target": cible, "caption": texte, "mode": mode,
+            champs = {"production_id": production_id, "target": cible, "caption": legende, "mode": mode,
                       "edit_version_id": self._attendre(production_id, version)["id"],
                       "export_sha256": export["sha256"]}
             if date:
                 champs["date"] = date
             identifiant = self._commande("publication.enqueue", **champs)["publication_id"]
-            return {"publication_id": identifiant, "version": version, "export_sha256": export["sha256"],
-                    "etat": "draft"}
+            resultat = {"publication_id": identifiant, "version": version, "export_sha256": export["sha256"],
+                        "etat": "draft"}
+            if attribution:
+                resultat.update(attribution=attribution, texte=legende)
+                if cible.get("network") not in LIMITES_TEXTE:
+                    resultat["limite_non_verifiee"] = "réseau sans limite connue : longueur du texte non contrôlée"
+            return resultat
 
         return self._une_fois(cle, demande, preparer)
 

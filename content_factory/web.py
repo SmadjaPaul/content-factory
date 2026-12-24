@@ -57,6 +57,9 @@ PERMISSIONS_CORRECTION = ("production.transition", "edit.version.commit", "revie
 OUTILS_AGENT = ("lire_montage", "corriger", "revenir_a", "lister_versions")
 RENDUS = ("montage", "apercu", "export")
 ETAT_AGENT_S = 30
+GARDE = Path(__file__).with_name("garde.py")
+#: Au-delà du délai de l'agent, sa garde le tue même si le serveur ne répond plus.
+MARGE_GARDE_S = 30
 INTERROMPU = "Interrompu par un arrêt du serveur."
 EN_TETES = {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; "
@@ -127,6 +130,11 @@ def _mcp_disponible() -> bool:
                               env={**_env_agent(), **_env_mcp()}, capture_output=True, timeout=60).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
+
+
+def _gardee(commande: list[str], lien: int, delai_s: float) -> list[str]:
+    """La commande sous garde : voir ``garde.py``."""
+    return [sys.executable, "-I", str(GARDE), str(lien), str(delai_s), *commande]
 
 
 def _heure_de_demarrage(pid: int) -> Optional[str]:
@@ -576,21 +584,28 @@ class Application:
         journal = journaux / f"{identifiant}.jsonl"
         creer_prive(journal)
         with entree.open("rb") as lu, journal.open("w+b") as sortie, (travail / "erreurs").open("w+b") as erreurs:
-            with self._agent_verrou:
-                if self._arret.is_set():
-                    return -1, "", ""
-                processus = self._agent = subprocess.Popen(commande, stdin=lu, stdout=sortie, stderr=erreurs,
-                                                           cwd=vide, env=env, start_new_session=True)
+            # Seul ce serveur tient « lien_tenu » : sa mort, même par SIGKILL, ferme le tube.
+            lien_lu, lien_tenu = os.pipe()
             try:
-                # De quoi le retrouver si ce serveur est tué.
-                self.sql("update travaux set pid=?, demarrage=? where id=?",
-                         processus.pid, _heure_de_demarrage(processus.pid), identifiant)
-                code: Optional[int] = processus.wait(timeout=self.delai_agent_s)
-            except subprocess.TimeoutExpired:
-                code = None
+                with self._agent_verrou:
+                    if self._arret.is_set():
+                        return -1, "", ""
+                    processus = self._agent = subprocess.Popen(
+                        _gardee(commande, lien_lu, self.delai_agent_s + MARGE_GARDE_S), stdin=lu, stdout=sortie,
+                        stderr=erreurs, cwd=vide, env=env, start_new_session=True, pass_fds=(lien_lu,))
+                try:
+                    # Seconde ligne : de quoi le retrouver au démarrage suivant.
+                    self.sql("update travaux set pid=?, demarrage=? where id=?",
+                             processus.pid, _heure_de_demarrage(processus.pid), identifiant)
+                    code: Optional[int] = processus.wait(timeout=self.delai_agent_s)
+                except subprocess.TimeoutExpired:
+                    code = None
+                finally:
+                    _tuer(processus)
+                    self._agent = None
             finally:
-                _tuer(processus)
-                self._agent = None
+                os.close(lien_lu)
+                os.close(lien_tenu)
             texte = []
             for flux, maximum in ((sortie, 4_000_000), (erreurs, 4000)):
                 flux.seek(max(0, flux.seek(0, os.SEEK_END) - maximum))

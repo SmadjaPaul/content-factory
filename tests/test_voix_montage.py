@@ -160,6 +160,60 @@ class Poser(Cas):
                 agent.creer_voix_off("Bonjour")
 
 
+class Restes(Cas):
+    """Relance après une réponse perdue, choix « sans parole », attribution dans le texte publié."""
+
+    def setUp(self):
+        super().setUp()
+        self.production = self.monte()
+        self.voix = deposer_voix(self.tmp / "racine", self.ws)
+
+    def test_pose_relancee_meme_resultat_sans_deuxieme_version(self):
+        premiere = self.alice.poser_voix_off(self.production, self.voix, 1, debut_ms=200)
+        relancee = self.alice.poser_voix_off(self.production, self.voix, 1, debut_ms=200, message="encore")
+        self.assertEqual(premiere, relancee)
+        self.assertEqual(len(self.alice.lister_versions(self.production)), 2)
+        for reglages in ({"debut_ms": 400}, {"debut_ms": 200, "volume_origine_db": -6}):
+            with self.assertRaises(ConflictError):
+                self.alice.poser_voix_off(self.production, self.voix, 1, **reglages)
+
+    def test_sans_parole_dit_le_choix_et_la_sortie_marche(self):
+        production = self.alice.creer_production("Muette")["production_id"]
+        self.alice.importer(production, "rush.mp4")
+        self.alice.monter(production, sans_parole=True)
+        lu = self.alice.lire_montage(production)
+        self.assertEqual(lu["parole"], "non transcrite, choix de l'appelant")
+        self.assertIn("nouvelle production", lu["pour_les_mots"])
+        for refuse in (lambda: self.alice.monter(production),
+                       lambda: self.alice.corriger(production, [], "coupe", 1)):
+            with self.assertRaisesRegex(ContentFactoryError, "nouvelle production"):
+                refuse()
+        autre = self.monte()  # mêmes originaux
+        self.assertTrue(self.alice.lire_montage(autre)["mots"])
+
+    def preparer(self, texte, version=2, reseau=None):
+        cible = {"integration_id": "compte", **({"network": reseau} if reseau else {})}
+        fait = self.alice.preparer_publication(self.production, version, cible, texte)
+        return fait, self.alice.etat_publication(fait["publication_id"])["texte"]
+
+    def test_attribution_ajoutee_une_seule_fois_ou_refus(self):
+        _, texte = self.preparer("Sans voix", version=1, reseau="x")
+        self.assertEqual(texte, "Sans voix")
+        self.alice.poser_voix_off(self.production, self.voix, 1)
+        fait, texte = self.preparer("Bonjour", reseau="linkedin")
+        self.assertEqual(texte, f"Bonjour\n\n{voix.ATTRIBUTION}")
+        self.assertNotIn("limite_non_verifiee", fait)
+        _, deja = self.preparer(texte, reseau="linkedin")
+        self.assertEqual(deja.count(voix.ATTRIBUTION), 1)
+        self.assertIn("limite_non_verifiee", self.preparer("Bonjour")[0])
+        with self.assertRaisesRegex(InvalidRequest, "attribution.*limite de « x » est 280"):
+            self.preparer("Bonjour", reseau="x")
+        with self.assertRaisesRegex(InvalidRequest, "Rien n'est coupé"):
+            self.preparer("a" * 2900, reseau="linkedin")
+        self.alice.exporter(self.production, "16:9")
+        self.assertEqual(self.alice.export_termine(self.production, "16:9")["attribution"], voix.ATTRIBUTION)
+
+
 class MoteurReel(MakeMyClip):
     """Le vrai moteur de rendu ; la transcription est imposée."""
 

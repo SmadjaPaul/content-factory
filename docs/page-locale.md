@@ -30,7 +30,7 @@ les trois utilisateurs de test (Alice, Bruno, Chloé). `Ctrl+C` arrête.
 | `CF_AGENT_COMMANDE` | `claude -p …` | commande d'agent |
 | `CF_CLAUDE` | `PATH`, puis l'application Claude (macOS) | chemin de la CLI |
 | `CF_AGENT_MODELE` | `sonnet` | modèle de l'agent |
-| `CF_AGENT_DELAI` | 600 | délai de l'agent, en secondes |
+| `CF_AGENT_DELAI` | 600 | délai maximal d'une exécution de l'agent, en secondes |
 | `CF_MCP_PYTHON` | le Python de `CF_VENV` | Python du serveur MCP |
 
 ## Ce n'est pas une authentification
@@ -116,8 +116,11 @@ La page vérifie la connexion avec `claude auth status` et affiche la commande
 
 ## Arrêt
 
-`Ctrl+C`, `SIGTERM` et `SIGHUP` arrêtent l'agent avec le serveur. Après `SIGKILL`
-(ou une panne), l'agent peut rester : le démarrage suivant l'arrête (PID **et** heure
+L'agent tourne sous une garde (`content_factory/garde.py`) : il meurt avec le serveur, même tué par
+`SIGKILL`, et au plus tard 30 s après `CF_AGENT_DELAI`, même si le serveur ne répond plus.
+
+`Ctrl+C`, `SIGTERM` et `SIGHUP` arrêtent l'agent avec le serveur. Après `SIGKILL` (ou une panne), le
+démarrage suivant arrête aussi tout reste noté (PID **et** heure
 de démarrage) avec son serveur MCP (commande exacte et sujet unique), révoque sa
 délégation, marque la demande « interrompu » et efface les envois à moitié faits de
 `depots/` et les dossiers `web/agent-*`. Entre les deux, sa délégation expire seule.

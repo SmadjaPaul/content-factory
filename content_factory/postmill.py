@@ -11,6 +11,7 @@ donné par le réglage du serveur : la clé n'y est jamais envoyée.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import http.client
 import json
@@ -60,8 +61,28 @@ def _adresse(valeur: str, nom: str) -> tuple[type, str, int, str]:
     return classe, url.hostname, port or classe.default_port, url.path.rstrip("/")
 
 
+def _resoudre(adresse: tuple, fin: float) -> list:
+    """``getaddrinfo`` sous l'échéance. Il ne s'interrompt pas : son fil est abandonné s'il dépasse."""
+    trouve: list = []
+
+    def chercher() -> None:
+        try:
+            trouve.append(socket.getaddrinfo(*adresse, type=socket.SOCK_STREAM))
+        except OSError as echec:
+            trouve.append(echec)
+
+    fil = threading.Thread(target=chercher, daemon=True)
+    fil.start()
+    fil.join(max(0, fin - time.monotonic()))
+    if not trouve:
+        raise TimeoutError("résolution du nom trop longue")
+    if isinstance(trouve[0], OSError):
+        raise trouve[0]
+    return trouve[0]
+
+
 def _echeance(connexion: http.client.HTTPConnection, delai_s: float) -> tuple[threading.Timer, float, list]:
-    """Borne toute la durée d'une connexion : TCP, TLS, en-têtes et corps (pas la résolution DNS).
+    """Borne toute la durée d'une connexion : DNS, TCP, TLS, en-têtes et corps.
 
     Le délai d'un socket ne vaut que par lecture. À l'échéance, un minuteur coupe la connexion par
     une copie du descripteur, prise avant TLS. Rend le minuteur, l'échéance et les copies.
@@ -77,7 +98,7 @@ def _echeance(connexion: http.client.HTTPConnection, delai_s: float) -> tuple[th
 
     def ouvrir(adresse, delai, source=None):
         erreur: OSError = TimeoutError()
-        for famille, genre, protocole, _, cible in socket.getaddrinfo(*adresse, type=socket.SOCK_STREAM):
+        for famille, genre, protocole, _, cible in _resoudre(adresse, fin):
             reste = fin - time.monotonic()
             if reste <= 0:
                 break
@@ -159,8 +180,13 @@ class Postmill:
             raise ContentFactoryError("réponse de Postmill illisible") from None
 
     def _pages(self, premiere: int, derniere: int):
-        """Les pages ``premiere`` à ``derniere`` des vidéos, dans une seule session MCP."""
-        connexion, chemin = self._connexion(CHEMIN_MCP, min(self.delai_s, _LISTE_DELAI_S))
+        """Les pages ``premiere`` à ``derniere`` des vidéos, dans une seule session MCP.
+
+        Une seule échéance pour le tout, DNS compris.
+        """
+        delai_s = min(self.delai_s, _LISTE_DELAI_S)
+        connexion, chemin = self._connexion(CHEMIN_MCP, delai_s)
+        minuteur, fin, copies = _echeance(connexion, delai_s)
         try:
             _, session = self._rpc(connexion, chemin, {"id": 1, "method": "initialize", "params": {
                 "protocolVersion": _PROTOCOLE_MCP, "capabilities": {},
@@ -173,14 +199,22 @@ class Postmill:
                 yield fichiers
                 if len(fichiers) < PAR_PAGE:
                     return
+        except ContentFactoryError:
+            if time.monotonic() >= fin:
+                raise ContentFactoryError("délai de la liste des médias Postmill dépassé") from None
+            raise
         finally:
+            minuteur.cancel()
             connexion.close()
+            for copie in copies:
+                copie.close()
 
     def lister_videos(self, page: int = 1) -> dict[str, object]:
         """Une page de vidéos, les plus récentes d'abord. Aucune adresse n'est rendue."""
         self._source()  # import non activé : rien à lister, aucun appel
         page = min(max(int(page), 1), PAGES_MAX)
-        fichiers = next(self._pages(page, page))
+        with contextlib.closing(self._pages(page, page)) as pages:
+            fichiers = next(pages)
         return {"medias": [{"media_id": str(f["id"]), "nom": str(f.get("name", ""))[:200],
                             "type": str(f.get("type", ""))[:50]} for f in fichiers[:PAR_PAGE]],
                 "page": page, "suite": len(fichiers) >= PAR_PAGE and page < PAGES_MAX}
@@ -189,10 +223,11 @@ class Postmill:
         """Chemin du fichier sur l'hôte des médias ; refus si l'adresse désigne un autre hôte."""
         _, hote, port, base = self._source()
         adresse = None
-        for fichiers in self._pages(1, PAGES_MAX):
-            adresse = next((f.get("path") for f in fichiers if str(f["id"]) == media_id), None)
-            if adresse is not None:
-                break
+        with contextlib.closing(self._pages(1, PAGES_MAX)) as pages:
+            for fichiers in pages:
+                adresse = next((f.get("path") for f in fichiers if str(f["id"]) == media_id), None)
+                if adresse is not None:
+                    break
         if adresse is None:
             raise InvalidRequest(f"média introuvable parmi les {PAGES_MAX * PAR_PAGE} vidéos les plus récentes")
         refus = InvalidRequest("adresse du média refusée : elle ne vient pas de l'hôte des médias configuré")

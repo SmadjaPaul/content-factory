@@ -78,8 +78,16 @@ existantes ne changent pas.
   déjà normalisé, puis limitée. L'image est copiée sans réencodage.
 - Les sous-titres ne portent pas le texte de la voix off.
 - Le résultat de `creer_voix_off`, `poser_voix_off`, `exporter` et `previsualiser` donne
-  `attribution` : la reprendre avec toute diffusion. `deposer_dans_postmill` et
-  `preparer_publication` ne l'ajoutent pas au texte.
+  `attribution` : la reprendre avec toute diffusion.
+- `preparer_publication` l'ajoute au texte, une seule fois, quand la version porte une voix off. Si le
+  tout dépasse la limite du réseau, il refuse et le dit : rien n'est coupé. Elle fait environ 400
+  caractères : elle ne tient pas sur `x` (280) ni `bluesky` (300). Les limites sont dans
+  `LIMITES_TEXTE` (`atelier.py`), non vérifiées auprès des réseaux ; sans `reseau` connu, la longueur
+  n'est pas contrôlée et le résultat le dit.
+- `deposer_dans_postmill` n'envoie que le fichier : il n'y a pas de texte à compléter. Le résultat donne
+  `attribution`, à coller dans le texte de la publication dans Postmill.
+- Relancer `poser_voix_off` (même production, version attendue, fichier, début et volume) rend le même
+  résultat, sans deuxième version.
 - Au plus 3 voix off en cours par accès (un serveur par personne en HTTP, un processus en stdio).
 
 ## Reste
