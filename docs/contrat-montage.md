@@ -46,6 +46,9 @@ Champ facultatif `correction` : réglages et textes corrigés de
 Champ facultatif `sans_parole` : montage demandé sans paroles (sources entières, sans sous-titre,
 non corrigeable).
 
+Dans `voix_off`, `sous_titres` (facultatif) porte le texte écrit de la voix, en lignes datées depuis son début ([voix-off.md](voix-off.md#sous-titres-de-la-voix)).
+
+
 Champ facultatif `voix_off` : un WAV de l'espace (nom et SHA-256), son début et sa durée sur la
 timeline, et le gain du son du montage pendant la voix ([voix-off.md](voix-off.md)). Seul
 l'adaptateur MakeMyClip le rend.
