@@ -69,19 +69,6 @@ jobs:
           curl -fsSL --retry 3 -A 'content-factory-e2e/1.0' -o "$RUNNER_TEMP/source.webm" "$SOURCE_URL"
           printf '%s  %s\n' "$MODELE_SHA256" "$RUNNER_TEMP/modeles/ggml-large-v3-turbo-q5_0.bin" \
             "$SOURCE_SHA256" "$RUNNER_TEMP/source.webm" | sha256sum -c
-      - name: Exemple à écouter (temporaire)
-        if: matrix.arch == 'amd64'
-        run: |
-          mkdir -m 777 "$RUNNER_TEMP/exemple"
-          docker run --rm --network none -v "$RUNNER_TEMP/voix:/modeles:ro" -v "$PWD/tests:/app/tests:ro" \
-            -v "$RUNNER_TEMP/source.webm:/tmp/source.webm:ro" -v "$RUNNER_TEMP/exemple:/sortie" \
-            --entrypoint python3 content-factory-atelier:ci -m tests.exemple_voix_off /tmp/source.webm /sortie/voix-montage.mp4
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: matrix.arch == 'amd64'
-        with:
-          name: exemple-voix
-          path: ${{ runner.temp }}/exemple/voix-montage.mp4
-          retention-days: 1
       - name: Parcours HTTP
         env:
           CF_PYTHON: ${{ runner.temp }}/venv/bin/python
