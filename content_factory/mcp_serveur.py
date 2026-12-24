@@ -25,9 +25,9 @@ from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 
 from . import correction
-from .atelier import PERMISSIONS_AGENT, Atelier
+from .atelier import PERMISSIONS_AGENT, Atelier, CommandeRefusee
 from .canonical import digest
-from .errors import ConflictError, ContentFactoryError, DependencyMissing, InvalidRequest
+from .errors import ConflictError, ContentFactoryError, DependencyMissing, InvalidRequest, PermissionDenied
 from .hyperframes import RATIOS
 from .identity import AgentPrincipal
 from .media import FfmpegToolchain
@@ -155,7 +155,7 @@ def _outils() -> dict[str, tuple[str, dict[str, Any]]]:
         "publier": (
             "Met en file une publication préparée ; un livreur hors agent l'envoie plus tard (ce n'est "
             "pas encore publié). Refusé si l'espace exige une approbation humaine ou si la délégation "
-            "ne le permet pas.",
+            "ne le permet pas, et toujours par le serveur HTTP (un humain met en file).",
             _objet({"publication_id": _PUBLICATION})),
         "etat_publication": ("Donne l'état d'une publication. " + DONNEES,
                              _objet({"publication_id": _PUBLICATION})),
@@ -211,7 +211,13 @@ def _executer(atelier: Atelier, nom: str, a: dict[str, Any], postmill: Postmill)
         resultat["etat"] = atelier.etat_publication(resultat["publication_id"])["etat"]
         return resultat
     if nom == "publier":
-        return {**atelier.publier(a["publication_id"]), "message": "en attente du livreur"}
+        try:
+            return {**atelier.publier(a["publication_id"]), "message": "en attente du livreur"}
+        except CommandeRefusee:  # déjà auditée par le bus
+            if "publication.publish" in atelier.principal.scopes:
+                raise
+            raise PermissionDenied("la mise en file d'une publication est une décision humaine : refusée à un "
+                                   "agent. La publication reste préparée, en attente d'accord.") from None
     return atelier.etat_publication(a["publication_id"])
 
 

@@ -38,6 +38,9 @@ CORPS_MAX = 1024**2
 #: Attente avant « en_cours » : un appel HTTP ne reste pas ouvert pendant un rendu.
 ATTENTE_HTTP_S = 5.0
 _EMPREINTE = re.compile(r"[0-9a-f]{64}")
+#: Droits d'un agent par HTTP : il prépare, un humain met en file. Un livreur branché plus tard sur
+#: les mêmes données n'enverrait donc rien qu'un agent aurait décidé seul.
+PERMISSIONS_HTTP = tuple(p for p in PERMISSIONS_AGENT if p != "publication.publish")
 _CHAMPS = ("nom", "jeton_sha256", "workspace_id", "agent", "delegation_id", "depot")
 
 
@@ -92,7 +95,7 @@ def lire_acces(fichier: Path) -> list[Acces]:
 
 
 def _serveur(racine: Path, a: Acces, postmill_url: str, attente_s: float, moteur: Any, sonde: Any) -> Serveur:
-    principal = AgentPrincipal(a.agent, scopes=PERMISSIONS_AGENT, delegation_id=a.delegation_id)
+    principal = AgentPrincipal(a.agent, scopes=PERMISSIONS_HTTP, delegation_id=a.delegation_id)
     moteur = moteur or MakeMyClip()
 
     def fabrique() -> Atelier:
@@ -187,7 +190,7 @@ def amorcer(racine: Path, sujet: str, agent: str, expire_le: str, *, nom: str = 
     atelier = Atelier(racine, MakeMyClip(), HumanPrincipal(sujet), workspace_id=espace)
     try:
         return {"workspace_id": espace, "agent": agent,
-                "delegation_id": atelier.deleguer(agent, expire_le=expire_le)}
+                "delegation_id": atelier.deleguer(agent, expire_le=expire_le, permissions=PERMISSIONS_HTTP)}
     finally:
         atelier.fermer()
 
