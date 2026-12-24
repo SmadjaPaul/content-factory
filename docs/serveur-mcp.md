@@ -145,9 +145,10 @@ Beaucoup de clients coupent un appel après 60 s. `importer`, `importer_depuis_p
 donne l'état puis le résultat, sans relancer le travail.
 Un résultat terminé jamais relu ne masque pas un nouvel état : fichier remplacé, version changée,
 publication mise en file, panne passée (un échec n'est rendu que pendant deux fois `--attente`).
-Un export, un aperçu ou une pose de voix finis mais jamais relus sont refaits si la version courante a
-changé depuis leur fin ; sinon leur résultat est rendu sans relancer le travail. Un dépôt Postmill fini
-est toujours rendu : il a eu lieu.
+Un export ou un aperçu finis mais jamais relus sont refaits si la version courante a changé depuis leur
+fin. Une pose de voix dans le même cas répond par un conflit de version : relire le montage, puis reposer
+la voix avec la nouvelle `version_attendue`. Sinon le résultat est rendu sans relancer le travail. Un
+dépôt Postmill fini est toujours rendu : il a eu lieu.
 
 Si le client ferme le serveur, le même appel avec les mêmes arguments à un nouveau processus
 (même agent) retrouve ce qui est terminé (montage, publication préparée, export) ou refait ce qui
