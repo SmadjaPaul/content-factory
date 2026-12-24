@@ -16,6 +16,8 @@ import http.client
 import json
 import os
 import re
+import socket
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -56,6 +58,49 @@ def _adresse(valeur: str, nom: str) -> tuple[type, str, int, str]:
     else:
         raise InvalidRequest(f"{nom} : https obligatoire, sauf pour un hôte local")
     return classe, url.hostname, port or classe.default_port, url.path.rstrip("/")
+
+
+def _echeance(connexion: http.client.HTTPConnection, delai_s: float) -> tuple[threading.Timer, float, list]:
+    """Borne toute la durée d'une connexion : TCP, TLS, en-têtes et corps (pas la résolution DNS).
+
+    Le délai d'un socket ne vaut que par lecture. À l'échéance, un minuteur coupe la connexion par
+    une copie du descripteur, prise avant TLS. Rend le minuteur, l'échéance et les copies.
+    """
+    fin, copies = time.monotonic() + delai_s, []
+
+    def couper() -> None:
+        for copie in list(copies):
+            try:
+                copie.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def ouvrir(adresse, delai, source=None):
+        erreur: OSError = TimeoutError()
+        for famille, genre, protocole, _, cible in socket.getaddrinfo(*adresse, type=socket.SOCK_STREAM):
+            reste = fin - time.monotonic()
+            if reste <= 0:
+                break
+            prise = socket.socket(famille, genre, protocole)
+            try:
+                prise.settimeout(min(reste, delai))
+                prise.connect(cible)
+            except OSError as echec:
+                prise.close()
+                erreur = echec
+                continue
+            prise.settimeout(delai)
+            copies.append(prise.dup())
+            if time.monotonic() >= fin:  # le minuteur est passé avant la copie
+                couper()
+            return prise
+        raise erreur
+
+    connexion._create_connection = ouvrir  # point d'entrée de http.client, avant l'habillage TLS
+    minuteur = threading.Timer(delai_s, couper)
+    minuteur.daemon = True
+    minuteur.start()
+    return minuteur, fin, copies
 
 
 class Postmill:
@@ -133,6 +178,7 @@ class Postmill:
 
     def lister_videos(self, page: int = 1) -> dict[str, object]:
         """Une page de vidéos, les plus récentes d'abord. Aucune adresse n'est rendue."""
+        self._source()  # import non activé : rien à lister, aucun appel
         page = min(max(int(page), 1), PAGES_MAX)
         fichiers = next(self._pages(page, page))
         return {"medias": [{"media_id": str(f["id"]), "nom": str(f.get("name", ""))[:200],
@@ -141,8 +187,6 @@ class Postmill:
 
     def localiser(self, media_id: str) -> str:
         """Chemin du fichier sur l'hôte des médias ; refus si l'adresse désigne un autre hôte."""
-        if not self._medias:
-            raise InvalidRequest(f"{NON_ACTIVE} : CF_POSTMILL_MEDIAS absente")
         _, hote, port, base = self._source()
         adresse = None
         for fichiers in self._pages(1, PAGES_MAX):
@@ -167,6 +211,8 @@ class Postmill:
         return url.path
 
     def _source(self) -> tuple[type, str, int, str]:
+        if not self._medias:
+            raise InvalidRequest(f"{NON_ACTIVE} : CF_POSTMILL_MEDIAS absente")
         try:
             return _adresse(self._medias, "CF_POSTMILL_MEDIAS")
         except InvalidRequest as erreur:
@@ -177,38 +223,51 @@ class Postmill:
         aucune redirection suivie ; taille et durée totale bornées."""
         classe, hote, port, _ = self._source()
         connexion = classe(hote, port, timeout=self.delai_s)
-        fin = time.monotonic() + self.delai_s
+        minuteur, fin, copies = _echeance(connexion, self.delai_s)
+        depasse = "délai de téléchargement dépassé"
+        try:
+            self._recevoir(connexion, chemin, destination, taille_max)
+        except ContentFactoryError:
+            # L'horloge, pas le minuteur : le délai TLS du socket peut tomber juste avant lui.
+            if time.monotonic() >= fin:
+                raise ContentFactoryError(depasse) from None
+            raise
+        finally:
+            minuteur.cancel()
+            connexion.close()
+            for copie in copies:
+                copie.close()
+
+    def _recevoir(self, connexion: http.client.HTTPConnection, chemin: str, destination: Path,
+                  taille_max: int) -> None:
         coupure = ContentFactoryError("téléchargement du média interrompu")
         try:
-            try:
-                connexion.request("GET", chemin, headers={"Accept-Encoding": "identity"})
-                reponse = connexion.getresponse()
-            except (OSError, http.client.HTTPException):
-                raise ContentFactoryError("hôte des médias injoignable") from None
-            if reponse.status != 200:
-                raise ContentFactoryError(f"l'hôte des médias a refusé le fichier (HTTP {reponse.status})")
-            annonce = reponse.getheader("Content-Length", "")
-            if not annonce.isdigit():
-                raise ContentFactoryError("taille du média non annoncée : téléchargement refusé")
-            if int(annonce) > taille_max:
-                raise InvalidRequest(f"média trop gros ({taille_max} octets au plus)")
-            recu = 0
-            with open(destination, "wb") as sortie:
-                while True:
-                    try:
-                        bloc = reponse.read1(_BLOC)
-                    except (OSError, http.client.HTTPException):
-                        raise coupure from None
-                    if not bloc:
-                        break
-                    recu += len(bloc)
-                    if time.monotonic() > fin:
-                        raise ContentFactoryError("délai de téléchargement dépassé")
-                    sortie.write(bloc)
-            if recu != int(annonce):
-                raise coupure
-        finally:
-            connexion.close()
+            connexion.request("GET", chemin, headers={"Accept-Encoding": "identity"})
+            reponse = connexion.getresponse()
+        except (OSError, http.client.HTTPException):
+            raise ContentFactoryError("hôte des médias injoignable") from None
+        if reponse.status != 200:
+            raise ContentFactoryError(f"l'hôte des médias a refusé le fichier (HTTP {reponse.status})")
+        annonce = reponse.getheader("Content-Length", "")
+        if not annonce.isdigit():
+            raise ContentFactoryError("taille du média non annoncée : téléchargement refusé")
+        if int(annonce) > taille_max:
+            raise InvalidRequest(f"média trop gros ({taille_max} octets au plus)")
+        recu = 0
+        with open(destination, "wb") as sortie:
+            while True:
+                try:
+                    bloc = reponse.read1(_BLOC)
+                except (OSError, http.client.HTTPException):
+                    raise coupure from None
+                if not bloc:
+                    break
+                recu += len(bloc)
+                if recu > int(annonce):  # envoi par morceaux : http.client ignore la taille annoncée
+                    raise ContentFactoryError("média plus gros que la taille annoncée : téléchargement refusé")
+                sortie.write(bloc)
+        if recu != int(annonce):
+            raise coupure
 
     def deposer(self, fichier: Path, nom: str, sha256: str) -> dict[str, str]:
         """Envoie le MP4 ``fichier`` (empreinte ``sha256``) ; rend ``fichier_id`` et ``url``.

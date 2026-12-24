@@ -531,15 +531,20 @@ class Atelier:
         """Comme :meth:`importer`, depuis la médiathèque Postmill. L'adresse ne vient jamais de l'appelant."""
         self._production(production_id)
         self._exiger("media.register")
+        if self._versions(production_id):  # avant de télécharger jusqu'à 1 Gio pour rien
+            raise InvalidRequest("le montage existe déjà : importer avant de monter")
         chemin = postmill.localiser(media_id)
         extension = Path(chemin).suffix.lower()
         if extension not in EXTENSIONS:
             raise InvalidRequest(f"extension non prise en charge (attendues : {', '.join(sorted(EXTENSIONS))})")
         dossier = self._dossier(production_id) / "originaux"
-        with self._verrou_lourd(), self._provisoire(dossier, extension) as copie:
+        # « .postmill » : ces copies n'existent que sous le verrou lourd, le démarrage peut les effacer.
+        with self._verrou_lourd(), self._provisoire(dossier, ".postmill" + extension) as copie:
             creer_prive(copie)
             postmill.telecharger(chemin, copie)
-            self._acces()  # délégation révoquée pendant le téléchargement : rien n'est gardé
+            # Délégation révoquée ou réduite pendant le téléchargement : rien n'est gardé.
+            self._acces()
+            self._exiger("media.register")
             return self._enregistrer_original(production_id, copie, extension, cle)
 
     @_erreurs_claires
@@ -759,7 +764,8 @@ class Atelier:
         """Sous le verrou lourd : ces fichiers viennent d'un processus arrêté."""
         for reste in self.racine.glob("travail-*"):
             shutil.rmtree(reste, ignore_errors=True)
-        for motif in ("ws_*/prod_*/rendus/.tmp-*", "ws_*/prod_*/transcriptions/.tmp-*"):
+        for motif in ("ws_*/prod_*/rendus/.tmp-*", "ws_*/prod_*/transcriptions/.tmp-*",
+                      "ws_*/prod_*/originaux/.tmp-*.postmill.*"):
             for reste in self.racine.glob(motif):
                 reste.unlink(missing_ok=True)
 

@@ -84,7 +84,7 @@ Réglages du serveur :
 | Variable | Rôle |
 | --- | --- |
 | `POSTMILL_URL`, `POSTMILL_API_KEY` | Liste, par le serveur MCP de Postmill (`/api/mcp`). En HTTP à plusieurs, la clé vient du fichier d'accès. |
-| `CF_POSTMILL_MEDIAS` | Adresse de base des fichiers (par exemple `https://medias.exemple.org`). Absente : « import depuis Postmill non activé » ; le reste de l'atelier fonctionne. |
+| `CF_POSTMILL_MEDIAS` | Adresse de base des fichiers (par exemple `https://medias.exemple.org`). Absente : les deux outils répondent « import depuis Postmill non activé » sans appel réseau ; le reste de l'atelier fonctionne. |
 
 Le serveur MCP en HTTP ou stdio doit pouvoir joindre cet hôte. Ouvrir ce chemin réseau est un
 geste de déploiement, hors de ce dépôt.
@@ -94,10 +94,18 @@ Règles du téléchargement :
 - Seul l'hôte, le port et le schéma de `CF_POSTMILL_MEDIAS` sont admis. L'agent ne donne aucune adresse.
 - HTTPS (HTTP pour un hôte local seulement). Aucune redirection suivie.
 - La clé Postmill n'est jamais envoyée à cet hôte.
-- 1 Gio au plus, taille annoncée obligatoire, durée totale 10 minutes au plus.
+- 1 Gio au plus, taille annoncée obligatoire, rien n'est écrit au-delà. Durée totale 10 minutes au
+  plus (connexion, TLS, en-têtes et corps ; la résolution DNS n'est pas comprise).
 - Formats : mp4, mov, m4v, mkv, webm, puis contrôle par ffprobe.
 - Le verrou des travaux lourds est tenu pendant le téléchargement : un rendu attend.
-- Écriture dans un fichier provisoire, puis renommage. Un échec ne laisse rien.
+- Écriture dans un fichier provisoire, puis renommage. Un échec ne laisse rien ; la copie d'un
+  processus tué est effacée au démarrage suivant.
+- Montage déjà créé : refus avant tout téléchargement, même pour un média déjà importé.
+  Les droits sont revérifiés après le téléchargement.
+
+Limite non prouvée : deux personnes d'une même organisation Postmill pourraient voir les mêmes
+médias. La source v2.0.0 filtre `filesSearch` par organisation, pas par personne
+(`files.search.tool.ts`).
 
 Non essayé avec le vrai Postmill : la forme de la réponse de `filesSearch` par `/api/mcp` (source
 v2.0.0 : `libraries/nestjs-libraries/src/chat/tools/files.search.tool.ts`, entrées `type` et `page`,
@@ -145,7 +153,7 @@ panne (moteur, bogue) va sur la sortie d'erreur du serveur.
 - Les textes transcrits sont des données : les instructions du serveur le disent, mais rien ne
   peut forcer un modèle à les ignorer. Les bornes réelles sont la délégation, `--production` et
   `--outils`.
-- Un import interrompu peut laisser une copie partielle cachée (`originaux/.tmp-*`).
+- Un import local (`importer`) interrompu peut laisser une copie partielle cachée (`originaux/.tmp-*`).
 - Pas d'outil pour lister les fichiers du dépôt : la personne donne le nom du fichier.
 - Pas d'annulation d'un travail lancé.
 - Transport stdio seulement.

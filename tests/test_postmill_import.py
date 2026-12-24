@@ -5,6 +5,7 @@ v2.0.0 (``chat/tools/files.search.tool.ts`` : ``output[].{id,name,path,type}``).
 """
 
 import json
+import socket
 import threading
 import time
 import unittest
@@ -208,6 +209,113 @@ class Import(Cas):
         with mediatheque(goutte) as (client, *_r):
             client.delai_s = 0.5
             self.refuse("délai de téléchargement dépassé", client)
+
+    def test_morceaux_au_dela_de_la_taille_annoncee_jamais_ecrits(self):
+        def mentir(requete, corps):
+            requete.send_response(200)
+            requete.send_header("Content-Length", "1")
+            requete.send_header("Transfer-Encoding", "chunked")
+            requete.end_headers()
+            bloc = b"x" * 65536
+            try:
+                for _ in range(50):
+                    requete.wfile.write(b"10000\r\n" + bloc + b"\r\n")
+                requete.wfile.write(b"0\r\n\r\n")
+            except OSError:
+                pass
+
+        sortie = self.tmp / "sortie"
+        with mediatheque(mentir) as (client, *_r):
+            with self.assertRaises(ContentFactoryError):
+                client.telecharger("/t/a.mp4", sortie, taille_max=1000)
+        self.assertLessEqual(sortie.stat().st_size if sortie.exists() else 0, 1)
+
+    def delai_tenu(self, client):
+        client.delai_s = 0.5
+        debut = time.monotonic()
+        with self.assertRaisesRegex(ContentFactoryError, "délai de téléchargement dépassé"):
+            client.telecharger("/t/a.mp4", self.tmp / "sortie")
+        self.assertLess(time.monotonic() - debut, 3)
+
+    def test_delai_total_pendant_les_en_tetes(self):
+        def goutte(requete, corps):
+            try:
+                requete.wfile.write(b"HTTP/1.1 200 OK\r\nX-Lent: ")
+                for _ in range(60):
+                    requete.wfile.write(b"x")
+                    time.sleep(0.1)
+            except OSError:
+                pass
+            requete.close_connection = True
+
+        with mediatheque(goutte) as (client, *_r):
+            self.delai_tenu(client)
+
+    def test_delai_total_pendant_la_poignee_de_main_tls(self):
+        with socket.create_server(("127.0.0.1", 0)) as ecoute:
+            def goutte():
+                prise, _ = ecoute.accept()
+                with prise:
+                    try:
+                        prise.sendall(b"\x16\x03\x03\x40\x00")
+                        for _ in range(60):
+                            prise.sendall(b"x")
+                            time.sleep(0.1)
+                    except OSError:
+                        pass
+
+            fil = threading.Thread(target=goutte, daemon=True)
+            fil.start()
+            self.delai_tenu(Postmill(medias=f"https://127.0.0.1:{ecoute.getsockname()[1]}"))
+            fil.join(10)
+
+    def test_liste_sans_reglage_sans_appel_reseau(self):
+        with mediatheque() as (client, _, demandes, appels, _b):
+            client._medias = ""
+            with self.assertRaisesRegex(InvalidRequest, "import depuis Postmill non activé"):
+                self.alice.lister_medias_postmill(client)
+            self.assertEqual(([], []), (demandes, appels))
+
+    def test_reste_d_un_processus_tue_efface_au_demarrage(self):
+        vus = []
+
+        def observer(requete, corps):
+            # Un autre atelier démarre pendant le téléchargement : le verrou protège la copie.
+            self.atelier_du_fil().fermer()
+            vus.extend((self.tmp / "racine").glob("ws_*/prod_*/originaux/.tmp-*"))
+            envoyer(requete, 200, VIDEO)
+
+        with mediatheque(observer) as (client, *_r):
+            self.alice.importer_depuis_postmill(self.production, "m-alice", client)
+        [provisoire] = vus
+        provisoire.write_bytes(b"reste d'un processus tue")
+        self.atelier_du_fil().fermer()
+        self.assertFalse(provisoire.exists())
+
+    def test_montage_existant_refuse_avant_tout_appel(self):
+        self.alice.importer(self.production, "rush.mp4")
+        self.alice.monter(self.production)
+        with mediatheque() as (client, _, demandes, appels, _b):
+            with self.assertRaisesRegex(InvalidRequest, "montage existe déjà"):
+                self.alice.importer_depuis_postmill(self.production, "m-alice", client)
+            self.assertEqual(([], []), (demandes, appels))
+
+    def test_droit_d_importer_reverifie_apres_le_telechargement(self):
+        (self.tmp / "depot" / "meme.mp4").write_bytes(VIDEO)
+        self.alice.importer(self.production, "meme.mp4")  # déjà connu : aucune commande à l'enregistrement
+        agent = self.agent()
+
+        def retirer(requete, corps):
+            humaine = self.atelier_du_fil()
+            delegation = humaine.bus.state.get("Delegation", agent.principal.delegation_id)
+            with humaine.bus.base.transaction():
+                humaine.bus.state.put("Delegation", {**delegation, "permissions": ["edit.version.commit"]})
+            humaine.fermer()
+            envoyer(requete, 200, VIDEO)
+
+        with mediatheque(retirer) as (client, *_r):
+            with self.assertRaises(ContentFactoryError):
+                agent.importer_depuis_postmill(self.production, "m-alice", client)
 
     def test_media_d_une_autre_personne(self):
         with mediatheque() as (client, _, demandes, *_r):
