@@ -1,5 +1,6 @@
 """Page web locale (PRD-211) : isolement des utilisateurs, contrôles HTTP, travaux et agent."""
 
+import contextlib
 import hashlib
 import json
 import os
@@ -710,6 +711,14 @@ class ArretBrutal(Cas):
         demande = client.json("POST", f"/api/productions/{pid_production}/demandes", {"message": "survivant"})[1]["id"]
         attendre(lambda: self.trace_agent.is_file() and self.trace_agent.read_text().endswith("}"))
         agent = json.loads(self.trace_agent.read_text())["pid"]
+
+        def note() -> bool:
+            # Le serveur note le PID après avoir lancé l'agent : le tuer avant ne laisse aucune trace
+            # à la reprise, et ce n'est pas le cas testé ici.
+            with contextlib.closing(sqlite3.connect(self.tmp / "donnees" / "web" / "travaux.sqlite3")) as base:
+                return base.execute("select pid from travaux where id=?", (demande,)).fetchone()[0] == agent
+
+        attendre(note)
         for numero in numeros:
             serveur.send_signal(numero)
         serveur.wait(timeout=15)

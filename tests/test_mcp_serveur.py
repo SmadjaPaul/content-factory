@@ -247,6 +247,19 @@ class ServeurMcp(Cas):
 
         self.session(scenario)
 
+    def test_monter_sans_parole(self):
+        async def scenario(appeler, client):
+            production = (await self.ok(appeler, "creer_production", titre="Muette"))["production_id"]
+            await self.ok(appeler, "importer", production_id=production, chemin="rush.mp4")
+            monte = await self.ok(appeler, "monter", production_id=production, sans_parole=True)
+            self.assertEqual(monte["version"], 1)
+            self.assertTrue((await self.ok(appeler, "lire_montage", production_id=production))["sans_parole"])
+            await self.refus(appeler, "aucun mot à corriger", "corriger", production_id=production,
+                             message="coupe", version_attendue=1,
+                             operations=[{"op": "supprimer_mots", "premier_mot": 0, "dernier_mot": 0}])
+
+        self.session(scenario)
+
     def test_file_de_voix_off_bornee(self):
         serveur = mcp_serveur.Serveur(lambda: ouvrir(self.tmp, HumanPrincipal("alice"), workspace_id=self.ws),
                                       attente_s=0.1)
