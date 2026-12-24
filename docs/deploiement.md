@@ -61,8 +61,16 @@ Le reste du système de fichiers est en lecture seule. Le processus tourne sous 
 - `GET /sante` (sans jeton) : 200 si les données sont inscriptibles et le modèle présent.
 - `SIGTERM` : arrêt propre. Un travail en cours est abandonné ; rappeler le même outil avec les
   mêmes arguments le relance ou rend ce qui est fini.
-- Ressources : les mesures sur 45 s de rush sont affichées par le check `E2E image HTTP`
-  (conteneur limité à 4 Gio et à 4 processeurs au plus). Elles sont reportées dans la PR PLT-1083.
+- Mesures en CI du 24/12/2026 (conteneur limité à 2 processeurs et 4 Gio, 45 s de rush) :
+
+| | amd64 | arm64 |
+|---|---|---|
+| Transcription et montage | 161 s, pic 1,14 Go | 254 s, pic 0,97 Go |
+| Rendu 1080p d'environ 43 s | 51 s, pic 1,13 Go | 58 s, pic 1,02 Go |
+| Taille de l'image (hors modèle) | 0,86 Go | 0,81 Go |
+
+  Prévoir au départ 2 processeurs et 2 Gio. Une vidéo longue demande plus de disque et de temps ;
+  elle n'est pas mesurée ici.
 
 ## Sauvegarde
 
