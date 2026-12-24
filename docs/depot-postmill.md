@@ -22,8 +22,9 @@ chacune a son lancement et sa clé.
 version?)`. Réponse : `version`, `ratio`, `sha256`, `fichier_id` et `url` dans Postmill.
 
 Refus : aucun export terminé pour cette version et ce format ; production d'un autre
-espace ; délégation sans `publication.enqueue` ; version refusée, ou non approuvée si
-l'espace exige l'approbation ; variable absente ; adresse non `https` ; réponse HTTP autre
+espace ; délégation sans `publication.enqueue` ; version refusée ; publication de cet export
+refusée (même si une autre est approuvée) ; si l'espace exige l'approbation, aucune publication
+de cet export approuvée (`preparer_publication` avec ce `ratio`, puis accord humain) ; variable absente ; adresse non `https` ; réponse HTTP autre
 que 200 ou 201 (aucune redirection suivie) ; fichier de plus de 1 Gio.
 
 ## Limites

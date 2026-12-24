@@ -102,8 +102,8 @@ def commande_de_connexion(claude: str) -> str:
 
 
 def _env_agent() -> dict[str, str]:
-    """Aucune clé Postiz ; ni CLAUDE.md ni mémoire personnelle."""
-    env = {n: v for n, v in os.environ.items() if "POSTIZ" not in n.upper()}
+    """Aucune clé Postiz ni Postmill ; ni CLAUDE.md ni mémoire personnelle."""
+    env = {n: v for n, v in os.environ.items() if "POSTIZ" not in n.upper() and "POSTMILL" not in n.upper()}
     env.update(CLAUDE_CODE_DISABLE_CLAUDE_MDS="1", CLAUDE_CODE_DISABLE_AUTO_MEMORY="1")
     return env
 
@@ -1088,6 +1088,7 @@ def main(arguments: Optional[list[str]] = None) -> int:
                          help="dossier des données (défaut : ~/.content-factory)")
     analyse.add_argument("--port", type=int, default=os.environ.get("CF_WEB_PORT") or 8765)
     options = analyse.parse_args(arguments)
+    os.environ.pop("POSTMILL_API_KEY", None)  # la page ne dépose rien : aucun sous-processus n'en hérite
     try:
         app = Application(Path(options.racine), MakeMyClip(), commande_agent=os.environ.get("CF_AGENT_COMMANDE"),
                           delai_agent_s=float(os.environ.get("CF_AGENT_DELAI") or 600),

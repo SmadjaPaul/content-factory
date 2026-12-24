@@ -3,12 +3,20 @@
 import hashlib
 import http.server
 import json
+import os
+import sys
 import threading
 import unittest
+from unittest import mock
+
+from content_factory import web
+from content_factory.atelier import PERMISSIONS_AGENT, CommandeRefusee
+from content_factory.moteurs import MakeMyClip
 
 from content_factory.errors import ContentFactoryError, IntegrityError, InvalidRequest
+from content_factory.identity import AgentPrincipal
 from content_factory.postmill import Postmill
-from tests.test_atelier import Cas, creer_espace, humain
+from tests.test_atelier import FUTUR, Cas, creer_espace, humain
 
 CLE = "cle-de-test"
 
@@ -87,6 +95,71 @@ class Depot(Cas):
         creer_espace(self.tmp / "racine", "Bob", "bob")
         with self.assertRaisesRegex(InvalidRequest, "production inconnue"):
             self.atelier(humain("bob")).export_termine(production, "9:16")
+
+    def decider(self, production, decision, **champs):
+        version = self.alice.lister_versions(production)[-1]["edit_version_id"]
+        self.alice._commande("approval.decide", production_id=production, edit_version_id=version,
+                             decision=decision, **champs)
+
+    def test_version_refusee(self):
+        production = self.monte()
+        self.alice.exporter(production, "9:16")
+        self.decider(production, "rejected")
+        with self.assertRaisesRegex(InvalidRequest, "version 1 refusée"):
+            self.alice.export_termine(production, "9:16")
+
+    def test_publication_refusee_malgre_une_autre_approuvee(self):
+        production = self.monte()
+        refusee = self.alice.preparer_publication(production, 1, "integ-1", "Texte A", ratio="9:16")
+        autre = self.alice.preparer_publication(production, 1, "integ-1", "Texte B", ratio="16:9")
+        self.decider(production, "rejected", publication_id=refusee["publication_id"])
+        self.decider(production, "approved", publication_id=autre["publication_id"])
+        with self.assertRaisesRegex(InvalidRequest, "publication de cet export refusée"):
+            self.alice.export_termine(production, "9:16")
+        self.assertEqual(self.alice.export_termine(production, "16:9")["ratio"], "16:9")
+        # Le même contenu approuvé ensuite lève le refus.
+        self.decider(production, "approved", publication_id=refusee["publication_id"])
+        self.assertEqual(self.alice.export_termine(production, "9:16")["ratio"], "9:16")
+
+    def test_approbation_obligatoire_porte_sur_l_export(self):
+        production = self.monte()
+        self.alice._commande("workspace.settings", approbation_publication="obligatoire")
+        identifiant = self.alice.preparer_publication(production, 1, "integ-1", "Texte", ratio="9:16")["publication_id"]
+        self.alice.exporter(production, "16:9")
+        with self.assertRaisesRegex(InvalidRequest, "approbation obligatoire"):
+            self.alice.export_termine(production, "9:16")
+        self.decider(production, "approved")  # la version seule ne couvre aucun export
+        with self.assertRaisesRegex(InvalidRequest, "approbation obligatoire"):
+            self.alice.export_termine(production, "9:16")
+        self.decider(production, "approved", publication_id=identifiant)
+        self.assertEqual(self.alice.export_termine(production, "9:16")["ratio"], "9:16")
+        with self.assertRaisesRegex(InvalidRequest, "approbation obligatoire"):
+            self.alice.export_termine(production, "16:9")
+
+    def test_sans_la_permission_publication_enqueue(self):
+        production = self.monte()
+        self.alice.exporter(production, "9:16")
+        droits = tuple(p for p in PERMISSIONS_AGENT if p != "publication.enqueue")
+        delegation = self.alice.deleguer("sans-envoi", expire_le=FUTUR, permissions=droits)
+        agent = self.atelier(AgentPrincipal("sans-envoi", scopes=droits, delegation_id=delegation))
+        with self.assertRaisesRegex(CommandeRefusee, "publication.enqueue"):
+            agent.export_termine(production, "9:16")
+
+
+class CleHorsSousProcessus(unittest.TestCase):
+    def test_agent_mcp_et_moteur_ne_l_heritent_pas(self):
+        with mock.patch.dict("os.environ", {"POSTMILL_API_KEY": CLE}):
+            for herite in (web._env_agent(), web._env_mcp(), MakeMyClip().env):
+                self.assertNotIn("POSTMILL_API_KEY", herite)
+            sortie = MakeMyClip()._lancer(
+                [sys.executable, "-c", "import os; print('POSTMILL_API_KEY' in os.environ)"])
+        self.assertEqual(sortie.strip(), b"False")
+
+    def test_la_page_la_retire_au_demarrage(self):
+        with mock.patch.dict("os.environ", {"POSTMILL_API_KEY": CLE}), \
+                mock.patch.object(web, "Application", side_effect=ValueError("arrêt")), mock.patch("sys.stderr"):
+            self.assertEqual(web.main([]), 1)
+            self.assertNotIn("POSTMILL_API_KEY", os.environ)
 
 
 if __name__ == "__main__":
