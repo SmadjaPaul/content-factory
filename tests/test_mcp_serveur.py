@@ -19,7 +19,7 @@ except ImportError:
     Client = None
 
 from content_factory import correction, voix
-from content_factory.errors import InvalidRequest
+from content_factory.errors import ContentFactoryError, InvalidRequest
 from content_factory.identity import HumanPrincipal
 from tests.test_atelier import FUTUR, TEXTES, Cas, creer_espace, ouvrir
 from tests.test_voix_montage import deposer_voix
@@ -284,6 +284,36 @@ class ServeurMcp(Cas):
                 anyio.run(jouer)
             for travail in serveur.travaux.values():
                 travail.exception(timeout=30)
+
+    def test_file_d_imports_bornee(self):
+        serveur = mcp_serveur.Serveur(lambda: ouvrir(self.tmp, HumanPrincipal("alice"), workspace_id=self.ws),
+                                      attente_s=0.1)
+        serveur.postmill = mock.Mock()
+        serveur.postmill.localiser.return_value = "/a.mp4"
+        serveur.postmill.telecharger.side_effect = ContentFactoryError("arrêt du test")
+        production = self.alice.creer_production("x")["production_id"]
+
+        async def progres(*_, **__):
+            pass
+
+        async def demander(media):
+            return await serveur.appeler("importer_depuis_postmill",
+                                         {"production_id": production, "media_id": media}, progres)
+
+        async def jouer():
+            for media in ("un", "deux", "trois"):
+                self.assertEqual((await demander(media))["etat"], "en_cours")
+            for nom, arguments in (("importer_depuis_postmill", {"media_id": "quatre"}),
+                                   ("importer", {"chemin": "rush.mp4"})):
+                with self.assertRaisesRegex(InvalidRequest, "3 imports déjà en cours"):
+                    await serveur.appeler(nom, {"production_id": production, **arguments}, progres)
+            self.assertEqual((await demander("un"))["etat"], "en_cours")  # un rappel n'est pas une demande de plus
+
+        # Le vrai verrou des travaux lourds, tenu ici, garde les trois imports en attente.
+        with self.alice._verrou_lourd():
+            anyio.run(jouer)
+        for travail in serveur.travaux.values():
+            travail.exception(timeout=30)
 
     def test_liste_exacte_des_outils(self):
         async def scenario(appeler, client):
