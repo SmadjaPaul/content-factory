@@ -149,7 +149,7 @@ def _outils() -> dict[str, tuple[str, dict[str, Any]]]:
         "deposer_dans_postmill": (
             "Envoie un export terminé (16:9 ou 9:16) dans la médiathèque Postmill de la personne. Ne publie "
             "rien. L'export doit exister : appeler exporter d'abord. Si le résultat a « attribution » (voix "
-            "off), le texte publié doit la reprendre. Long.",
+            "off), le texte publié doit la reprendre, ou « attribution_courte » si la longue ne tient pas. Long.",
             _objet({**production, "ratio": _RATIO}, {"version": _VERSION})),
         "creer_voix_off": (
             "Lit un texte français à voix haute (voix de synthèse) et donne un fichier audio WAV dans "
@@ -176,7 +176,8 @@ def _outils() -> dict[str, tuple[str, dict[str, Any]]]:
         "preparer_publication": (
             "Exporte la version courante et prépare sa publication sur un compte Postiz. Rien n'est "
             "envoyé. « date » (ISO 8601) est exigée avec le mode « schedule ». Avec une voix off, son "
-            "attribution est ajoutée au texte ; refus si le tout dépasse la limite du réseau. Long.",
+            "attribution est ajoutée au texte (forme courte si la longue ne tient pas) ; sinon refus qui dit "
+            "combien de caractères retirer. Long.",
             _objet({**production, "version": _VERSION_LUE,
                     "integration_id": _borne(200, "identifiant du compte connecté dans Postiz. Aucun outil ne "
                                              "liste les comptes : la personne le fournit, ne pas l'inventer"),
@@ -231,8 +232,9 @@ def _executer(atelier: Atelier, nom: str, a: dict[str, Any], postmill: Postmill)
         depot = postmill.deposer(Path(export["chemin"]), nom_fichier, export["sha256"])
         resultat = {**{k: export[k] for k in ("version", "ratio", "sha256")}, **depot}
         if "attribution" in export:  # l'envoi Postmill ne porte aucun texte
-            resultat.update(attribution=export["attribution"],
-                            a_faire="ajouter « attribution » au texte de la publication dans Postmill")
+            resultat.update(attribution=export["attribution"], attribution_courte=voix.ATTRIBUTION_COURTE,
+                            a_faire="ajouter « attribution » au texte de la publication dans Postmill ; "
+                                    "« attribution_courte » seulement si la longue ne tient pas")
         return resultat
     if nom == "lister_versions":
         return {"versions": atelier.lister_versions(a["production_id"])}

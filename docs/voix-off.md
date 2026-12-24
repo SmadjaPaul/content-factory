@@ -22,6 +22,22 @@ appel (`content_factory/voix.py`). Hors image : `pip install ".[voix]"`.
 > A. Lazaridis, Université d'Édimbourg, <https://doi.org/10.7488/ds/1705>),
 > [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
+### Forme courte
+
+> Voix de synthèse d'après SIWIS (Yamagishi et al.), CC BY 4.0 creativecommons.org/licenses/by/4.0
+
+Ce qui suit n'est pas un avis juridique. La section 3(a)(2) de
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/legalcode.en) permet de remplir les conditions
+« in any reasonable manner based on the medium, means, and context ». La forme longue fait 305
+caractères : elle dépasse à elle seule Bluesky (300) et ne laisse presque rien sur X (272 sur 280). La courte garde : le nom de la base et de
+son premier auteur (« et al. » pour les autres), le nom de la licence, le lien vers la licence, et la
+mention que le son est une synthèse d'après ces données. Elle **omet** les autres auteurs, l'université,
+le lien vers la base, Kokoro et l'avis d'absence de garantie. La longue reste la forme à préférer
+partout où elle tient ; on peut aussi la mettre en réponse à la publication.
+
+Non vérifié : la page de la base (<https://doi.org/10.7488/ds/1705>) présente un fichier « End-user
+Licence » sans nommer CC BY ; la mention CC BY 4.0 vient de la fiche des voix de Kokoro.
+
 | Élément | Licence | Source |
 |---|---|---|
 | kokoro-onnx 0.6.1 | MIT | <https://github.com/thewh1teagle/kokoro-onnx> |
@@ -79,13 +95,16 @@ existantes ne changent pas.
 - Les sous-titres ne portent pas le texte de la voix off.
 - Le résultat de `creer_voix_off`, `poser_voix_off`, `exporter` et `previsualiser` donne
   `attribution` : la reprendre avec toute diffusion.
-- `preparer_publication` l'ajoute au texte, une seule fois, quand la version porte une voix off. Si le
-  tout dépasse la limite du réseau, il refuse et le dit : rien n'est coupé. Elle fait environ 400
-  caractères : elle ne tient pas sur `x` (280) ni `bluesky` (300). Les limites sont dans
-  `LIMITES_TEXTE` (`atelier.py`), non vérifiées auprès des réseaux ; sans `reseau` connu, la longueur
-  n'est pas contrôlée et le résultat le dit.
+- `preparer_publication` ajoute une attribution au texte, une seule fois, quand la version porte une
+  voix off : la longue si elle tient, sinon la [courte](#forme-courte). Si la courte ne tient pas non
+  plus, il refuse et dit combien de caractères retirer : rien n'est coupé.
+- Limites dans `LIMITES_TEXTE` (`atelier.py`). Vérifiées le 24/12/2026 : X 280 (un lien compte 23,
+  <https://docs.x.com/fundamentals/counting-characters>), Bluesky 300 graphèmes (un lien compte en
+  entier, lexique `app.bsky.feed.post`). Les autres ne sont pas vérifiées. Les graphèmes et les emojis
+  composés sont comptés large : un refus peut venir un peu tôt. Sans `reseau` connu, la longueur n'est
+  pas contrôlée et le résultat le dit.
 - `deposer_dans_postmill` n'envoie que le fichier : il n'y a pas de texte à compléter. Le résultat donne
-  `attribution`, à coller dans le texte de la publication dans Postmill.
+  `attribution` et `attribution_courte`, à coller dans le texte de la publication dans Postmill.
 - Relancer `poser_voix_off` (même production, version attendue, fichier, début et volume) rend le même
   résultat, sans deuxième version.
 - Au plus 3 voix off en cours par accès (un serveur par personne en HTTP, un processus en stdio).

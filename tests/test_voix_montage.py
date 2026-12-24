@@ -22,7 +22,7 @@ from pathlib import Path
 from unittest import mock
 
 from content_factory import correction, voix
-from content_factory.atelier import Atelier, creer_espace
+from content_factory.atelier import Atelier, _longueur, creer_espace
 from content_factory.canonical import digest
 from content_factory.errors import (ConflictError, ContentFactoryError, IntegrityError, InvalidRequest,
                                     PermissionDenied)
@@ -206,12 +206,47 @@ class Restes(Cas):
         _, deja = self.preparer(texte, reseau="linkedin")
         self.assertEqual(deja.count(voix.ATTRIBUTION), 1)
         self.assertIn("limite_non_verifiee", self.preparer("Bonjour")[0])
-        with self.assertRaisesRegex(InvalidRequest, "attribution.*limite de « x » est 280"):
-            self.preparer("Bonjour", reseau="x")
         with self.assertRaisesRegex(InvalidRequest, "Rien n'est coupé"):
-            self.preparer("a" * 2900, reseau="linkedin")
+            self.preparer("a" * 2950, reseau="linkedin")
         self.alice.exporter(self.production, "16:9")
         self.assertEqual(self.alice.export_termine(self.production, "16:9")["attribution"], voix.ATTRIBUTION)
+
+    def test_forme_courte_sur_x_et_bluesky(self):
+        courte = voix.ATTRIBUTION_COURTE
+        self.assertLess(len(courte), 100)
+        for morceau in ("Yamagishi", "SIWIS", "CC BY 4.0", "creativecommons.org/licenses/by/4.0"):
+            self.assertIn(morceau, courte)
+        self.alice.poser_voix_off(self.production, self.voix, 1)
+        for reseau, limite in (("x", 280), ("bluesky", 300)):
+            # Sur X le lien compte 23 ; sur Bluesky il compte en entier. Deux sauts de ligne en plus.
+            poids = len(courte) if reseau == "bluesky" else len(courte) - 35 + 23
+            place = limite - 2 - poids
+            fait, texte = self.preparer("a" * place, reseau=reseau)
+            self.assertEqual(texte, "a" * place + "\n\n" + courte)
+            self.assertEqual(fait["attribution"], courte)
+            self.assertEqual(self.preparer(texte, reseau=reseau)[1], texte)  # une seule fois
+            with self.assertRaisesRegex(InvalidRequest, "retirer 1 caractères"):
+                self.preparer("a" * (place + 1), reseau=reseau)
+        with self.assertRaisesRegex(InvalidRequest, "remplacer l'attribution longue par la courte"):
+            self.preparer(voix.ATTRIBUTION, reseau="bluesky")
+
+    @unittest.skipUnless(importlib.util.find_spec("mcp"), "extra mcp absent")
+    def test_depot_postmill_rend_les_deux_formes(self):
+        from content_factory import mcp_serveur
+        self.alice.poser_voix_off(self.production, self.voix, 1)
+        self.alice.exporter(self.production, "16:9")
+        postmill = mock.Mock()
+        postmill.deposer.return_value = {"fichier_id": "f", "url": "u"}
+        rendu = mcp_serveur._executer(self.alice, "deposer_dans_postmill",
+                                      {"production_id": self.production, "ratio": "16:9"}, postmill)
+        self.assertEqual((rendu["attribution"], rendu["attribution_courte"]),
+                         (voix.ATTRIBUTION, voix.ATTRIBUTION_COURTE))
+
+    def test_compte_de_x_et_bluesky(self):
+        self.assertEqual(_longueur("a https://exemple.fr/un/chemin/assez/long/pour/depasser", "x"), 2 + 23)
+        self.assertEqual(_longueur("a.fr", "x"), 23)
+        self.assertEqual(_longueur("é 漢 🎉", "x"), 1 + 1 + 2 + 1 + 2)
+        self.assertEqual(_longueur("https://exemple.fr é", "bluesky"), 20)
 
 
 class MoteurReel(MakeMyClip):

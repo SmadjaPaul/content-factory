@@ -19,6 +19,7 @@ import shutil
 import sqlite3
 import stat
 import tempfile
+import unicodedata
 import uuid
 import wave
 from contextlib import contextmanager
@@ -138,19 +139,36 @@ def _message(valeur: Any) -> str:
     return valeur
 
 
-def _avec_attribution(texte: str, attribution: str, reseau: Optional[str]) -> str:
-    """``texte`` suivi de l'attribution de la voix, une seule fois ; refus plutôt que coupure."""
-    if " ".join(attribution.split()) not in " ".join(texte.split()):
-        texte = f"{texte.rstrip()}\n\n{attribution}".lstrip()
+def _longueur(texte: str, reseau: Optional[str]) -> int:
+    """Longueur de ``texte`` comme ``reseau`` la compte, jamais sous-estimée."""
+    texte = unicodedata.normalize("NFC", texte)
+    if reseau == "bluesky":  # graphèmes : au plus autant que de points de code ; un lien compte en entier
+        return len(texte)
+    if reseau == "x":  # un lien compte 23 (un domaine seul, au moins 23) ; hors latin et ponctuation, 2
+        lien = re.compile(r"(?:https?://\S+|(?<![\w@.-])(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?:/\S*)?)")
+        liens = sum(23 if "/" in m else max(23, len(m)) for m in lien.findall(texte))
+        return liens + sum(1 if c <= "\u10ff" or "\u2000" <= c <= "\u200d" or "\u2010" <= c <= "\u201f"
+                           or "\u2032" <= c <= "\u2037" else 2 for c in lien.sub("", texte))
+    return len(texte.encode("utf-16-le")) // 2  # un emoji en vaut deux
+
+
+def _avec_attribution(texte: str, reseau: Optional[str]) -> tuple[str, str]:
+    """``texte`` suivi de l'attribution de la voix, une seule fois ; rend aussi la forme présente.
+
+    La longue, sinon la courte si la longue ne tient pas dans la limite ; refus plutôt que coupure.
+    """
     limite = LIMITES_TEXTE.get(reseau)
-    # Compte en unités UTF-16 : un emoji en vaut deux.
-    longueur = len(texte.encode("utf-16-le")) // 2
-    if limite and longueur > limite:
-        raise InvalidRequest(f"le texte avec l'attribution obligatoire de la voix off fait {longueur} "
-                             f"caractères, la limite de « {reseau} » est {limite} (attribution seule : "
-                             f"{len(attribution)}). Rien n'est coupé : raccourcir le texte, choisir un autre "
-                             "réseau, ou retirer la voix off (revenir_a).")
-    return texte
+    formes = (synthese.ATTRIBUTION, synthese.ATTRIBUTION_COURTE)
+    presente = next((f for f in formes if " ".join(f.split()) in " ".join(texte.split())), None)
+    for forme in (presente,) if presente else formes:
+        legende = texte if presente else f"{texte.rstrip()}\n\n{forme}".lstrip()
+        if not limite or _longueur(legende, reseau) <= limite:
+            return legende, forme
+    conseil = (f" ou remplacer l'attribution longue par la courte : « {synthese.ATTRIBUTION_COURTE} »"
+               if presente == synthese.ATTRIBUTION else "")
+    raise InvalidRequest(f"texte trop long pour « {reseau} » (limite {limite}) avec l'attribution obligatoire "
+                         f"de la voix off : retirer {_longueur(legende, reseau) - limite} caractères du texte"
+                         f"{conseil}. Rien n'est coupé.")
 
 
 def _dossier_prive(chemin: Path) -> Path:
@@ -1164,8 +1182,9 @@ class Atelier:
         if mode not in MODES or (mode == "schedule" and not date):
             raise InvalidRequest(f"mode attendu : {', '.join(MODES)} (schedule exige une date)")
         document = self._version(production_id, version)["document"]
-        attribution = synthese.ATTRIBUTION if document.get("voix_off") else None
-        legende = _avec_attribution(texte, attribution, cible.get("network")) if attribution else texte
+        legende, attribution = texte, None
+        if document.get("voix_off"):
+            legende, attribution = _avec_attribution(texte, cible.get("network"))
         verifier_texte(legende)
         export = self._rendre(production_id, self._attendre(production_id, version)["version"], ratio)
 
