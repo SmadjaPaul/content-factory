@@ -1027,6 +1027,9 @@ class Atelier:
             raise InvalidRequest("texte de cette voix absent : rappeler creer_voix_off avec le même texte, "
                                  "puis reposer la voix")
         ecrits = sous_titres_voix.mots_ecrits(ecrit.read_text("utf-8"))
+        if any(map(sous_titres_voix.caractere_refuse, ecrits)):
+            raise InvalidRequest("le texte de la voix contient un caractère invisible (marque de direction ou "
+                                 "de contrôle) : le retirer, rappeler creer_voix_off, puis reposer la voix")
         with self._verrou_lourd():
             self._acces()
             if not dates_gardees.is_file():
@@ -1034,12 +1037,13 @@ class Atelier:
                     mots = self.moteur.transcrire(wav, Path(travail), source_id="voix")
                 if not mots or not ecrits:
                     raise ContentFactoryError("aucune parole reconnue dans la voix off : sous-titres impossibles")
+                sous_titres_voix.dater(ecrits, mots, duree_ms)  # une reconnaissance trop faible n'est pas gardée
                 with self._provisoire(wav.parent, ".json") as copie:
                     creer_prive(copie)
                     copie.write_text(json.dumps([{k: m[k] for k in ("texte", "debut_ms", "fin_ms")}
                                                  for m in mots], ensure_ascii=False), "utf-8")
                     os.replace(copie, dates_gardees)
-        dates, repartis = sous_titres_voix.dater(ecrits, json.loads(dates_gardees.read_text("utf-8")))
+        dates, repartis = sous_titres_voix.dater(ecrits, json.loads(dates_gardees.read_text("utf-8")), duree_ms)
         return sous_titres_voix.sous_titres(ecrits, dates, duree_ms), repartis
 
     @_erreurs_claires

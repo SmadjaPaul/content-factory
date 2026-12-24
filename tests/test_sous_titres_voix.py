@@ -6,6 +6,7 @@ le mot affiché et le mot prononcé exige la vraie voix Kokoro, MakeMyClip et le
 
 import array
 import hashlib
+import itertools
 import os
 import tempfile
 import unittest
@@ -151,6 +152,118 @@ class Poser(Cas):
         self.assertEqual(len(self.alice.lister_versions(production)), 1)
         with self.assertRaisesRegex(InvalidRequest, "sous_titres : true ou false"):
             self.alice.poser_voix_off(production, self.voix_de("Texte."), 1, sous_titres="oui")
+
+
+MOTS = [f"mot{n:02d}" + ("." if n % 9 == 8 else "") for n in range(30)]
+TEXTE = " ".join(MOTS)
+DUREE_MS = 7000
+
+
+def entendus_sauf(manquants, avales=False):
+    """La transcription d'une voix régulière de ``DUREE_MS`` : les rangs ``manquants`` mal entendus,
+    ou pas entendus du tout (``avales``)."""
+    pas = DUREE_MS // len(MOTS)
+    return entendus(*(("zzz" if n in manquants else m, n * pas, (n + 1) * pas) for n, m in enumerate(MOTS)
+                      if not (avales and n in manquants)))
+
+
+#: Nom, rangs mal entendus : 50 % reconnus, mots manquants au début, au milieu et à la fin.
+MOITIE = (("début", range(15)), ("milieu", range(7, 22)), ("fin", range(15, 30)), ("alternés", range(0, 30, 2)))
+#: 20 % reconnus.
+CINQUIEME = (("début", range(24)), ("milieu", range(3, 27)), ("fin", range(6, 30)))
+
+
+class Robustesse(Poser):
+    def lignes_saines(self, cues, duree_ms):
+        for avant, apres in zip(cues, cues[1:]):
+            self.assertLessEqual(avant["out_ms"], apres["in_ms"], (avant, apres))
+        for cue in cues:
+            self.assertLessEqual(len(cue["text"]), 42, cue)
+            self.assertTrue(0 <= cue["in_ms"] < cue["out_ms"] <= duree_ms, cue)
+
+    def pose(self, entendu, texte=TEXTE, duree_s=DUREE_MS / 1000):
+        self.moteur.voix_entendue = entendu
+        production = self.muette()
+        fichier = self.voix_de(texte, duree_s)
+        for reste in (self.tmp / "racine").glob("ws_*/voix/*.mots.json"):
+            reste.unlink()  # chaque cas part de sa transcription
+        self.alice.poser_voix_off(production, fichier, 1, sous_titres=True)
+        return production
+
+    def test_reconnaissance_complete_ou_de_moitie(self):
+        for (nom, manquants), avales in itertools.product((("complète", ()), *MOITIE), (False, True)):
+            with self.subTest(nom, avales=avales):
+                production = self.pose(entendus_sauf(set(manquants), avales))
+                cues = self.alice.lire_montage(production)["voix_off"]["sous_titres"]
+                cues = [{**c, "text": c["texte"]} for c in cues]
+                self.lignes_saines(cues, DUREE_MS)
+                self.assertEqual(" ".join(c["text"] for c in cues), TEXTE)
+                self.assertGreaterEqual(min(c["out_ms"] - c["in_ms"] for c in cues), 400, cues)
+                self.assertGreaterEqual(cues[-1]["out_ms"], DUREE_MS - 300)
+                self.assertTrue(self.legendes(production, "9:16"))
+
+    def test_reconnaissance_trop_faible_refusee_sans_rien_garder(self):
+        aucun = ("aucun", range(30))
+        for nom, manquants in (*CINQUIEME, aucun):
+            with self.subTest(nom):
+                with self.assertRaisesRegex(ContentFactoryError, "reconnaissance trop faible"):
+                    self.pose(entendus_sauf(set(manquants)))
+                self.assertEqual(list((self.tmp / "racine").glob("ws_*/voix/*.mots.json")), [])
+                for p in self.alice.lister_productions():
+                    self.assertEqual(len(self.alice.lister_versions(p["production_id"])), 1)
+
+    def test_transcription_qui_s_arrete_tot(self):
+        texte = " ".join(["long"] * 200)
+        production = self.pose(entendus(*(("long", n * 50, n * 50 + 40) for n in range(100))), texte)
+        cues = self.alice._version(production)["document"]["voix_off"]["sous_titres"]
+        self.lignes_saines(cues, DUREE_MS)
+        self.assertGreaterEqual(cues[-1]["out_ms"], DUREE_MS - 300)
+        self.assertTrue(self.legendes(production, "9:16"))
+
+    def test_mot_plus_long_qu_une_ligne(self):
+        cues = sous_titres(["a" * 100], [(0, 2000)], 2000)
+        self.lignes_saines(cues, 2000)
+        self.assertEqual("".join(c["text"] for c in cues), "a" * 100)
+
+    def test_dates_au_dela_du_son(self):
+        texte = "Un. Deux. Trois."
+        production = self.pose(entendus(("un", 100, 2500), ("deux", 2600, 3000), ("trois", 3100, 3500)), texte, 2.0)
+        cues = self.alice._version(production)["document"]["voix_off"]["sous_titres"]
+        self.lignes_saines(cues, 2000)
+        self.lignes_saines(sous_titres(["Un.", "Deux."], [(2500, 2600), (2700, 2800)], 2000), 2000)
+
+    def test_marque_de_direction_refusee_a_la_pose(self):
+        production = self.muette()
+        with self.assertRaisesRegex(InvalidRequest, "caractère invisible"):
+            self.alice.poser_voix_off(production, self.voix_de("Bonjour\u200f à tous."), 1, sous_titres=True)
+        self.assertEqual(len(self.alice.lister_versions(production)), 1)
+
+
+@unittest.skipUnless(montage.MOTEUR, "MakeMyClip absent")
+class ExportDeMoitie(unittest.TestCase):
+    def test_export_9_16_reel(self):
+        with tempfile.TemporaryDirectory() as dossier:
+            tmp = Path(dossier).resolve()
+            (tmp / "depot").mkdir()
+            montage.ffmpeg("-f", "lavfi", "-i", "color=black:s=640x360:r=25:d=8", "-pix_fmt", "yuv420p",
+                           tmp / "depot" / "rush.mp4")
+            espace = montage.creer_espace(tmp / "racine", "Alice", "alice")
+            entendu = entendus_sauf(set(range(15, 30)))
+
+            class Moteur(montage.MakeMyClip):
+                def transcrire(self, media, dossier, **options):
+                    return list(entendu)
+
+            atelier = Atelier(tmp / "racine", Moteur(), montage.humain("alice"), depot=tmp / "depot")
+            self.addCleanup(atelier.fermer)
+            production = atelier.creer_production("Démo")["production_id"]
+            atelier.importer(production, "rush.mp4")
+            atelier.monter(production, sans_parole=True)
+            fichier = montage.deposer_voix(tmp / "racine", espace, DUREE_MS / 1000)
+            (tmp / "racine" / fichier).with_suffix(".txt").write_text(TEXTE, "utf-8")
+            atelier.poser_voix_off(production, fichier, 1, sous_titres=True)
+            video = Path(atelier.exporter(production, "9:16")["chemin"])
+            self.assertGreater(pixels_clairs(video, 6.5), 200)
 
 
 def lire_son(chemin: Path) -> tuple[array.array, int]:

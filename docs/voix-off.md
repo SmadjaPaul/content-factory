@@ -120,13 +120,19 @@ montage, en 16:9 et en 9:16.
 
 - Le texte affiché est celui donné à `creer_voix_off`, gardé à côté du son. La transcription
   (whisper.cpp, comme pour le montage) ne sert qu'à dater les mots. Les mots qui ne correspondent pas
-  (nombres, sigles, mot mal entendu) se partagent l'intervalle entre leurs voisins reconnus ; le
-  résultat les compte dans `sous_titres_voix.mots_repartis`.
+  (nombres, sigles, mot mal entendu) se partagent l'intervalle entre leurs voisins reconnus, jusqu'à la
+  fin réelle de la voix pour les derniers ; si l'intervalle est trop court pour eux, les voisins sont
+  répartis avec. Le résultat les compte dans `sous_titres_voix.mots_repartis`.
+- Moins de 40 % des mots écrits reconnus, sur un texte de plus d'une ligne : la pose est refusée, le
+  montage ne change pas et la transcription n'est pas gardée.
+- Une marque de direction ou un caractère de contrôle dans le texte est refusé à la pose.
 - Les durées de Kokoro ne sont pas utilisées : les fichiers du modèle épinglé (`model-files-v1.0`) ne
   sont pas annoncés avec une sortie de durées, et les mots dits pour un nombre ou un sigle ne
   correspondent pas un à un aux mots écrits.
-- Lignes de 42 caractères au plus, coupées aux fins de phrase et aux silences de 0,6 s. Précision
-  mesurée : le début de chaque ligne ; à l'intérieur d'une phrase, la coupure peut être moins précise.
+- Lignes de 42 caractères au plus, coupées aux fins de phrase et aux silences de 0,6 s, sans
+  chevauchement ni dépassement de la voix.
+- Précision mesurée seulement sur le début des lignes qui suivent un silence net. Ailleurs (coupure à
+  l'intérieur d'une phrase, fins de ligne, mots répartis), elle n'est pas mesurée.
 - La transcription est gardée avec la voix : relancer la même pose rend le même résultat.
 - Tant que les sous-titres de la voix sont à l'écran (du premier au dernier), ceux de la parole sont
   retirés : deux textes ne se superposent pas.
@@ -134,6 +140,9 @@ montage, en 16:9 et en 9:16.
   voix sans `sous_titres`, ou `revenir_a`. Poser une autre voix retire les anciens.
 - `debut_ms` reste fixe après une correction ; une ligne qui commencerait après la fin n'est pas gravée.
 - Une voix créée avant cette fonction n'a pas son texte : rappeler `creer_voix_off` avec le même texte.
+- Retour à une image antérieure à cette fonction : elle refuse de prévisualiser et d'exporter une
+  version qui porte des sous-titres de voix. Marche à suivre : `revenir_a` vers une version sans ces
+  sous-titres, puis `poser_voix_off` sans `sous_titres`.
 - La première pose transcrit la voix : l'outil MCP peut répondre `en_cours`, comme les autres travaux longs.
 
 ## Reste

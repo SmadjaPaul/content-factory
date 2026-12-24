@@ -19,7 +19,6 @@ import signal
 import subprocess
 import tempfile
 import threading
-import unicodedata
 import wave
 from contextlib import contextmanager
 from pathlib import Path
@@ -28,6 +27,7 @@ from typing import Any, Iterator, Mapping, Optional, Sequence
 from ..correction import GAIN_MAX_DB, GAIN_MIN_DB
 from ..edit import assert_valid_edit_document
 from ..errors import ContentFactoryError, DependencyMissing, InvalidRequest
+from ..sous_titres_voix import caractere_refuse
 from ..hyperframes import RATIOS
 from . import audio
 from .aligneur import Aligneur, FuseAlign, appliquer
@@ -47,7 +47,6 @@ MODELE_WHISPER = "ggml-large-v3-turbo-q5_0.bin"
 _POLICE = {"fontFamily": "Arial", "fontWeight": 700}
 _FIT = ("contain", "cover", "blur")
 _journal = logging.getLogger(__name__)
-_BIDI = {0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)}
 
 
 @contextmanager
@@ -784,8 +783,7 @@ def _sous_titre(cue: Mapping[str, Any], largeur: int, hauteur: int, deja: int) -
     plancher = round(plancher * 0.6)
     utile = largeur * (1 - 2 * marge)
     texte = cue["text"]
-    if any(unicodedata.category(c) == "Cs" or (unicodedata.category(c) == "Cc" and c not in "\n\t")
-           or ord(c) in _BIDI for c in texte):
+    if caractere_refuse(texte):
         raise InvalidRequest(f"sous-titre {cue['index']} : caractère de contrôle ou marque de direction refusé")
     while True:  # un sous-titre long rapetisse, puis prend plus de lignes
         lignes = _lignes(texte, utile / taille)

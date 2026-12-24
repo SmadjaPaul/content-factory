@@ -19,7 +19,7 @@ except ImportError:
     Client = None
 
 from content_factory import correction, voix
-from content_factory.errors import InvalidRequest
+from content_factory.errors import ConflictError, InvalidRequest
 from content_factory.identity import HumanPrincipal
 from tests.test_atelier import FUTUR, TEXTES, Cas, creer_espace, ouvrir
 from tests.test_voix_montage import deposer_voix
@@ -284,6 +284,29 @@ class ServeurMcp(Cas):
                 anyio.run(jouer)
             for travail in serveur.travaux.values():
                 travail.exception(timeout=30)
+
+    def test_voix_posee_jamais_relue_puis_revenir_a_est_un_conflit(self):
+        serveur = mcp_serveur.Serveur(lambda: ouvrir(self.tmp, HumanPrincipal("alice"), workspace_id=self.ws),
+                                      attente_s=0)
+        production = self.alice.creer_production("x")["production_id"]
+        self.alice.importer(production, "rush.mp4")
+        self.alice.monter(production)
+        fichier = deposer_voix(self.tmp / "racine", self.ws)
+        arguments = {"production_id": production, "fichier": fichier, "version_attendue": 1}
+
+        async def progres(*_, **__):
+            pass
+
+        async def demander():
+            return await serveur.appeler("poser_voix_off", dict(arguments), progres)
+
+        self.assertEqual(anyio.run(demander)["etat"], "en_cours")
+        for travail in serveur.travaux.values():
+            travail.result(timeout=30)  # fini, jamais relu
+        self.alice.revenir_a(production, 1)
+        serveur.attente_s = 30
+        with self.assertRaisesRegex(ConflictError, "version attendue 1"):
+            anyio.run(demander)
 
     def test_liste_exacte_des_outils(self):
         async def scenario(appeler, client):

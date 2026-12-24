@@ -397,10 +397,10 @@ class Serveur:
             return resultat
         cle = await anyio.to_thread.run_sync(self._cle, nom, arguments)
         travail = self.travaux.get(cle)
-        # Un échec jamais relu n'est rendu que s'il est récent ; une publication préparée est toujours
-        # redemandée à l'atelier, car la version et l'état ont pu changer.
+        # Un échec jamais relu n'est rendu que s'il est récent ; une publication préparée ou une voix posée
+        # est toujours redemandée à l'atelier, car la version et l'état ont pu changer.
         if travail is None or (travail.done() and (
-                nom == "preparer_publication" if travail.exception() is None
+                nom in ("preparer_publication", "poser_voix_off") if travail.exception() is None
                 else time.monotonic() - travail.fini > 2 * self.attente_s)):
             # Chaque synthèse attend le verrou dans son fil : la file d'une personne est bornée.
             if nom == "creer_voix_off" and sum(
