@@ -121,8 +121,8 @@ montage, en 16:9 et en 9:16.
 - Le texte affiché est celui donné à `creer_voix_off`, gardé à côté du son. La transcription
   (whisper.cpp, comme pour le montage) ne sert qu'à dater les mots. Les mots qui ne correspondent pas
   (nombres, sigles, mot mal entendu) se partagent l'intervalle entre leurs voisins reconnus, jusqu'à la
-  fin réelle de la voix pour les derniers ; si l'intervalle est trop court pour eux, les voisins sont
-  répartis avec. Le résultat les compte dans `sous_titres_voix.mots_repartis`.
+  fin réelle de la voix pour les derniers ; s'ils sont avalés ou font plus d'une ligne et que
+  l'intervalle est trop court, les voisins sont répartis avec. Le résultat les compte dans `sous_titres_voix.mots_repartis`.
 - Moins de 40 % des mots écrits reconnus, sur un texte de plus d'une ligne : la pose est refusée, le
   montage ne change pas et la transcription n'est pas gardée.
 - Une marque de direction ou un caractère de contrôle dans le texte est refusé à la pose.

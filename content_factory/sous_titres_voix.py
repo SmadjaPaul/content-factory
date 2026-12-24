@@ -113,7 +113,9 @@ def dater(ecrits: Sequence[str], entendus: Sequence[Mapping[str, Any]],
                 debut = max(debut, depart)
             limite = max(connues[i2][0] if i2 < len(ecrits) else duree_ms, debut)
             total = sum(map(_poids, ecrits[i1:i2]))
-            if limite - debut >= total * _MS_PAR_UNITE or (i1 == 0 and i2 == len(ecrits)):
+            # Un peu de texte entendu autrement (nom, nombre) garde l'instant entendu.
+            if (limite - debut >= total * _MS_PAR_UNITE or (i1 == 0 and i2 == len(ecrits))
+                    or (depart is not None and total <= LIGNE_MAX)):
                 break
             depart = None
             if i1:

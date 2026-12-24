@@ -49,6 +49,15 @@ class Datation(unittest.TestCase):
         self.assertEqual(repartis, 1)
         self.assertEqual(dater(["un"], entendus(("euh", 0, 100), ("un", 200, 400)))[0], [(200, 400)])
 
+    def test_mot_mal_entendu_apres_un_silence_garde_son_instant(self):
+        # Les instants de whisper dans une phrase sont très serrés (60 ms par mot) : ne pas y voir un trou.
+        ecrits = mots_ecrits("Il arrivera en 2027. Merci et à bientôt.")
+        dates, repartis = dater(ecrits, entendus(
+            ("il", 0, 60), ("arrivera", 60, 120), ("en", 120, 180), ("2027", 180, 1500), ("Mercy", 2900, 2960),
+            ("et", 2960, 3020), ("à", 3020, 3080), ("bientôt", 3080, 3900)), 4200)
+        self.assertEqual(repartis, 1)
+        self.assertEqual(sous_titres(ecrits, dates, 4200)[1]["in_ms"], 2900)
+
     def test_lignes_coupees_aux_phrases_aux_pauses_et_a_la_longueur(self):
         ecrits = ["Oui.", "Non", "puis", "a" * 30, "b" * 30]
         cues = sous_titres(ecrits, [(0, 100), (150, 400), (2000, 2400), (2500, 3000), (3000, 3500)], 3600)
@@ -332,6 +341,8 @@ class VraieVoixDatee(unittest.TestCase):
         ecarts = [c["in_ms"] - depart - a for c, (a, _) in zip(cues, verite)]
         print(f"\nvraie voix : écarts d'apparition (ms) {ecarts}, seuil {ECART_MAX_MS} ; "
               f"{rendu['sous_titres_voix']}")
+        print("entendu :", " ".join(f"{m['texte']}@{m['debut_ms']}" for m in json.loads(
+            assemblee.with_suffix(".mots.json").read_text("utf-8"))))
         for ecart, cue, (_, fin) in zip(ecarts, cues, verite):
             self.assertLessEqual(abs(ecart), ECART_MAX_MS, cue)
             self.assertGreaterEqual(cue["out_ms"], depart + fin - ECART_MAX_MS, cue)
