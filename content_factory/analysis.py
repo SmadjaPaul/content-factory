@@ -6,7 +6,7 @@ technique** (issu de ``FfmpegToolchain.probe``, jamais réécrit ici) et un
 
 Le contrat est versionné (``analysis/v1``, schéma
 ``schemas/v1/analysis.schema.json``) : chaque document est validé avant
-persistance. Les analyseurs (PySceneDetect en tranche 2, WhisperX en tranche 3)
+persistance. Les analyseurs (PySceneDetect pour les scènes)
 implémentent le port :class:`Analyzer` et ne produisent que des
 :class:`SegmentDraft` ; le service attribue l'identité, rattache chaque segment
 à l'asset **original** et cloisonne par workspace.
@@ -58,7 +58,7 @@ TIMECODES_VERSION = "timecodes/v1"
 JOB_STATES = ("pending", "running", "succeeded", "failed")
 
 #: Sources de détection connues (extensibles : identifiant snake_case).
-#: ``scene`` vient de PySceneDetect (tranche 2), ``speech`` de WhisperX (tranche 3).
+#: ``scene`` vient de PySceneDetect (tranche 2), ``speech`` de la parole.
 SEGMENT_SOURCES = ("speech", "scene", "silence", "manual")
 
 _LOG = logging.getLogger(__name__)
@@ -471,7 +471,7 @@ class AnalysisService:
         """Index de segments de l'asset, trié par début.
 
         Sans ``analyzer_version``, réunit la dernière analyse réussie de chaque
-        analyseur (``scenes``, ``whisperx``…) : aucun ne masque les autres.
+        analyseur (``scenes``, ``ffprobe``…) : aucun ne masque les autres.
         """
         # Triés du plus ancien au plus récent : le dernier de chaque analyseur l'emporte.
         derniers = {job.analyzer_version.partition("/")[0]: job
