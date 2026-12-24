@@ -59,6 +59,16 @@ class Datation(unittest.TestCase):
         self.assertEqual(repartis, 1)
         self.assertEqual(sous_titres(ecrits, dates, 4200)[1]["in_ms"], 2900)
 
+    def test_petit_mot_avale_apres_un_silence(self):
+        # Transcription mesurée par la CI amd64 : « et » absent, la ligne partait 1,2 s trop tôt.
+        ecrits = mots_ecrits("Il arrivera en 2027. Merci et à bientôt.")
+        dates, repartis = dater(ecrits, entendus(
+            ("Il", 5620, 5680), ("arrivera", 5680, 5740), ("en", 5740, 5800), ("2027.", 5800, 7160),
+            ("Merci", 8360, 8420), ("à", 8420, 8550), ("bientôt.", 8550, 9400)), 10400)
+        self.assertEqual(repartis, 1)
+        cue = sous_titres(ecrits, dates, 10400)[-1]
+        self.assertEqual((cue["text"], cue["in_ms"]), ("Merci et à bientôt.", 8360))
+
     def test_lignes_coupees_aux_phrases_aux_pauses_et_a_la_longueur(self):
         ecrits = ["Oui.", "Non", "puis", "a" * 30, "b" * 30]
         cues = sous_titres(ecrits, [(0, 100), (150, 400), (2000, 2400), (2500, 3000), (3000, 3500)], 3600)

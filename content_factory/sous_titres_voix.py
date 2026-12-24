@@ -106,16 +106,16 @@ def dater(ecrits: Sequence[str], entendus: Sequence[Mapping[str, Any]],
             i2 += 1
         depart = entendu_en_face.get(i1)
         # La place entre les voisins reconnus, jusqu'à la fin réelle de la voix pour les derniers mots.
-        # Trop étroite (mots avalés par la transcription), elle prend les voisins avec elle.
+        # Trop étroite pour plus d'une ligne de mots (transcription tronquée), elle prend les voisins avec
+        # elle. Quelques mots avalés ou entendus autrement gardent les instants entendus : whisper serre les
+        # mots d'une phrase, les voisins sont souvent de l'autre côté d'un silence.
         while True:
             debut = dates[i1 - 1][1] if i1 else 0
             if depart is not None:
                 debut = max(debut, depart)
             limite = max(connues[i2][0] if i2 < len(ecrits) else duree_ms, debut)
             total = sum(map(_poids, ecrits[i1:i2]))
-            # Un peu de texte entendu autrement (nom, nombre) garde l'instant entendu.
-            if (limite - debut >= total * _MS_PAR_UNITE or (i1 == 0 and i2 == len(ecrits))
-                    or (depart is not None and total <= LIGNE_MAX)):
+            if total <= LIGNE_MAX or limite - debut >= total * _MS_PAR_UNITE or (i1 == 0 and i2 == len(ecrits)):
                 break
             depart = None
             if i1:
