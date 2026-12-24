@@ -185,6 +185,31 @@ class ServeurHttp(Cas):
         self.client(ALICE, scenario)
         self.assertEqual(self.alice.bus.state.all("Approval"), [])
 
+    def test_l_agent_ne_met_jamais_en_file(self):
+        self.demarrer()  # approbation facultative ; la délégation d'Alice permet publication.publish
+
+        async def scenario(appeler, client):
+            production = await self.monter(appeler)
+            for texte, options in (("brouillon", {}), ("maintenant", {"mode": "now"}),
+                                   ("programmé", {"mode": "schedule", "date": FUTUR})):
+                publication = await self.patienter(appeler, "preparer_publication", production_id=production,
+                                                   version=1, integration_id="yt-1", texte=texte, **options)
+                self.assertEqual(publication["etat"], "draft")
+                erreur, refus = await appeler("publier", publication_id=publication["publication_id"])
+                self.assertTrue(erreur and "décision humaine" in refus and "en attente d'accord" in refus, refus)
+            erreur, revue = await appeler("demander_approbation", production_id=production)
+            self.assertFalse(erreur, revue)
+            self.assertEqual(revue["etape"], "review")
+
+        self.client(ALICE, scenario)
+        self.assertEqual([p["state"] for p in self.alice.bus.state.all("Publication")], ["draft"] * 3)
+
+    def test_amorcer_ne_delegue_pas_la_mise_en_file(self):
+        rendu = mcp_http.amorcer(self.tmp / "racine", "carole", "agent-c", FUTUR)
+        permissions = self.alice.bus.state.get("Delegation", rendu["delegation_id"])["permissions"]
+        self.assertIn("publication.enqueue", permissions)
+        self.assertNotIn("publication.publish", permissions)
+
     def test_redemarrage_pendant_un_export(self):
         self.demarrer(CF_HTTP_ATTENTE="0.3", CF_TEST_LENTEUR="3")
 
