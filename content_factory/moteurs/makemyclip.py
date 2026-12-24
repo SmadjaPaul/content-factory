@@ -19,7 +19,6 @@ import signal
 import subprocess
 import tempfile
 import threading
-import unicodedata
 import wave
 from contextlib import contextmanager
 from pathlib import Path
@@ -28,6 +27,7 @@ from typing import Any, Iterator, Mapping, Optional, Sequence
 from ..correction import GAIN_MAX_DB, GAIN_MIN_DB
 from ..edit import assert_valid_edit_document
 from ..errors import ContentFactoryError, DependencyMissing, InvalidRequest
+from ..sous_titres_voix import caractere_refuse
 from ..hyperframes import RATIOS
 from . import audio
 from .aligneur import Aligneur, FuseAlign, appliquer
@@ -47,7 +47,6 @@ MODELE_WHISPER = "ggml-large-v3-turbo-q5_0.bin"
 _POLICE = {"fontFamily": "Arial", "fontWeight": 700}
 _FIT = ("contain", "cover", "blur")
 _journal = logging.getLogger(__name__)
-_BIDI = {0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)}
 
 
 @contextmanager
@@ -686,14 +685,16 @@ def _composition(document: Mapping[str, Any], ratio: str, cadrage: Optional[Mapp
         clips.append(element)
 
     pistes_rendu = [{"id": "v0", "kind": "video", "muted": False, "transitions": [], "clips": clips}]
-    textes = []
+    parole: list[Mapping[str, Any]] = []
     if (document.get("subtitles") or {}).get("burn_in", True):
         langue = (document.get("subtitles") or {}).get("primary")
         for piste in pistes.get("subtitle", []):
             if langue and piste.get("language") not in (None, langue):
                 continue
-            for cue in piste.get("cues") or []:
-                textes += _sous_titre(cue, largeur, hauteur, len(textes))
+            parole += piste.get("cues") or []
+    textes = []
+    for cue in _avec_la_voix(parole, document):
+        textes += _sous_titre(cue, largeur, hauteur, len(textes))
     if textes:
         pistes_rendu.append({"id": "captions", "kind": "video", "muted": False, "transitions": [], "clips": textes})
 
@@ -702,6 +703,28 @@ def _composition(document: Mapping[str, Any], ratio: str, cadrage: Optional[Mapp
         raise InvalidRequest("loudness_lufs entre -30 et -9 attendu")
     return {"width": largeur, "height": hauteur, "fps": document["timebase"]["fps"], "fit": fit,
             "loudness": {"targetLufs": -14 if cible is None else cible}, "tracks": pistes_rendu}
+
+
+def _avec_la_voix(parole: list[Mapping[str, Any]], document: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """Les sous-titres de la parole, et ceux de la voix off s'ils sont demandés.
+
+    Tant que ceux de la voix sont à l'écran (du premier au dernier), la parole n'est pas sous-titrée :
+    deux textes ne se superposent pas. Ceux de la voix sont gravés même si ``burn_in`` est faux.
+    """
+    voix = document.get("voix_off") or {}
+    decalage, fin = voix.get("debut_ms", 0), document["duration_ms"]
+    dits = [{"index": f"voix {n}", "in_ms": decalage + c["in_ms"], "out_ms": min(decalage + c["out_ms"], fin),
+             "text": c["text"]} for n, c in enumerate(voix.get("sous_titres") or [], 1)
+            if decalage + c["in_ms"] < fin]
+    if not dits:
+        return parole
+    pris, rendu = (dits[0]["in_ms"], dits[-1]["out_ms"]), []
+    for cue in parole:
+        for debut, sortie in ((cue["in_ms"], min(cue["out_ms"], pris[0])),
+                              (max(cue["in_ms"], pris[1]), cue["out_ms"])):
+            if sortie - debut >= 100:  # un reste plus bref ne se lit pas
+                rendu.append({**cue, "in_ms": debut, "out_ms": sortie})
+    return sorted([*rendu, *dits], key=lambda c: c["in_ms"])
 
 
 def _entre(valeur: Any, bas: float, haut: float) -> bool:
@@ -760,8 +783,7 @@ def _sous_titre(cue: Mapping[str, Any], largeur: int, hauteur: int, deja: int) -
     plancher = round(plancher * 0.6)
     utile = largeur * (1 - 2 * marge)
     texte = cue["text"]
-    if any(unicodedata.category(c) == "Cs" or (unicodedata.category(c) == "Cc" and c not in "\n\t")
-           or ord(c) in _BIDI for c in texte):
+    if caractere_refuse(texte):
         raise InvalidRequest(f"sous-titre {cue['index']} : caractère de contrôle ou marque de direction refusé")
     while True:  # un sous-titre long rapetisse, puis prend plus de lignes
         lignes = _lignes(texte, utile / taille)

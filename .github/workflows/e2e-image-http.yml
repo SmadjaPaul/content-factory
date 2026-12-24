@@ -52,16 +52,6 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" -m compileall -q content_factory tests
       - name: Image (construction seule)
         run: docker build -t content-factory-atelier:ci .
-      - name: Voix off réelle dans l'image
-        run: |
-          mkdir "$RUNNER_TEMP/voix"
-          for f in kokoro-v1.0.int8.onnx voices-v1.0.bin; do
-            curl -fsSL --retry 3 -o "$RUNNER_TEMP/voix/$f" \
-              "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/$f"
-          done
-          # Le SHA-256 des deux fichiers est contrôlé par content_factory.voix.
-          docker run --rm --network none -v "$RUNNER_TEMP/voix:/modeles:ro" -v "$PWD/tests:/app/tests:ro" \
-            --entrypoint python3 content-factory-atelier:ci -m unittest tests.test_voix.VoixReelle tests.test_voix_montage -v
       - name: Modèle et extrait
         run: |
           mkdir "$RUNNER_TEMP/modeles"
@@ -69,6 +59,18 @@ jobs:
           curl -fsSL --retry 3 -A 'content-factory-e2e/1.0' -o "$RUNNER_TEMP/source.webm" "$SOURCE_URL"
           printf '%s  %s\n' "$MODELE_SHA256" "$RUNNER_TEMP/modeles/ggml-large-v3-turbo-q5_0.bin" \
             "$SOURCE_SHA256" "$RUNNER_TEMP/source.webm" | sha256sum -c
+      - name: Voix off réelle dans l'image
+        run: |
+          mkdir "$RUNNER_TEMP/voix"
+          for f in kokoro-v1.0.int8.onnx voices-v1.0.bin; do
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/voix/$f" \
+              "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/$f"
+          done
+          # Les sous-titres de la voix la datent avec le modèle Whisper (contrôlé à l'étape précédente).
+          cp "$RUNNER_TEMP/modeles/ggml-large-v3-turbo-q5_0.bin" "$RUNNER_TEMP/voix/"
+          # Le SHA-256 des deux fichiers est contrôlé par content_factory.voix.
+          docker run --rm --network none -v "$RUNNER_TEMP/voix:/modeles:ro" -v "$PWD/tests:/app/tests:ro" \
+            --entrypoint python3 content-factory-atelier:ci -m unittest tests.test_voix.VoixReelle tests.test_voix_montage tests.test_sous_titres_voix -v
       - name: Parcours HTTP
         env:
           CF_PYTHON: ${{ runner.temp }}/venv/bin/python

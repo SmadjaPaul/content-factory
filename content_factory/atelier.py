@@ -28,6 +28,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 
 from . import parole, voix as synthese
+from . import sous_titres_voix
 from .canonical import canonical_json, digest
 from .commands import COMMAND_SPECS
 from .correction import GAIN_MIN_DB
@@ -145,16 +146,42 @@ def _message(valeur: Any) -> str:
     return valeur
 
 
+def _reseau(nom: Any) -> Optional[str]:
+    """Type Postiz du réseau ; « X » et « twitter » désignent ``x``."""
+    if not isinstance(nom, str):
+        return None
+    nom = nom.strip().lower()
+    return "x" if nom == "twitter" else nom
+
+
+#: Lien que X compte sûrement 23 : domaine ASCII, extension courante, chemin sans ponctuation finale.
+_LIEN_SUR = re.compile(r"(?<![\w@.-])(?:https?://)?(?:[a-z0-9-]+\.)+"
+                       r"(?:com|org|net|fr|io|be|ch|ca|eu|de|uk|co|me|tv|app|dev|info)(?![\w-])"
+                       r"(?:[/?#](?:[a-z0-9\-._~/?#=&%+:,;@]*[a-z0-9/_#=-])?)?", re.IGNORECASE)
+#: Ce qui pourrait être un lien : compté au plus haut, sa longueur ou 23.
+_LIEN_DOUTEUX = re.compile(r"\S*(?:https?://|[^\W\d_]\.[^\W\d_]{2})\S*", re.IGNORECASE)
+
+
+def _poids_x(texte: str) -> int:
+    """Latin et ponctuation comptent 1, le reste 2."""
+    return sum(1 if c <= "\u10ff" or "\u2000" <= c <= "\u200d" or "\u2010" <= c <= "\u201f"
+               or "\u2032" <= c <= "\u2037" else 2 for c in texte)
+
+
 def _longueur(texte: str, reseau: Optional[str]) -> int:
-    """Longueur de ``texte`` comme ``reseau`` la compte, jamais sous-estimée."""
+    """Longueur de ``texte`` comme ``reseau`` la compte ; en cas de doute, au plus haut."""
     texte = unicodedata.normalize("NFC", texte)
     if reseau == "bluesky":  # graphèmes : au plus autant que de points de code ; un lien compte en entier
         return len(texte)
-    if reseau == "x":  # un lien compte 23 (un domaine seul, au moins 23) ; hors latin et ponctuation, 2
-        lien = re.compile(r"(?:https?://\S+|(?<![\w@.-])(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?:/\S*)?)")
-        liens = sum(23 if "/" in m else max(23, len(m)) for m in lien.findall(texte))
-        return liens + sum(1 if c <= "\u10ff" or "\u2000" <= c <= "\u200d" or "\u2010" <= c <= "\u201f"
-                           or "\u2032" <= c <= "\u2037" else 2 for c in lien.sub("", texte))
+    if reseau == "x":
+        total, fin = 0, 0
+        for lien in [*_LIEN_SUR.finditer(texte), None]:
+            reste = texte[fin:lien.start() if lien else len(texte)]
+            douteux = _LIEN_DOUTEUX.findall(reste)
+            total += _poids_x(reste) + sum(max(0, 23 - _poids_x(d)) for d in douteux)
+            if lien:
+                total, fin = total + 23, lien.end()
+        return total
     return len(texte.encode("utf-16-le")) // 2  # un emoji en vaut deux
 
 
@@ -831,6 +858,10 @@ class Atelier:
             montage["voix_off"] = {**{k: voix_off[k] for k in ("debut_ms", "duree_ms", "volume_origine_db")},
                                    "fichier": f"{self.workspace_id}/voix/{voix_off['fichier']}",
                                    "attribution": synthese.ATTRIBUTION}
+            if "sous_titres" in voix_off:
+                montage["voix_off"]["sous_titres"] = [
+                    {"in_ms": voix_off["debut_ms"] + c["in_ms"], "out_ms": voix_off["debut_ms"] + c["out_ms"],
+                     "texte": c["text"]} for c in voix_off["sous_titres"]]
         return {"production_id": production_id, "version": entite["version"], "etape": production["stage"],
                 "datation": datation, **montage,
                 "parole_non_transcrite": parole.entendues(zones, montage["plans"])}
@@ -1011,6 +1042,13 @@ class Atelier:
                     self._acces()
                     self._exiger("media.register")
                     os.replace(copie, sortie)
+            # Le texte écrit : celui des sous-titres de la voix.
+            ecrit = sortie.with_suffix(".txt")
+            if not ecrit.is_file():
+                with self._provisoire(sortie.parent, ".txt") as copie:
+                    creer_prive(copie)
+                    copie.write_text(texte, "utf-8")
+                    os.replace(copie, ecrit)
         return {"chemin": str(sortie), "duree_ms": _duree_son_ms(sortie), "sha256": _sha256(sortie),
                 "attribution": synthese.ATTRIBUTION}
 
@@ -1021,14 +1059,43 @@ class Atelier:
             raise IntegrityError("voix off absente ou modifiée")
         return chemin
 
+    def _sous_titres_voix(self, wav: Path, duree_ms: int) -> tuple[list[dict[str, Any]], int]:
+        """Texte écrit de la voix ``wav``, daté par transcription ; et le nombre de mots répartis.
+
+        La transcription est gardée à côté de la voix : un rejeu donne les mêmes dates.
+        """
+        ecrit, dates_gardees = wav.with_suffix(".txt"), wav.with_suffix(".mots.json")
+        if not ecrit.is_file():
+            raise InvalidRequest("texte de cette voix absent : rappeler creer_voix_off avec le même texte, "
+                                 "puis reposer la voix")
+        ecrits = sous_titres_voix.mots_ecrits(ecrit.read_text("utf-8"))
+        if any(map(sous_titres_voix.caractere_refuse, ecrits)):
+            raise InvalidRequest("le texte de la voix contient un caractère invisible (marque de direction ou "
+                                 "de contrôle) : le retirer, rappeler creer_voix_off, puis reposer la voix")
+        with self._verrou_lourd():
+            self._acces()
+            if not dates_gardees.is_file():
+                with tempfile.TemporaryDirectory(dir=self.racine, prefix="travail-") as travail:
+                    mots = self.moteur.transcrire(wav, Path(travail), source_id="voix")
+                if not mots or not ecrits:
+                    raise ContentFactoryError("aucune parole reconnue dans la voix off : sous-titres impossibles")
+                sous_titres_voix.dater(ecrits, mots, duree_ms)  # une reconnaissance trop faible n'est pas gardée
+                with self._provisoire(wav.parent, ".json") as copie:
+                    creer_prive(copie)
+                    copie.write_text(json.dumps([{k: m[k] for k in ("texte", "debut_ms", "fin_ms")}
+                                                 for m in mots], ensure_ascii=False), "utf-8")
+                    os.replace(copie, dates_gardees)
+        dates, repartis = sous_titres_voix.dater(ecrits, json.loads(dates_gardees.read_text("utf-8")), duree_ms)
+        return sous_titres_voix.sous_titres(ecrits, dates, duree_ms), repartis
+
     @_erreurs_claires
     def poser_voix_off(self, production_id: str, fichier: str, version_attendue: int, *, debut_ms: int = 0,
                        volume_origine_db: float = VOLUME_SOUS_LA_VOIX_DB, message: Optional[str] = None,
-                       cle: Optional[str] = None) -> dict[str, Any]:
+                       sous_titres: bool = False, cle: Optional[str] = None) -> dict[str, Any]:
         """Nouvelle version : la voix off ``fichier`` commence à ``debut_ms`` du montage.
 
         Le montage porte une seule voix off : la poser à nouveau la remplace. ``volume_origine_db`` :
-        gain du son du montage pendant la voix.
+        gain du son du montage pendant la voix. ``sous_titres`` : graver le texte écrit de la voix.
         """
         self._production(production_id)
         self._exiger("edit.version.commit", production_id=production_id)
@@ -1037,6 +1104,8 @@ class Atelier:
             raise InvalidRequest("debut_ms : 0 ou plus")
         if type(volume_origine_db) not in (int, float) or not GAIN_MIN_DB <= volume_origine_db <= 0:
             raise InvalidRequest(f"volume_origine_db : de {GAIN_MIN_DB} à 0")
+        if type(sous_titres) is not bool:
+            raise InvalidRequest("sous_titres : true ou false")
         trouve = _VOIX.fullmatch(fichier) if isinstance(fichier, str) else None
         # Même message pour une voix absente et pour celle d'un autre espace.
         if not trouve or trouve[1] not in (None, self.workspace_id):
@@ -1047,6 +1116,9 @@ class Atelier:
         voix_off = {"fichier": trouve[2], "sha256": _sha256(chemin), "debut_ms": debut_ms,
                     "duree_ms": _duree_son_ms(chemin), "volume_origine_db": float(volume_origine_db)}
         message = _message(f"Voix off posée à {debut_ms} ms" if message is None else message)
+        repartis = 0
+        if sous_titres:
+            voix_off["sous_titres"], repartis = self._sous_titres_voix(chemin, voix_off["duree_ms"])
 
         def poser() -> dict[str, Any]:
             courante = self._attendre(production_id, version_attendue)
@@ -1056,16 +1128,23 @@ class Atelier:
             assert_valid_edit_document(document)
             resume = [f"Voix off posée à {debut_ms} ms ({voix_off['duree_ms']} ms), son du montage à "
                       f"{volume_origine_db:g} dB pendant la voix.", *_alerte_voix(document)]
-            return {**self._deposer(production_id, document, message, resume),
-                    "attribution": synthese.ATTRIBUTION}
+            rendu = {**self._deposer(production_id, document, message, resume),
+                     "attribution": synthese.ATTRIBUTION}
+            if sous_titres:
+                rendu["sous_titres_voix"] = {"nombre": len(voix_off["sous_titres"]), "mots_repartis": repartis}
+            return rendu
 
-        demande = ["poser_voix_off", production_id, voix_off, message, version_attendue]
-        if cle is None:
-            # Relance après une réponse perdue : la même pose rend le même résultat. Le message n'en fait
-            # pas partie.
-            demande = ["poser_voix_off", production_id, voix_off, version_attendue]
-            cle = "voix_off:" + self._empreinte(demande)
-        return self._une_fois(cle, demande, poser)
+        if cle is not None:
+            return self._une_fois(cle, ["poser_voix_off", production_id, voix_off, message, version_attendue], poser)
+        # Relance après une réponse perdue : la même pose rend le même résultat, tant que sa version est
+        # la courante. Le message n'en fait pas partie.
+        demande = ["poser_voix_off", production_id, voix_off, version_attendue]
+        cle = "voix_off:" + self._empreinte(demande)
+        with self._groupe():
+            fait = self._deja_fait(cle, demande)
+            if fait is not None and fait["version"] != self._version(production_id)["version"]:
+                self._attendre(production_id, version_attendue)  # conflit : le montage a changé depuis
+            return self._une_fois(cle, demande, poser)
 
     @_erreurs_claires
     def demander_approbation(self, production_id: str, *, cle: Optional[str] = None) -> dict[str, Any]:
@@ -1200,6 +1279,16 @@ class Atelier:
             raise InvalidRequest("publication inconnue") from None
         return publication
 
+    def _alerte_attribution(self, publication: Mapping[str, Any]) -> dict[str, str]:
+        """Brouillon sans l'attribution exigée par sa voix off (préparé avant). Son texte n'est pas modifié."""
+        document = self.bus.state.get("EditVersion", publication["edit_version_id"])["document"]
+        texte = " ".join((publication.get("caption") or "").split())
+        if not document.get("voix_off") or any(" ".join(f.split()) in texte
+                                               for f in (synthese.ATTRIBUTION, synthese.ATTRIBUTION_COURTE)):
+            return {}
+        return {"avertissement": "ce texte ne porte pas l'attribution obligatoire de la voix off : préparer une "
+                                 "nouvelle publication avant de l'envoyer"}
+
     @_erreurs_claires
     def preparer_publication(self, production_id: str, version: int, integration: str | Mapping[str, Any],
                              texte: str, date: Optional[str] = None, mode: str = "draft", *,
@@ -1216,7 +1305,8 @@ class Atelier:
         demande = ["preparer_publication", production_id, version, cible, texte, date, mode, ratio]
         fait = self._deja_fait(cle, demande)
         if fait is not None:
-            return fait
+            alerte = self._alerte_attribution(self._publication(fait["publication_id"]))
+            return {**fait, **alerte}
         self._exiger("publication.enqueue", production_id=production_id)
         _entier(version, "version")
         if not isinstance(texte, str):
@@ -1226,7 +1316,7 @@ class Atelier:
         document = self._version(production_id, version)["document"]
         legende, attribution = texte, None
         if document.get("voix_off"):
-            legende, attribution = _avec_attribution(texte, cible.get("network"))
+            legende, attribution = _avec_attribution(texte, _reseau(cible.get("network")))
         verifier_texte(legende)
         export = self._rendre(production_id, self._attendre(production_id, version)["version"], ratio)
 
@@ -1241,7 +1331,7 @@ class Atelier:
                         "etat": "draft"}
             if attribution:
                 resultat.update(attribution=attribution, texte=legende)
-                if cible.get("network") not in LIMITES_TEXTE:
+                if _reseau(cible.get("network")) not in LIMITES_TEXTE:
                     resultat["limite_non_verifiee"] = "réseau sans limite connue : longueur du texte non contrôlée"
             return resultat
 
@@ -1269,7 +1359,7 @@ class Atelier:
                 "date": publication.get("date"), "texte": publication.get("caption"),
                 "integration": publication["target"], "erreur": publication.get("error"),
                 "sans_approbation": publication.get("sans_approbation"),
-                "external_post_id": publication.get("external_post_id")}
+                "external_post_id": publication.get("external_post_id"), **self._alerte_attribution(publication)}
 
     def _export_de(self, publication: Mapping[str, Any]) -> Path:
         production_id = publication["production_id"]

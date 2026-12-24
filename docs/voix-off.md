@@ -83,6 +83,7 @@ existantes ne changent pas.
 | `fichier` | « fichier » rendu par `creer_voix_off` |
 | `debut_ms?` | instant de début dans le montage (0 par défaut) |
 | `volume_origine_db?` | gain du son du montage pendant la voix, de -60 à 0 (-12 par défaut) |
+| `sous_titres?` | graver le texte écrit de la voix (`false` par défaut) |
 | `message?` | demande d'origine |
 
 - Une seule voix off par montage : la poser à nouveau la remplace. Pour la retirer, `revenir_a`
@@ -92,7 +93,8 @@ existantes ne changent pas.
 - La durée de la vidéo ne change pas : une voix plus longue est coupée à la fin.
 - Au rendu, la voix est normalisée à la cible du montage (-14 LUFS par défaut), ajoutée au son
   déjà normalisé, puis limitée. L'image est copiée sans réencodage.
-- Les sous-titres ne portent pas le texte de la voix off.
+- Sans `sous_titres: true`, les sous-titres ne portent pas le texte de la voix off (voir
+  [Sous-titres de la voix](#sous-titres-de-la-voix)).
 - Le résultat de `creer_voix_off`, `poser_voix_off`, `exporter` et `previsualiser` donne
   `attribution` : la reprendre avec toute diffusion.
 - `preparer_publication` ajoute une attribution au texte, une seule fois, quand la version porte une
@@ -100,7 +102,9 @@ existantes ne changent pas.
   plus, il refuse et dit combien de caractères retirer : rien n'est coupé.
 - Limites dans `LIMITES_TEXTE` (`atelier.py`). Vérifiées le 24/12/2026 : X 280 (un lien compte 23,
   <https://docs.x.com/fundamentals/counting-characters>), Bluesky 300 graphèmes (un lien compte en
-  entier, lexique `app.bsky.feed.post`). Les autres ne sont pas vérifiées. Les graphèmes et les emojis
+  entier, lexique `app.bsky.feed.post`). En cas de doute sur un lien, le compte pour X est au plus
+  haut. « X » et « twitter » désignent `x`. Un brouillon préparé sans attribution n'est pas modifié :
+  son rejeu et `etat_publication` donnent un `avertissement`. Les autres ne sont pas vérifiées. Les graphèmes et les emojis
   composés sont comptés large : un refus peut venir un peu tôt. Sans `reseau` connu, la longueur n'est
   pas contrôlée et le résultat le dit.
 - `deposer_dans_postmill` n'envoie que le fichier : il n'y a pas de texte à compléter. Le résultat donne
@@ -109,10 +113,40 @@ existantes ne changent pas.
   résultat, sans deuxième version.
 - Au plus 3 voix off en cours par accès (un serveur par personne en HTTP, un processus en stdio).
 
+## Sous-titres de la voix
+
+`poser_voix_off` avec `sous_titres: true` grave le texte de la voix, avec le style des sous-titres du
+montage, en 16:9 et en 9:16.
+
+- Le texte affiché est celui donné à `creer_voix_off`, gardé à côté du son. La transcription
+  (whisper.cpp, comme pour le montage) ne sert qu'à dater les mots. Les mots qui ne correspondent pas
+  (nombres, sigles, mot mal entendu) se partagent l'intervalle entre leurs voisins reconnus, jusqu'à la
+  fin réelle de la voix pour les derniers ; s'ils font plus d'une ligne et que
+  l'intervalle est trop court, les voisins sont répartis avec. Le résultat les compte dans `sous_titres_voix.mots_repartis`.
+- Moins de 40 % des mots écrits reconnus, sur un texte de plus d'une ligne : la pose est refusée, le
+  montage ne change pas et la transcription n'est pas gardée.
+- Une marque de direction ou un caractère de contrôle dans le texte est refusé à la pose.
+- Les durées de Kokoro ne sont pas utilisées : les fichiers du modèle épinglé (`model-files-v1.0`) ne
+  sont pas annoncés avec une sortie de durées, et les mots dits pour un nombre ou un sigle ne
+  correspondent pas un à un aux mots écrits.
+- Lignes de 42 caractères au plus, coupées aux fins de phrase et aux silences de 0,6 s, sans
+  chevauchement ni dépassement de la voix.
+- Précision mesurée seulement sur le début des lignes qui suivent un silence net. Ailleurs (coupure à
+  l'intérieur d'une phrase, fins de ligne, mots répartis), elle n'est pas mesurée.
+- La transcription est gardée avec la voix : relancer la même pose rend le même résultat.
+- Tant que les sous-titres de la voix sont à l'écran (du premier au dernier), ceux de la parole sont
+  retirés : deux textes ne se superposent pas.
+- Ils sont gravés même si les sous-titres de la parole sont désactivés. Pour les retirer : reposer la
+  voix sans `sous_titres`, ou `revenir_a`. Poser une autre voix retire les anciens.
+- `debut_ms` reste fixe après une correction ; une ligne qui commencerait après la fin n'est pas gravée.
+- Une voix créée avant cette fonction n'a pas son texte : rappeler `creer_voix_off` avec le même texte.
+- Retour à une image antérieure à cette fonction : elle refuse de prévisualiser et d'exporter une
+  version qui porte des sous-titres de voix. Marche à suivre : `revenir_a` vers une version sans ces
+  sous-titres, puis `poser_voix_off` sans `sous_titres`.
+- La première pose transcrit la voix : l'outil MCP peut répondre `en_cours`, comme les autres travaux longs.
+
 ## Reste
 
 - Vidéo muette ou sans parole : `monter` avec `sans_parole: true`
   ([serveur-mcp.md](serveur-mcp.md#montage-sans-paroles)), puis `poser_voix_off`.
-- Pas de sous-titres pour la voix off : la synthèse ne donne pas l'instant des mots. Les répartir selon
-  la longueur du texte n'est pas vérifiable sans mesure.
 - Le moteur HyperFrames ignore la voix off (l'atelier rend avec MakeMyClip).

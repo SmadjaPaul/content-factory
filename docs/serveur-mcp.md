@@ -59,7 +59,7 @@ l'environnement : les déclarer dans `env`.
 | `previsualiser` | `production_id`, `version?` |
 | `lister_versions` | `production_id` |
 | `exporter` | `production_id`, `ratio`, `version?` |
-| `poser_voix_off` | `production_id`, `fichier`, `version_attendue`, `debut_ms?`, `volume_origine_db?`, `message?` ([voix-off.md](voix-off.md)) ; absent avec `--production` |
+| `poser_voix_off` | `production_id`, `fichier`, `version_attendue`, `debut_ms?`, `volume_origine_db?`, `message?`, `sous_titres?` ([voix-off.md](voix-off.md)) ; absent avec `--production` |
 | `demander_approbation` | `production_id` |
 | `deposer_dans_postmill` | `production_id`, `ratio`, `version?` ([depot-postmill.md](depot-postmill.md)) |
 | `creer_voix_off` | `texte`, `voix?`, `vitesse?` ([voix-off.md](voix-off.md)) ; absent avec `--production` |
