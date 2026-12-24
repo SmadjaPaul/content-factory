@@ -1,0 +1,75 @@
+name: E2E image HTTP
+
+# Construit l'image de l'atelier et la fait travailler (PLT-1083). Elle n'est publiée nulle part.
+on:
+  pull_request:
+    paths:
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'image/**'
+      - 'content_factory/**'
+      - 'tests/e2e-postmill-depot/**'
+      - '.github/workflows/e2e-image-http.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  MODELE_URL: https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q5_0.bin
+  MODELE_SHA256: 394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2
+  # « Paris2024 - Virginie Chénier », TVA Nouvelles, CC BY 3.0, Wikimedia Commons.
+  SOURCE_URL: https://upload.wikimedia.org/wikipedia/commons/7/7b/Paris2024_-_Virginie_Ch%C3%A9nier.webm
+  SOURCE_SHA256: f68b422a747f9a422610488c8a9a109ff122ec07acd9852e5b4e56c0e6b5377d
+
+jobs:
+  image:
+    name: image (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    # Machine GitHub : conteneurs jetables, aucun secret, aucun accès au cluster.
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: ffmpeg, extra MCP et compilation
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg >/dev/null
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet ".[mcp]"
+          "$RUNNER_TEMP/venv/bin/python" -m compileall -q content_factory tests
+      - name: Image (construction seule)
+        run: docker build -t content-factory-atelier:ci .
+      - name: Modèle et extrait
+        run: |
+          mkdir "$RUNNER_TEMP/modeles"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/modeles/ggml-large-v3-turbo-q5_0.bin" "$MODELE_URL"
+          curl -fsSL --retry 3 -A 'content-factory-e2e/1.0' -o "$RUNNER_TEMP/source.webm" "$SOURCE_URL"
+          printf '%s  %s\n' "$MODELE_SHA256" "$RUNNER_TEMP/modeles/ggml-large-v3-turbo-q5_0.bin" \
+            "$SOURCE_SHA256" "$RUNNER_TEMP/source.webm" | sha256sum -c
+      - name: Parcours HTTP
+        env:
+          CF_PYTHON: ${{ runner.temp }}/venv/bin/python
+          CF_IMAGE: content-factory-atelier:ci
+          CF_MODELES: ${{ runner.temp }}/modeles
+          CF_SOURCE: ${{ runner.temp }}/source.webm
+          CF_PARCOURS: tests/e2e-postmill-depot/parcours_http.py
+          ARCH: ${{ matrix.arch }}
+        run: |
+          if [ "$ARCH" = amd64 ]; then
+            bash tests/e2e-postmill-depot/run.sh
+          else # Postmill v2.0.0 n'existe que pour amd64 : pas de dépôt ici.
+            CF_SANS_POSTMILL=1 "$CF_PYTHON" "$CF_PARCOURS"
+          fi

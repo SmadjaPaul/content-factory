@@ -3,6 +3,7 @@
 # Aucun secret : compte et cle crees sur place, detruits a la sortie. Machine GitHub seulement
 # (Docker). Demarrage de Postmill repris du banc kube-ops tests/e2e-postmill-mcp/run.sh.
 # Attend : CF_MAKEMYCLIP_CLI, CF_WHISPER_PATH, MAKEMYCLIP_WHISPER_MODEL, CF_PYTHON, CF_SOURCE.
+# Avec CF_PARCOURS=.../parcours_http.py (image, PLT-1083) : CF_PYTHON, CF_SOURCE, CF_IMAGE, CF_MODELES.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 postmill=ghcr.io/postmill-ai/postmill-app:v2.0.0@sha256:d74a2747b00c0419a7e413c95e0fec3a46e1bbd6803b551c68a5a4d1887c1705
@@ -45,7 +46,7 @@ pmkey=$(jq -r '.plaintext // empty' "$work/key")
 [ -n "$pmkey" ] || { echo "cle refusee"; exit 1; }
 
 rc=0
-POSTMILL_URL=$pm POSTMILL_API_KEY=$pmkey CF_SITE=$site "$CF_PYTHON" tests/e2e-postmill-depot/parcours.py || rc=1
+POSTMILL_URL=$pm POSTMILL_API_KEY=$pmkey CF_SITE=$site "$CF_PYTHON" "${CF_PARCOURS:-tests/e2e-postmill-depot/parcours.py}" || rc=1
 if [ $rc -ne 0 ]; then # diagnostic seulement
   { docker logs "$net-postmill" 2>&1 | grep -iE 'warn|error|upload' | cut -c1-700 | tail -30; } || true
 fi
