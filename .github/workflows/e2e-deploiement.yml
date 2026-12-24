@@ -1,0 +1,50 @@
+name: Essai du déploiement
+
+# Joue l'atelier tel que kube-ops (dépôt public) le déploie, avec l'image privée publiée (PLT-1085).
+# Ici et non dans kube-ops : ce dépôt lit déjà son image, aucun droit n'est donné à un dépôt public.
+on:
+  workflow_dispatch:
+    inputs:
+      kube_ops_sha:
+        description: Commit de kube-ops à essayer (40 caractères)
+        required: true
+  pull_request:
+    paths:
+      - '.github/workflows/e2e-deploiement.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Commit essayé quand ce fichier change ; à la main, celui demandé.
+  KUBE_OPS_SHA: ${{ inputs.kube_ops_sha || 'e001781934191e6bd3503e23f0164c8b7aa6cf6a' }}
+
+jobs:
+  atelier:
+    name: déploiement (kube-ops)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Exiger un commit complet
+        run: '[[ "$KUBE_OPS_SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: SmadjaPaul/kube-ops
+          ref: ${{ env.KUBE_OPS_SHA }}
+          persist-credentials: false
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Jouer l'atelier (tout code non nul est un échec, NOT_TESTED compris)
+        run: |
+          echo "kube-ops $KUBE_OPS_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+          bash tests/e2e-postmill-mcp/atelier.sh
