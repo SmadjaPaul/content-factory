@@ -83,8 +83,11 @@ instantané du volume, ou arrêter le conteneur avant de copier (base SQLite en 
 - HTTP sans TLS : placer le serveur derrière une passerelle TLS ou le limiter au cluster.
 - Les vidéos ne passent pas par HTTP : les déposer dans `/donnees/depot/<personne>/`.
   Aucun outil ne télécharge un export ; il sort par `deposer_dans_postmill`.
-- Aucune page de validation dans l'image : un espace en `approbation_publication = obligatoire`
-  ne peut ni déposer ni publier. En mode `facultative` (défaut), l'agent peut déposer et mettre
-  en file, comme en local. Aucun livreur Postiz n'est lancé.
+- Mettre une publication en file est réservé à une décision humaine : par HTTP, `publier` est
+  toujours refusé à un agent. Il prépare et demande l'accord. L'image n'a ni page de validation
+  ni livreur Postiz : rien ne part d'ici. Le mode local (stdio) ne change pas.
+- Rappel : en mode `facultative` (défaut), un agent peut exporter et déposer dans Postmill sans
+  accord humain ; le dépôt ne publie rien. En mode `obligatoire`, le dépôt est refusé sans accord,
+  et aucun accord ne peut être donné depuis cette image.
 - Les fichiers de `/secrets` sont lisibles par les outils de montage (même compte).
 - Pas de limite de débit par jeton.
