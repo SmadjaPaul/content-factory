@@ -668,12 +668,20 @@ class Securite(Cas):
 
 #: Vrai serveur dans son propre processus, moteur et sonde factices.
 SERVEUR = '''
-import sys
+import os, signal, sys, time
 from pathlib import Path
 from content_factory import atelier, web
 from tests.test_atelier import FauxMoteur, sonde
 atelier.FfmpegToolchain = lambda: type("S", (), {"probe": staticmethod(sonde)})()
 web.MakeMyClip = lambda: FauxMoteur(Path(sys.argv[2]))
+if os.environ.get("TEST_SANS_GARDE"):  # pour tester la seconde ligne : la reprise au démarrage
+    web._gardee = lambda commande, lien, delai_s: commande
+if trace := os.environ.get("TEST_TUER_AVANT_LA_NOTE"):
+    def tuer(pid):  # l'agent tourne, son PID n'est pas encore noté
+        while not (Path(trace).is_file() and Path(trace).read_text().endswith("}")):
+            time.sleep(0.01)
+        os.kill(os.getpid(), signal.SIGKILL)
+    web._heure_de_demarrage = tuer
 sys.exit(web.main(["--racine", sys.argv[1], "--port", "0"]))
 '''
 
@@ -694,12 +702,12 @@ def attendre(condition, delai=20):
 class ArretBrutal(Cas):
     """Point 1 : de vrais processus tués."""
 
-    def _tuer_pendant_un_agent(self, *numeros):
+    def _tuer_pendant_un_agent(self, *numeros, **reglages):
         a = self.client()
         pid_production = self.production(a)
         self.serveur.shutdown()
         self.app.arreter()
-        env = {**os.environ, "CF_AGENT_COMMANDE": self.app.commande_agent}
+        env = {**os.environ, "CF_AGENT_COMMANDE": self.app.commande_agent, **reglages}
         serveur = subprocess.Popen([sys.executable, "-c", SERVEUR, str(self.tmp / "donnees"),
                                     str(self.tmp / "appels.txt")], env=env, cwd=env["PYTHONPATH"],
                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
@@ -737,9 +745,44 @@ class ArretBrutal(Cas):
         self.assertEqual(list(app.prive.glob("agent-*")), [])
 
     def test_sigkill(self):
-        production, demande, agent = self._tuer_pendant_un_agent(signal.SIGKILL)
+        production, demande, agent = self._tuer_pendant_un_agent(signal.SIGKILL, TEST_SANS_GARDE="1")
         self.assertTrue(vivant(agent), "l'agent survit au serveur tué : c'est le cas à traiter")
         self._verifier(production, demande, agent)
+
+    def test_sigkill_entre_le_lancement_et_la_note_du_pid(self):
+        a = self.client()
+        production = self.production(a)
+        self.serveur.shutdown()
+        self.app.arreter()
+        env = {**os.environ, "CF_AGENT_COMMANDE": self.app.commande_agent,
+               "TEST_TUER_AVANT_LA_NOTE": str(self.trace_agent)}
+        serveur = subprocess.Popen([sys.executable, "-c", SERVEUR, str(self.tmp / "donnees"),
+                                    str(self.tmp / "appels.txt")], env=env, cwd=env["PYTHONPATH"],
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        self.addCleanup(serveur.wait)
+        self.addCleanup(serveur.kill)
+        self.addCleanup(serveur.stdout.close)
+        port = int(serveur.stdout.readline().split("127.0.0.1:")[1].split("/")[0])
+        client = Client(port).connecter("alice")
+        demande = client.json("POST", f"/api/productions/{production}/demandes", {"message": "survivant"})[1]["id"]
+        self.assertEqual(serveur.wait(timeout=20), -signal.SIGKILL)
+        agent = json.loads(self.trace_agent.read_text())["pid"]
+        attendre(lambda: not vivant(agent), 5)  # avant tout redémarrage
+        with contextlib.closing(sqlite3.connect(self.tmp / "donnees" / "web" / "travaux.sqlite3")) as base:
+            self.assertEqual(base.execute("select pid from travaux where id=?", (demande,)).fetchone(), (None,))
+        self._verifier(production, demande, agent)
+
+    def test_la_garde_tue_au_delai_sans_le_serveur(self):
+        lien_lu, lien_tenu = os.pipe()
+        self.addCleanup(os.close, lien_tenu)  # « serveur » vivant mais muet
+        debut = time.monotonic()
+        garde = subprocess.Popen(web._gardee([sys.executable, "-c", "import time; time.sleep(30)"], lien_lu, 1),
+                                 pass_fds=(lien_lu,), start_new_session=True)
+        os.close(lien_lu)
+        self.addCleanup(garde.wait)
+        self.addCleanup(garde.kill)
+        self.assertEqual(garde.wait(timeout=10), -signal.SIGKILL)
+        self.assertGreaterEqual(time.monotonic() - debut, 1)
 
     def test_sigterm(self):
         production, demande, agent = self._tuer_pendant_un_agent(signal.SIGTERM)

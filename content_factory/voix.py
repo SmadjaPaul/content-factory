@@ -22,6 +22,9 @@ ATTRIBUTION = (
     "« The SIWIS French Speech Synthesis Database » (J. Yamagishi, P.-E. Honnet, P. Garner, A. Lazaridis, "
     "Université d'Édimbourg, https://doi.org/10.7488/ds/1705), CC BY 4.0 "
     "(https://creativecommons.org/licenses/by/4.0/).")
+#: Forme pour un texte de publication trop limité (X, Bluesky). Voir ``docs/voix-off.md``.
+ATTRIBUTION_COURTE = ("Voix de synthèse d'après SIWIS (Yamagishi et al.), CC BY 4.0 "
+                      "creativecommons.org/licenses/by/4.0")
 #: Fichiers attendus dans ``CF_VOIX_MODELES`` (publication ``model-files-v1.0`` de kokoro-onnx).
 FICHIERS = {
     "kokoro-v1.0.int8.onnx": "6e742170d309016e5891a994e1ce1559c702a2ccd0075e67ef7157974f6406cb",

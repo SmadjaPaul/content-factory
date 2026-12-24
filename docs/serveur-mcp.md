@@ -78,7 +78,11 @@ est gardée entière (à l'image près), sans coupe ni sous-titre. C'est le choi
 sans lui, une transcription en échec ou sans aucun mot est une erreur, jamais un montage muet.
 
 `poser_voix_off`, `previsualiser`, `exporter`, `revenir_a` et `lire_montage` fonctionnent.
-`corriger` répond qu'il n'y a aucun mot à corriger.
+`lire_montage` dit « parole non transcrite, choix de l'appelant » ; `corriger` répond qu'il n'y a
+aucun mot à corriger.
+
+Erreur de choix : un montage ne se transforme pas. Créer une nouvelle production
+(`creer_production`), y `importer` les mêmes fichiers originaux, puis `monter` sans `sans_parole`.
 
 ## Importer depuis Postmill
 

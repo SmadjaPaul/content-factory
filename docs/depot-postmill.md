@@ -29,6 +29,8 @@ que 200 ou 201 (aucune redirection suivie) ; fichier de plus de 1 Gio.
 
 ## Limites
 
+- L'envoi ne porte que le fichier. Avec une voix off, le résultat donne `attribution` : la coller dans
+  le texte de la publication dans Postmill (CC BY 4.0).
 - L'approbation est contrôlée au dépôt seulement. Une fois dans Postmill, le fichier
   peut y être publié sans repasser par l'atelier.
 - Si l'espace exige l'approbation (`approbation_publication = obligatoire`, `facultative` par

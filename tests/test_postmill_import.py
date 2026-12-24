@@ -11,6 +11,7 @@ import time
 import unittest
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
 from content_factory.errors import ContentFactoryError, InvalidRequest, PermissionDenied
 from content_factory.identity import AgentPrincipal
@@ -250,6 +251,30 @@ class Import(Cas):
 
         with mediatheque(goutte) as (client, *_r):
             self.delai_tenu(client)
+
+    def test_delai_global_sur_la_liste(self):
+        def lente(requete, corps):
+            time.sleep(0.4)  # chaque réponse tient dans le délai, pas leur somme
+            mcp({CLE_ALICE: [fichier("m-alice", "http://127.0.0.1/a.mp4")]})(requete, corps)
+
+        with serveur(lente) as (adresse, _):
+            client = Postmill(adresse, CLE_ALICE, medias=adresse, delai_s=0.6)
+            debut = time.monotonic()
+            with self.assertRaisesRegex(ContentFactoryError, "délai de la liste"):
+                client.lister_videos()
+            self.assertLess(time.monotonic() - debut, 3)
+
+    def test_delai_de_la_liste_compte_la_resolution_du_nom(self):
+        def resolution_lente(*arguments, **options):
+            time.sleep(5)
+            raise OSError("trop tard")
+
+        client = Postmill("https://postmill.invalid", CLE_ALICE, medias="https://medias.invalid", delai_s=0.5)
+        debut = time.monotonic()
+        with mock.patch("content_factory.postmill.socket.getaddrinfo", resolution_lente):
+            with self.assertRaisesRegex(ContentFactoryError, "délai de la liste"):
+                client.lister_videos()
+        self.assertLess(time.monotonic() - debut, 3)
 
     def test_delai_total_pendant_la_poignee_de_main_tls(self):
         with socket.create_server(("127.0.0.1", 0)) as ecoute:

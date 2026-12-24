@@ -22,7 +22,7 @@ from pathlib import Path
 from unittest import mock
 
 from content_factory import correction, voix
-from content_factory.atelier import Atelier, creer_espace
+from content_factory.atelier import Atelier, _longueur, creer_espace
 from content_factory.canonical import digest
 from content_factory.errors import (ConflictError, ContentFactoryError, IntegrityError, InvalidRequest,
                                     PermissionDenied)
@@ -158,6 +158,95 @@ class Poser(Cas):
             with mock.patch.object(Atelier, "_verrou_lourd", revoquer_pendant_l_attente), \
                     self.assertRaises(PermissionDenied):
                 agent.creer_voix_off("Bonjour")
+
+
+class Restes(Cas):
+    """Relance après une réponse perdue, choix « sans parole », attribution dans le texte publié."""
+
+    def setUp(self):
+        super().setUp()
+        self.production = self.monte()
+        self.voix = deposer_voix(self.tmp / "racine", self.ws)
+
+    def test_pose_relancee_meme_resultat_sans_deuxieme_version(self):
+        premiere = self.alice.poser_voix_off(self.production, self.voix, 1, debut_ms=200)
+        relancee = self.alice.poser_voix_off(self.production, self.voix, 1, debut_ms=200, message="encore")
+        self.assertEqual(premiere, relancee)
+        self.assertEqual(len(self.alice.lister_versions(self.production)), 2)
+        for reglages in ({"debut_ms": 400}, {"debut_ms": 200, "volume_origine_db": -6}):
+            with self.assertRaises(ConflictError):
+                self.alice.poser_voix_off(self.production, self.voix, 1, **reglages)
+
+    def test_sans_parole_dit_le_choix_et_la_sortie_marche(self):
+        production = self.alice.creer_production("Muette")["production_id"]
+        self.alice.importer(production, "rush.mp4")
+        self.alice.monter(production, sans_parole=True)
+        lu = self.alice.lire_montage(production)
+        self.assertEqual(lu["parole"], "non transcrite, choix de l'appelant")
+        self.assertIn("nouvelle production", lu["pour_les_mots"])
+        for refuse in (lambda: self.alice.monter(production),
+                       lambda: self.alice.corriger(production, [], "coupe", 1)):
+            with self.assertRaisesRegex(ContentFactoryError, "nouvelle production"):
+                refuse()
+        autre = self.monte()  # mêmes originaux
+        self.assertTrue(self.alice.lire_montage(autre)["mots"])
+
+    def preparer(self, texte, version=2, reseau=None):
+        cible = {"integration_id": "compte", **({"network": reseau} if reseau else {})}
+        fait = self.alice.preparer_publication(self.production, version, cible, texte)
+        return fait, self.alice.etat_publication(fait["publication_id"])["texte"]
+
+    def test_attribution_ajoutee_une_seule_fois_ou_refus(self):
+        _, texte = self.preparer("Sans voix", version=1, reseau="x")
+        self.assertEqual(texte, "Sans voix")
+        self.alice.poser_voix_off(self.production, self.voix, 1)
+        fait, texte = self.preparer("Bonjour", reseau="linkedin")
+        self.assertEqual(texte, f"Bonjour\n\n{voix.ATTRIBUTION}")
+        self.assertNotIn("limite_non_verifiee", fait)
+        _, deja = self.preparer(texte, reseau="linkedin")
+        self.assertEqual(deja.count(voix.ATTRIBUTION), 1)
+        self.assertIn("limite_non_verifiee", self.preparer("Bonjour")[0])
+        with self.assertRaisesRegex(InvalidRequest, "Rien n'est coupé"):
+            self.preparer("a" * 2950, reseau="linkedin")
+        self.alice.exporter(self.production, "16:9")
+        self.assertEqual(self.alice.export_termine(self.production, "16:9")["attribution"], voix.ATTRIBUTION)
+
+    def test_forme_courte_sur_x_et_bluesky(self):
+        courte = voix.ATTRIBUTION_COURTE
+        self.assertLess(len(courte), 100)
+        for morceau in ("Yamagishi", "SIWIS", "CC BY 4.0", "creativecommons.org/licenses/by/4.0"):
+            self.assertIn(morceau, courte)
+        self.alice.poser_voix_off(self.production, self.voix, 1)
+        for reseau, limite in (("x", 280), ("bluesky", 300)):
+            # Sur X le lien compte 23 ; sur Bluesky il compte en entier. Deux sauts de ligne en plus.
+            poids = len(courte) if reseau == "bluesky" else len(courte) - 35 + 23
+            place = limite - 2 - poids
+            fait, texte = self.preparer("a" * place, reseau=reseau)
+            self.assertEqual(texte, "a" * place + "\n\n" + courte)
+            self.assertEqual(fait["attribution"], courte)
+            self.assertEqual(self.preparer(texte, reseau=reseau)[1], texte)  # une seule fois
+            with self.assertRaisesRegex(InvalidRequest, "retirer 1 caractères"):
+                self.preparer("a" * (place + 1), reseau=reseau)
+        with self.assertRaisesRegex(InvalidRequest, "remplacer l'attribution longue par la courte"):
+            self.preparer(voix.ATTRIBUTION, reseau="bluesky")
+
+    @unittest.skipUnless(importlib.util.find_spec("mcp"), "extra mcp absent")
+    def test_depot_postmill_rend_les_deux_formes(self):
+        from content_factory import mcp_serveur
+        self.alice.poser_voix_off(self.production, self.voix, 1)
+        self.alice.exporter(self.production, "16:9")
+        postmill = mock.Mock()
+        postmill.deposer.return_value = {"fichier_id": "f", "url": "u"}
+        rendu = mcp_serveur._executer(self.alice, "deposer_dans_postmill",
+                                      {"production_id": self.production, "ratio": "16:9"}, postmill)
+        self.assertEqual((rendu["attribution"], rendu["attribution_courte"]),
+                         (voix.ATTRIBUTION, voix.ATTRIBUTION_COURTE))
+
+    def test_compte_de_x_et_bluesky(self):
+        self.assertEqual(_longueur("a https://exemple.fr/un/chemin/assez/long/pour/depasser", "x"), 2 + 23)
+        self.assertEqual(_longueur("a.fr", "x"), 23)
+        self.assertEqual(_longueur("é 漢 🎉", "x"), 1 + 1 + 2 + 1 + 2)
+        self.assertEqual(_longueur("https://exemple.fr é", "bluesky"), 20)
 
 
 class MoteurReel(MakeMyClip):
