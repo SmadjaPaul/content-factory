@@ -16,6 +16,12 @@ VOIX = ("ff_siwis",)
 TEXTE_MAX = 2000
 VITESSE_MIN, VITESSE_MAX = 0.5, 2.0
 DELAI_S = 600
+#: À reprendre avec toute diffusion de la voix (CC BY 4.0, voir ``docs/voix-off.md``).
+ATTRIBUTION = (
+    "Voix de synthèse : Kokoro-82M (hexgrad, Apache-2.0), voix ff_siwis entraînée sur la base "
+    "« The SIWIS French Speech Synthesis Database » (J. Yamagishi, P.-E. Honnet, P. Garner, A. Lazaridis, "
+    "Université d'Édimbourg, https://doi.org/10.7488/ds/1705), CC BY 4.0 "
+    "(https://creativecommons.org/licenses/by/4.0/).")
 #: Fichiers attendus dans ``CF_VOIX_MODELES`` (publication ``model-files-v1.0`` de kokoro-onnx).
 FICHIERS = {
     "kokoro-v1.0.int8.onnx": "6e742170d309016e5891a994e1ce1559c702a2ccd0075e67ef7157974f6406cb",

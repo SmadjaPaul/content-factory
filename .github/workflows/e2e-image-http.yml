@@ -61,7 +61,7 @@ jobs:
           done
           # Le SHA-256 des deux fichiers est contrôlé par content_factory.voix.
           docker run --rm --network none -v "$RUNNER_TEMP/voix:/modeles:ro" -v "$PWD/tests:/app/tests:ro" \
-            --entrypoint python3 content-factory-atelier:ci -m unittest tests.test_voix.VoixReelle -v
+            --entrypoint python3 content-factory-atelier:ci -m unittest tests.test_voix.VoixReelle tests.test_voix_montage -v
       - name: Modèle et extrait
         run: |
           mkdir "$RUNNER_TEMP/modeles"

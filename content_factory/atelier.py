@@ -28,6 +28,8 @@ from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 from . import parole, voix as synthese
 from .canonical import canonical_json, digest
 from .commands import COMMAND_SPECS
+from .correction import GAIN_MIN_DB
+from .edit import assert_valid_edit_document
 from .entities import make_entity, new_id, utcnow_iso
 from .errors import (
     ConflictError,
@@ -61,6 +63,9 @@ _PRODUCTION = re.compile(r"prod_[0-9a-f]{32}")
 _ORIGINAL = re.compile(r"[0-9a-f]{64}\.[a-z0-9]{3,4}")
 _RENDU = re.compile(r"v[0-9]+-[0-9]+x[0-9]+\.mp4")
 _PUBLICATION = re.compile(r"pub_[0-9a-f]{32}")
+_VOIX = re.compile(r"(?:(ws_[0-9a-f]{32})/voix/)?([0-9a-f]{64}\.wav)")
+#: Son du montage sous la voix off, si l'appelant ne précise rien.
+VOLUME_SOUS_LA_VOIX_DB = -12.0
 
 
 class CommandeRefusee(ContentFactoryError):
@@ -179,6 +184,25 @@ def creer_espace(racine: Path, nom: str, sujet: str, *, role: str = "owner") -> 
 def _sha256(chemin: Path) -> str:
     with chemin.open("rb") as flux:
         return hashlib.file_digest(flux, "sha256").hexdigest()
+
+
+def _duree_son_ms(chemin: Path) -> int:
+    with wave.open(str(chemin)) as son:
+        return son.getnframes() * 1000 // son.getframerate()
+
+
+def _alerte_voix(document: Mapping[str, Any]) -> list[str]:
+    """Dit quand la voix off, placée à un instant fixe, ne tient plus dans le montage."""
+    voix_off = document.get("voix_off")
+    if not voix_off:
+        return []
+    duree = document["duration_ms"]
+    if voix_off["debut_ms"] >= duree:
+        return [f"La voix off débute à {voix_off['debut_ms']} ms, après la fin du montage ({duree} ms) : "
+                "elle n'est plus entendue."]
+    if (depasse := voix_off["debut_ms"] + voix_off["duree_ms"] - duree) > 0:
+        return [f"La voix off est coupée à la fin du montage : {depasse} ms ne sont pas entendues."]
+    return []
 
 
 class Atelier:
@@ -394,6 +418,8 @@ class Atelier:
         document, resume = self.correction.appliquer(courante["document"], mots, operations)
         avant, zones = self._relire(production_id, courante["document"], mots)
         apres, _ = self._relire(production_id, document, mots)
+        if document["duration_ms"] != courante["document"]["duration_ms"]:
+            resume = [*resume, *_alerte_voix(document)]
         return document, [*resume, *parole.alertes(zones, avant, apres)], avant, apres, zones
 
     def _deposer(self, production_id: str, document: Mapping[str, Any], message: str,
@@ -692,6 +718,11 @@ class Atelier:
         montage, zones = self._relire(production_id, entite["document"],
                                       self._mots(production_id, entite["document"]))
         del montage["dates"]
+        voix_off = entite["document"].get("voix_off")
+        if voix_off:
+            montage["voix_off"] = {**{k: voix_off[k] for k in ("debut_ms", "duree_ms", "volume_origine_db")},
+                                   "fichier": f"{self.workspace_id}/voix/{voix_off['fichier']}",
+                                   "attribution": synthese.ATTRIBUTION}
         return {"production_id": production_id, "version": entite["version"], "etape": production["stage"],
                 "datation": self._datation(production_id, entite["document"]), **montage,
                 "parole_non_transcrite": parole.entendues(zones, montage["plans"])}
@@ -765,7 +796,7 @@ class Atelier:
         for reste in self.racine.glob("travail-*"):
             shutil.rmtree(reste, ignore_errors=True)
         for motif in ("ws_*/prod_*/rendus/.tmp-*", "ws_*/prod_*/transcriptions/.tmp-*",
-                      "ws_*/prod_*/originaux/.tmp-*.postmill.*"):
+                      "ws_*/prod_*/originaux/.tmp-*.postmill.*", "ws_*/voix/.tmp-*"):
             for reste in self.racine.glob(motif):
                 reste.unlink(missing_ok=True)
 
@@ -790,6 +821,8 @@ class Atelier:
         nom = f"v{entite['version']}-{ratio.replace(':', 'x')}.mp4"
         sortie = self._dossier(production_id) / "rendus" / nom
         resultat = {"chemin": str(sortie), "version": entite["version"], "ratio": ratio}
+        if entite["document"].get("voix_off"):
+            resultat["attribution"] = synthese.ATTRIBUTION
         with self._verrou_lourd():
             if sortie.is_file():
                 empreinte = _sha256(sortie)
@@ -802,6 +835,8 @@ class Atelier:
             assets = {a["id"]: a for a in self._assets(production_id)}
             medias = {s["id"]: self._original(production_id, assets[s["media_asset_id"]])
                       for s in document["sources"]}
+            if voix_off := document.get("voix_off"):
+                medias["voix_off"] = self._fichier_voix(voix_off)
             tache = self._commande("task.enqueue", production_id=production_id, kind="render")["task_id"]
             try:
                 with self._provisoire(sortie.parent, ".mp4") as copie, \
@@ -812,6 +847,8 @@ class Atelier:
                     # Le moteur a lu les originaux : rien ne doit les avoir changés entre-temps.
                     for source in document["sources"]:
                         self._original(production_id, assets[source["media_asset_id"]])
+                    if voix_off:
+                        self._fichier_voix(voix_off)
                     self._acces()  # délégation révoquée pendant le rendu : rien n'est gardé
                     os.chmod(copie, 0o600)
                     empreinte = _sha256(copie)
@@ -844,16 +881,68 @@ class Atelier:
         nom = digest([texte, voix, float(vitesse), synthese.FICHIERS]).split(":")[-1] + ".wav"
         sortie = self.racine / self.workspace_id / "voix" / nom
         with self._verrou_lourd():
+            # L'attente du verrou peut être longue : droits relus, même si le fichier existe.
+            self._acces()
+            self._exiger("media.register")
             if not sortie.is_file():
                 with self._provisoire(sortie.parent, ".wav") as copie:
                     creer_prive(copie)
                     if echec := synthese.synthetiser(texte, voix, float(vitesse), copie, fichiers):
                         raise ErreurMoteur(echec)
-                    self._acces()  # délégation révoquée pendant la synthèse : rien n'est gardé
+                    # Délégation révoquée ou droit retiré pendant la synthèse : rien n'est gardé.
+                    self._acces()
+                    self._exiger("media.register")
                     os.replace(copie, sortie)
-        with wave.open(str(sortie)) as son:
-            duree_ms = son.getnframes() * 1000 // son.getframerate()
-        return {"chemin": str(sortie), "duree_ms": duree_ms, "sha256": _sha256(sortie)}
+        return {"chemin": str(sortie), "duree_ms": _duree_son_ms(sortie), "sha256": _sha256(sortie),
+                "attribution": synthese.ATTRIBUTION}
+
+    def _fichier_voix(self, voix_off: Mapping[str, Any]) -> Path:
+        """Fichier de la voix posée, après contrôle de son empreinte."""
+        chemin = self.racine / self.workspace_id / "voix" / voix_off["fichier"]
+        if not chemin.is_file() or _sha256(chemin) != voix_off["sha256"]:
+            raise IntegrityError("voix off absente ou modifiée")
+        return chemin
+
+    @_erreurs_claires
+    def poser_voix_off(self, production_id: str, fichier: str, version_attendue: int, *, debut_ms: int = 0,
+                       volume_origine_db: float = VOLUME_SOUS_LA_VOIX_DB, message: Optional[str] = None,
+                       cle: Optional[str] = None) -> dict[str, Any]:
+        """Nouvelle version : la voix off ``fichier`` commence à ``debut_ms`` du montage.
+
+        Le montage porte une seule voix off : la poser à nouveau la remplace. ``volume_origine_db`` :
+        gain du son du montage pendant la voix.
+        """
+        self._production(production_id)
+        self._exiger("edit.version.commit", production_id=production_id)
+        _entier(version_attendue, "version_attendue")
+        if _entier(debut_ms, "debut_ms") < 0:
+            raise InvalidRequest("debut_ms : 0 ou plus")
+        if type(volume_origine_db) not in (int, float) or not GAIN_MIN_DB <= volume_origine_db <= 0:
+            raise InvalidRequest(f"volume_origine_db : de {GAIN_MIN_DB} à 0")
+        trouve = _VOIX.fullmatch(fichier) if isinstance(fichier, str) else None
+        # Même message pour une voix absente et pour celle d'un autre espace.
+        if not trouve or trouve[1] not in (None, self.workspace_id):
+            raise InvalidRequest("voix off inconnue : utiliser creer_voix_off")
+        chemin = self.racine / self.workspace_id / "voix" / trouve[2]
+        if not chemin.is_file():
+            raise InvalidRequest("voix off inconnue : utiliser creer_voix_off")
+        voix_off = {"fichier": trouve[2], "sha256": _sha256(chemin), "debut_ms": debut_ms,
+                    "duree_ms": _duree_son_ms(chemin), "volume_origine_db": float(volume_origine_db)}
+        message = _message(f"Voix off posée à {debut_ms} ms" if message is None else message)
+
+        def poser() -> dict[str, Any]:
+            courante = self._attendre(production_id, version_attendue)
+            document = {**courante["document"], "voix_off": voix_off}
+            if debut_ms >= document["duration_ms"]:
+                raise InvalidRequest(f"debut_ms après la fin du montage ({document['duration_ms']} ms)")
+            assert_valid_edit_document(document)
+            resume = [f"Voix off posée à {debut_ms} ms ({voix_off['duree_ms']} ms), son du montage à "
+                      f"{volume_origine_db:g} dB pendant la voix.", *_alerte_voix(document)]
+            return {**self._deposer(production_id, document, message, resume),
+                    "attribution": synthese.ATTRIBUTION}
+
+        demande = ["poser_voix_off", production_id, voix_off, message, version_attendue]
+        return self._une_fois(cle, demande, poser)
 
     @_erreurs_claires
     def demander_approbation(self, production_id: str, *, cle: Optional[str] = None) -> dict[str, Any]:

@@ -285,8 +285,37 @@ class MakeMyClip:
                 self._completer(ffmpeg, brut, provisoire, n, composition["fps"], son=True)
             else:
                 self._assembler(ffmpeg, travail, composition, groupes, exporter, provisoire)
+            voix_off = document.get("voix_off")
+            # Après la fin du montage (coupé depuis), la voix n'est pas entendue.
+            if voix_off and voix_off["debut_ms"] < document["duration_ms"]:
+                mixe = travail / "voix.mp4"
+                self._poser_voix(ffmpeg, provisoire, _voix_de(medias, voix_off), voix_off,
+                                 document["duration_ms"], composition["loudness"]["targetLufs"], mixe)
+                provisoire = mixe
             _publier(provisoire, sortie)
         return sortie
+
+    def _poser_voix(self, ffmpeg: str, video: Path, voix: Path, reglage: Mapping[str, Any], duree_ms: int,
+                    cible: float, destination: Path) -> None:
+        """Ajoute la voix au son du montage déjà exporté : image copiée, durée inchangée.
+
+        La voix est normalisée à la même cible que le montage ; le son du montage baisse pendant elle.
+        """
+        debut, fin = reglage["debut_ms"], reglage["debut_ms"] + reglage["duree_ms"]
+        total = round(duree_ms * _FREQUENCE_SORTIE / 1000)
+        stereo = f"aresample={_FREQUENCE_SORTIE},aformat=channel_layouts=stereo"
+        graphe = (f"[1:a:0]{stereo},loudnorm=I={cible}:TP=-1.5:LRA=11,aresample={_FREQUENCE_SORTIE},"
+                  f"adelay={debut}:all=1,apad,atrim=end_sample={total}")
+        if self._a_du_son(ffmpeg, video):
+            graphe += (f"[voix];[0:a:0]{stereo},volume={reglage['volume_origine_db']}dB:"
+                       f"enable='between(t,{debut / 1000:.3f},{fin / 1000:.3f})'[fond];"
+                       # La voix s'ajoute au son : le limiteur évite la saturation, sans remonter le niveau.
+                       "[fond][voix]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.84:level=false:latency=1,"
+                       f"atrim=end_sample={total}")
+        self._lancer([ffmpeg, "-v", "error", "-nostdin", "-y", "-i", str(video), "-i", str(voix),
+                      "-filter_complex", graphe + "[a]", "-map", "0:v:0", "-map", "[a]", "-c:v", "copy",
+                      "-c:a", "aac", "-b:a", "192k", "-ar", str(_FREQUENCE_SORTIE),
+                      "-movflags", "+faststart", str(destination)], verrou=True)
 
     def _figer(self, ffmpeg: str, travail: Path, composition: Mapping[str, Any],
                fichiers: Mapping[str, Path]) -> dict[str, Path]:
@@ -443,6 +472,17 @@ class MakeMyClip:
         return ["-af", f"{reglage}:measured_I={min(m['input_i'], 0)}:measured_TP={min(m['input_tp'], 99)}"
                        f":measured_LRA={m['input_lra']}:measured_thresh={min(m['input_thresh'], 0)}"
                        f":offset={m['target_offset']}:linear={'false' if fort else 'true'}"]
+
+
+def _voix_de(medias: Mapping[str, Path], reglage: Mapping[str, Any]) -> Path:
+    """Le fichier de la voix off, désigné par ``medias["voix_off"]``, à l'empreinte du document."""
+    chemin = Path(medias["voix_off"]) if "voix_off" in medias else None
+    if chemin is None or not chemin.is_file():
+        raise InvalidRequest("aucun fichier pour la voix off")
+    with chemin.open("rb") as flux:
+        if hashlib.file_digest(flux, "sha256").hexdigest() != reglage["sha256"]:
+            raise InvalidRequest("voix off : le fichier ne correspond pas à l'empreinte")
+    return chemin.resolve()
 
 
 def _fond(silences: Sequence[tuple[int, int]], instant_ms: int) -> Optional[tuple[int, int]]:

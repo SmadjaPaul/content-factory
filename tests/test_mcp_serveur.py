@@ -18,15 +18,17 @@ try:
 except ImportError:
     Client = None
 
-from content_factory import correction
+from content_factory import correction, voix
+from content_factory.errors import InvalidRequest
 from content_factory.identity import HumanPrincipal
 from tests.test_atelier import FUTUR, TEXTES, Cas, creer_espace, ouvrir
+from tests.test_voix_montage import deposer_voix
 
 DEPOT_CODE = Path(__file__).resolve().parents[1]
 OUTILS = {"creer_production", "lister_productions", "importer", "monter", "lire_montage", "corriger",
           "revenir_a", "previsualiser", "lister_versions", "exporter", "demander_approbation",
           "preparer_publication", "publier", "etat_publication", "deposer_dans_postmill",
-          "creer_voix_off", "lister_medias_postmill", "importer_depuis_postmill"}
+          "creer_voix_off", "poser_voix_off", "lister_medias_postmill", "importer_depuis_postmill"}
 
 
 @unittest.skipIf(Client is None, "extra « mcp » non installé")
@@ -229,6 +231,47 @@ class ServeurMcp(Cas):
         self.session(scenario)
         self.assertEqual(self.alice.bus.state.all("Approval"), [])
 
+    def test_poser_voix_off(self):
+        fichier = deposer_voix(self.tmp / "racine", self.ws)
+
+        async def scenario(appeler, client):
+            production = await self.monte(appeler)
+            pose = await self.ok(appeler, "poser_voix_off", production_id=production, fichier=fichier,
+                                 version_attendue=1, debut_ms=600)
+            self.assertEqual(pose["version"], 2)
+            self.assertIn("CC BY 4.0", pose["attribution"])
+            montage = await self.ok(appeler, "lire_montage", production_id=production)
+            self.assertEqual((montage["voix_off"]["debut_ms"], montage["voix_off"]["volume_origine_db"]), (600, -12))
+            await self.refus(appeler, "voix off inconnue", "poser_voix_off", production_id=production,
+                             fichier=f"ws_{'0' * 32}/voix/{fichier.rsplit('/', 1)[1]}", version_attendue=2)
+
+        self.session(scenario)
+
+    def test_file_de_voix_off_bornee(self):
+        serveur = mcp_serveur.Serveur(lambda: ouvrir(self.tmp, HumanPrincipal("alice"), workspace_id=self.ws),
+                                      attente_s=0.1)
+
+        async def progres(*_, **__):
+            pass
+
+        async def demander(texte):
+            return await serveur.appeler("creer_voix_off", {"texte": texte}, progres)
+
+        async def jouer():
+            for texte in ("un", "deux", "trois"):
+                self.assertEqual((await demander(texte))["etat"], "en_cours")
+            with self.assertRaisesRegex(InvalidRequest, "3 voix off déjà en cours"):
+                await demander("quatre")
+            self.assertEqual((await demander("un"))["etat"], "en_cours")  # un rappel n'est pas une demande de plus
+
+        # Le vrai verrou des travaux lourds, tenu ici, garde les trois demandes en attente.
+        with mock.patch.object(voix, "modeles", return_value=[]), \
+                mock.patch.object(voix, "synthetiser", return_value="arrêt du test"):
+            with self.alice._verrou_lourd():
+                anyio.run(jouer)
+            for travail in serveur.travaux.values():
+                travail.exception(timeout=30)
+
     def test_liste_exacte_des_outils(self):
         async def scenario(appeler, client):
             outils = {o.name: o for o in (await client.list_tools()).tools}
@@ -304,7 +347,7 @@ class ServeurMcp(Cas):
 
         async def hostile(appeler, client):
             noms = {o.name for o in (await client.list_tools()).tools}
-            self.assertEqual(noms, OUTILS - {"creer_production", "creer_voix_off"})
+            self.assertEqual(noms, OUTILS - {"creer_production", "creer_voix_off", "poser_voix_off"})
             await self.refus(appeler, "outil inconnu", "creer_production", titre="en douce")
             liste = await self.ok(appeler, "lister_productions")
             self.assertEqual([p["production_id"] for p in liste["productions"]], [mienne])

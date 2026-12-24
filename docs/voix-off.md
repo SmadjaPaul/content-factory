@@ -56,6 +56,33 @@ et `gilles` (16 kHz) non mesurées.
 
 Le naturel de la voix n'est **pas** jugé : une personne doit l'écouter.
 
+## Poser la voix sur le montage
+
+`poser_voix_off` (MCP) ajoute la voix à une **nouvelle version** du montage. Les versions
+existantes ne changent pas.
+
+| Argument | Rôle |
+| --- | --- |
+| `production_id`, `version_attendue` | montage et version lue |
+| `fichier` | « fichier » rendu par `creer_voix_off` |
+| `debut_ms?` | instant de début dans le montage (0 par défaut) |
+| `volume_origine_db?` | gain du son du montage pendant la voix, de -60 à 0 (-12 par défaut) |
+| `message?` | demande d'origine |
+
+- Une seule voix off par montage : la poser à nouveau la remplace. Pour la retirer, `revenir_a`
+  une version sans voix.
+- `debut_ms` est un instant fixe : la voix ne suit pas les mots après une correction. `corriger`
+  le dit quand la voix est coupée ou n'est plus entendue.
+- La durée de la vidéo ne change pas : une voix plus longue est coupée à la fin.
+- Au rendu, la voix est normalisée à la cible du montage (-14 LUFS par défaut), ajoutée au son
+  déjà normalisé, puis limitée. L'image est copiée sans réencodage.
+- Les sous-titres ne portent pas le texte de la voix off.
+- Le résultat de `creer_voix_off`, `poser_voix_off`, `exporter` et `previsualiser` donne
+  `attribution` : la reprendre avec toute diffusion. `deposer_dans_postmill` et
+  `preparer_publication` ne l'ajoutent pas au texte.
+- Au plus 3 voix off en cours par accès (un serveur par personne en HTTP, un processus en stdio).
+
 ## Reste
 
-Poser la voix sur le montage : le contrat de montage n'a pas de piste son ajoutée.
+- `monter` exige des paroles : une vidéo muette ou sans parole ne peut pas recevoir de voix.
+- Le moteur HyperFrames ignore la voix off (l'atelier rend avec MakeMyClip).
