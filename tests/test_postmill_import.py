@@ -4,6 +4,7 @@ NOT_TESTED : le vrai Postmill. La forme de la réponse de ``filesSearch`` est d�
 v2.0.0 (``chat/tools/files.search.tool.ts`` : ``output[].{id,name,path,type}``).
 """
 
+import fcntl
 import json
 import os
 import shutil
@@ -345,6 +346,64 @@ class Import(Cas):
 
         with mock.patch("shutil.copyfileobj", copier):
             self.alice.importer(self.production, "autre.mp4")
+        self.assertEqual(len(self.restes()), 1)
+
+    def test_demarrage_entre_l_ouverture_de_la_copie_et_son_verrou(self):
+        vrai, lances = fcntl.flock, []
+
+        def verrouiller(fichier, operation):
+            if ".tmp-" in str(getattr(fichier, "name", "")) and operation == fcntl.LOCK_EX and not lances:
+                lances.append(True)
+                self.atelier(humain("alice"))  # démarrage à cet instant précis
+            vrai(fichier, operation)
+
+        with mock.patch("fcntl.flock", verrouiller):
+            self.alice.importer(self.production, "rush.mp4")
+        self.assertEqual((lances, len(self.restes())), ([True], 1))
+
+    def test_reimport_sous_la_marge(self):
+        premier = self.alice.importer(self.production, "rush.mp4")
+        with self.disque(99):
+            self.assertEqual(self.alice.importer(self.production, "rush.mp4"), premier)
+        self.assertEqual(len(self.restes()), 1)
+
+    def test_deux_imports_simultanes_dont_un_seul_tient(self):
+        for nom in ("un.mp4", "deux.mp4"):
+            (self.tmp / "depot" / nom).write_bytes(nom.encode().ljust(4 << 20, b"."))
+        originaux = self.tmp / "racine"
+
+        def usage(chemin):
+            pris = sum(p.stat().st_size for p in originaux.glob("ws_*/prod_*/originaux/*"))
+            return shutil._ntuple_diskusage(20 << 30, 0, (105 << 20) - pris)
+
+        rendez_vous = threading.Barrier(2)
+
+        def copier(flux, destination):
+            destination.write(flux.read(2 << 20))
+            try:  # les deux copies à moitié écrites en même temps, si rien ne les retient
+                rendez_vous.wait(timeout=2)
+            except threading.BrokenBarrierError:
+                pass
+            destination.write(flux.read())
+
+        issues = []
+
+        def importer(nom):
+            atelier = self.atelier(humain("alice"))
+            try:
+                atelier.importer(self.production, nom)
+                issues.append("importé")
+            except ContentFactoryError as erreur:
+                issues.append(str(erreur).split(" sur ")[0])
+
+        with mock.patch("shutil.disk_usage", usage), mock.patch("shutil.copyfileobj", copier), \
+                mock.patch.dict(os.environ, {"CF_IMPORT_MARGE_MO": "100"}):
+            fils = [threading.Thread(target=importer, args=(nom,)) for nom in ("un.mp4", "deux.mp4")]
+            for fil in fils:
+                fil.start()
+            for fil in fils:
+                fil.join(30)
+        self.assertEqual(sorted(issues), ["importé", "place insuffisante"])
         self.assertEqual(len(self.restes()), 1)
 
     def test_marge_par_defaut_et_reglage_illisible(self):

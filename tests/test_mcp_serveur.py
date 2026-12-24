@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -337,6 +338,54 @@ class ServeurMcp(Cas):
         serveur.attente_s = 30
         with self.assertRaisesRegex(ConflictError, "version attendue 1"):
             anyio.run(demander)
+
+    def relire_apres(self, nom, arguments, changer):
+        """Lance ``nom``, le laisse finir sans le relire, ``changer`` le montage, puis rappelle."""
+        serveur = mcp_serveur.Serveur(lambda: ouvrir(self.tmp, HumanPrincipal("alice"), workspace_id=self.ws),
+                                      attente_s=0)
+
+        async def progres(*_, **__):
+            pass
+
+        async def demander():
+            return await serveur.appeler(nom, dict(arguments), progres)
+
+        parti, executer = threading.Event(), mcp_serveur._executer
+
+        def retenu(*args):
+            parti.wait(30)  # sans cela, un travail rapide finirait avant la réponse « en_cours »
+            return executer(*args)
+
+        with mock.patch.object(mcp_serveur, "_executer", retenu):
+            self.assertEqual(anyio.run(demander)["etat"], "en_cours")
+            parti.set()
+            next(iter(serveur.travaux.values())).result(timeout=30)
+            changer()
+            serveur.attente_s = 30  # la version figée reste en mémoire pendant deux fois ce délai
+            return anyio.run(demander)
+
+    def monte_en_direct(self):
+        production = self.alice.creer_production("x")["production_id"]
+        self.alice.importer(production, "rush.mp4")
+        self.alice.monter(production)
+        return production
+
+    def test_export_jamais_relu_ne_masque_pas_une_nouvelle_version(self):
+        production = self.monte_en_direct()
+        resultat = self.relire_apres(
+            "exporter", {"production_id": production, "ratio": "16:9"},
+            lambda: self.alice.corriger(production, [{"op": "activer_sous_titres", "actif": False}], "m", 1))
+        self.assertEqual(resultat["version"], 2)
+
+    def test_voix_posee_jamais_relue_n_est_pas_relancee(self):
+        production = self.monte_en_direct()
+        fichier = deposer_voix(self.tmp / "racine", self.ws)
+        with mock.patch.object(mcp_serveur.Atelier, "poser_voix_off", autospec=True,
+                               side_effect=mcp_serveur.Atelier.poser_voix_off) as poser:
+            resultat = self.relire_apres(
+                "poser_voix_off", {"production_id": production, "fichier": fichier, "version_attendue": 1},
+                lambda: None)
+        self.assertEqual((resultat["version"], poser.call_count), (2, 1))
 
     def test_liste_exacte_des_outils(self):
         async def scenario(appeler, client):

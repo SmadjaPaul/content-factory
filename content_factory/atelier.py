@@ -548,6 +548,15 @@ class Atelier:
             yield True
 
     @contextmanager
+    def _verrou_imports(self) -> Iterator[None]:
+        """Une seule copie d'import à la fois : la suivante voit la place déjà prise et est refusée avant
+        de copier. À prendre après le verrou lourd, jamais avant."""
+        creer_prive(self.racine / "verrou-imports")
+        with open(self.racine / "verrou-imports", "a") as verrou:
+            fcntl.flock(verrou, fcntl.LOCK_EX)
+            yield
+
+    @contextmanager
     def _provisoire(self, dossier: Path, suffixe: str) -> Iterator[Path]:
         """Chemin provisoire dans ``dossier`` (pour ``os.replace``), effacé s'il reste."""
         _dossier_prive(dossier)
@@ -597,9 +606,16 @@ class Atelier:
             os.close(descripteur)
             raise InvalidRequest(f"extension non prise en charge (attendues : {', '.join(sorted(EXTENSIONS))})")
         dossier = self._dossier(production_id) / "originaux"
-        with os.fdopen(descripteur, "rb") as flux:
+        with os.fdopen(descripteur, "rb") as flux, self._verrou_imports():
             taille = os.fstat(flux.fileno()).st_size
-            _verifier_place(self.racine, taille)
+            try:
+                _verifier_place(self.racine, taille)
+            except ContentFactoryError:
+                empreinte = hashlib.file_digest(flux, "sha256").hexdigest()
+                deja = self._deja_importe(production_id, empreinte)
+                if deja is None:
+                    raise
+                return self._une_fois(cle, ["importer", production_id, empreinte], lambda: deja)  # rien à copier
             with self._provisoire(dossier, ".depot" + extension) as copie:
                 creer_prive(copie)
                 with copie.open("wb") as destination:
@@ -625,12 +641,9 @@ class Atelier:
         nom = empreinte + extension
 
         def enregistrer() -> dict[str, Any]:
-            existant = next((a for a in self._assets(production_id)
-                             if a["provenance"]["sha256"] == empreinte), None)
-            if existant is not None:
-                self._original(production_id, existant)
-                return {"media_asset_id": existant["id"], "sha256": empreinte,
-                        "duree_ms": existant["media"]["duration_ms"]}
+            deja = self._deja_importe(production_id, empreinte)
+            if deja is not None:
+                return deja
             if self._versions(production_id):
                 raise InvalidRequest("le montage existe déjà : importer avant de monter")
             if self.bus.state.get("Production", production_id)["stage"] == "draft":
@@ -646,6 +659,14 @@ class Atelier:
             return {"media_asset_id": identifiant, "sha256": empreinte, "duree_ms": info.duration_ms}
 
         return self._une_fois(cle, ["importer", production_id, empreinte], enregistrer)
+
+    def _deja_importe(self, production_id: str, empreinte: str) -> Optional[dict[str, Any]]:
+        """Résultat de l'import d'une vidéo déjà enregistrée dans la production, après contrôle."""
+        existant = next((a for a in self._assets(production_id) if a["provenance"]["sha256"] == empreinte), None)
+        if existant is None:
+            return None
+        self._original(production_id, existant)
+        return {"media_asset_id": existant["id"], "sha256": empreinte, "duree_ms": existant["media"]["duration_ms"]}
 
     @_erreurs_claires
     def lister_medias_postmill(self, postmill: Any, page: int = 1) -> dict[str, Any]:
@@ -669,7 +690,8 @@ class Atelier:
             raise InvalidRequest(f"extension non prise en charge (attendues : {', '.join(sorted(EXTENSIONS))})")
         dossier = self._dossier(production_id) / "originaux"
         # « .postmill » : ces copies n'existent que sous le verrou lourd, le démarrage peut les effacer.
-        with self._verrou_lourd(), self._provisoire(dossier, ".postmill" + extension) as copie:
+        with self._verrou_lourd(), self._verrou_imports(), \
+                self._provisoire(dossier, ".postmill" + extension) as copie:
             creer_prive(copie)
             postmill.telecharger(chemin, copie, place=lambda reste: _verifier_place(dossier, reste))
             # Délégation révoquée ou réduite pendant le téléchargement : rien n'est gardé.
@@ -945,7 +967,9 @@ class Atelier:
             try:
                 with reste.open("rb") as flux:
                     fcntl.flock(flux, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    reste.unlink(missing_ok=True)
+                    # Vide : peut-être une copie ouverte qui n'a pas encore son verrou. Elle ne pèse rien.
+                    if os.fstat(flux.fileno()).st_size:
+                        reste.unlink(missing_ok=True)
             except OSError:  # copie en cours, ou déjà enregistrée
                 pass
 
