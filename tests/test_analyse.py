@@ -3,7 +3,7 @@
 La tranche 1 pose le socle : un rush déjà ingéré produit un rapport technique
 (``FfmpegToolchain.probe``) et un index de segments persistés, avec des jobs
 idempotents, rejouables après échec (reprises bornées), rattachés à l'asset
-original et cloisonnés par workspace. Aucun WhisperX ni PySceneDetect ici.
+original et cloisonnés par workspace. Aucun moteur de transcription ni PySceneDetect ici.
 """
 
 import json
@@ -24,6 +24,7 @@ from content_factory.analysis import (
 from content_factory.errors import ConflictError, InvalidRequest, NotFound, PermissionDenied
 from content_factory.media import MediaInfo
 from content_factory.models import Asset, row_to_asset
+from content_factory.retention import RetentionService
 from content_factory.schema import load_schema, validate_instance
 
 from .helpers import (
@@ -349,7 +350,7 @@ class TestIdempotence(AnalysisCase):
     def test_une_version_d_analyseur_differente_produit_une_nouvelle_analyse(self):
         asset = self.ingest()
         scenes = FakeSceneAnalyzer([SegmentDraft(0, 1_000, "scene")], version="scenes/v1")
-        parole = FakeSceneAnalyzer([SegmentDraft(0, 500, "speech")], version="whisperx/v1")
+        parole = FakeSceneAnalyzer([SegmentDraft(0, 500, "speech")], version="parole/v1")
         self.analysis.analyze(asset.id, workspace_id=WORKSPACE_A, analyzer=scenes)
         self.clock.advance(1.0)
         self.analysis.analyze(asset.id, workspace_id=WORKSPACE_A, analyzer=parole)
@@ -364,14 +365,14 @@ class TestIdempotence(AnalysisCase):
 
     def test_l_index_garde_la_derniere_analyse_de_chaque_analyseur(self):
         asset = self.ingest()
-        for analyseur in (FakeSceneAnalyzer([SegmentDraft(0, 500, "speech")], version="whisperx/v1"),
+        for analyseur in (FakeSceneAnalyzer([SegmentDraft(0, 500, "speech")], version="parole/v1"),
                           FakeSceneAnalyzer([SegmentDraft(0, 1_000)], version="scenes/v1"),
                           FakeSceneAnalyzer([SegmentDraft(0, 2_000)], version="scenes/v2"),
                           None):  # rapport technique seul, sans segment
             self.analysis.analyze(asset.id, workspace_id=WORKSPACE_A, analyzer=analyseur)
             self.clock.advance(1.0)
         # scenes/v2 remplace scenes/v1 ; ni lui ni le rapport ne masquent la parole.
-        self.assertEqual([("whisperx/v1", 500), ("scenes/v2", 2_000)], [
+        self.assertEqual([("parole/v1", 500), ("scenes/v2", 2_000)], [
             (s.analyzer_version, s.end_ms)
             for s in self.analysis.segments_for(asset.id, workspace_id=WORKSPACE_A)])
 
@@ -687,6 +688,31 @@ class TestReferenceAssetOriginal(AnalysisCase):
             self.analysis.report_for("asset-inconnu", workspace_id=WORKSPACE_A)
         with self.assertRaises(NotFound):
             self.analysis.segments_for("asset-inconnu", workspace_id=WORKSPACE_A)
+
+
+class TestPurgeDeLaParole(AnalysisCase):
+    def test_la_purge_efface_la_parole_et_garde_les_timecodes(self):
+        mots = ({"text": "Bonjour", "start_ms": 500, "end_ms": 900, "score": 0.98},)
+        asset = self.ingest()
+        self.analysis.analyze(asset.id, workspace_id=WORKSPACE_A, analyzer=FakeSceneAnalyzer([
+            SegmentDraft(500, 1_250, "speech", text="Bonjour.", speaker="SPEAKER_00", words=mots),
+            SegmentDraft(2_000, 3_000, "speech", text="Au revoir.")], version="parole/v1"))
+        self.ingestion.delete_asset(self.alice, asset.id, reason="retrait")
+        retention = RetentionService(store=self.store, objects=self.objects,
+                                     settings=self.settings, clock=self.clock)
+
+        def parole():
+            return [(s["start_ms"], s["text"], s["speaker"], s["words"])
+                    for s in sorted(self.store.list("analysis_segments"),
+                                    key=lambda s: s["start_ms"])]
+
+        retention.purge_deleted_assets()  # rétention en cours : rien n'est effacé
+        self.assertEqual("Bonjour.", parole()[0][1])
+        self.clock.advance(self.settings.deleted_asset_retention_days * 86400 + 1)
+        retention.purge_deleted_assets()
+        self.assertEqual([(500, None, None, []), (2_000, None, None, [])], parole())
+        for segment in self.store.list("analysis_segments"):
+            self.assertEqual([], conforme("Segment", segment))
 
 
 class TestIsolationWorkspaces(AnalysisCase):

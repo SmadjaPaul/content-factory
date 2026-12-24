@@ -1,6 +1,6 @@
 # content-factory — point d'entrée agent
 
-Spécifications et, plus tard, code de Content Factory : production de vidéo sociale (ingestion de rushes, transcription WhisperX, agent éditorial, montage, revue humaine, publication via Postiz, API et OIDC). Ce dépôt ne contient ni déploiement ni manifest Kubernetes : ils vivent dans kube-ops.
+Spécifications et, plus tard, code de Content Factory : production de vidéo sociale (ingestion de rushes, transcription whisper.cpp, agent éditorial, montage, revue humaine, publication via Postiz, API et OIDC). Ce dépôt ne contient ni déploiement ni manifest Kubernetes : ils vivent dans kube-ops.
 
 Domaine : aucun adapté dans `taxonomy.yaml` (pas de domaine « contenu ») ; produit servi : `professionnel` (le plus proche). Projet Linear : « Content Factory ».
 
