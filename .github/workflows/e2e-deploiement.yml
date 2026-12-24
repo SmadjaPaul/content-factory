@@ -38,7 +38,17 @@ jobs:
         with:
           repository: SmadjaPaul/kube-ops
           ref: ${{ env.KUBE_OPS_SHA }}
+          fetch-depth: 0
           persist-credentials: false
+      # Un commit de fork se récupère aussi par son SHA : l'écarter avant toute connexion au registre.
+      - name: Refuser un commit absent des branches de kube-ops
+        run: |
+          test "$(git rev-parse HEAD)" = "$KUBE_OPS_SHA"
+          branches=$(git for-each-ref --contains "$KUBE_OPS_SHA" --format='%(refname:short)' refs/remotes/origin)
+          if [ -z "$branches" ]; then
+            echo "::error::$KUBE_OPS_SHA n'est sur aucune branche de kube-ops"
+            exit 1
+          fi
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
