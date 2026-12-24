@@ -58,7 +58,7 @@ async function demarrer() {
   courante = fiche = null;
   avant = {};
   clearTimeout(minuterie);
-  for (const id of ["liste", "lecteur", "video-gauche", "video-droite", "demandes", "exports", "travaux"]) $(id).replaceChildren();
+  for (const id of ["liste", "lecteur", "video-gauche", "video-droite", "attente", "demandes", "exports", "travaux"]) $(id).replaceChildren();
   $("fiche").hidden = true;
   $("rien").hidden = false;
   $("envoi").reset();
@@ -112,7 +112,7 @@ function ouvrir(id) {
   fiche = null;
   avant = {};
   signaler("");
-  for (const x of ["lecteur", "video-gauche", "video-droite"]) $(x).replaceChildren();
+  for (const x of ["lecteur", "video-gauche", "video-droite", "attente"]) $(x).replaceChildren();
   for (const x of ["version", "gauche", "droite"]) $(x).replaceChildren();
   $("envoi").reset();
   $("demande").reset();
@@ -170,10 +170,46 @@ function videos() {
   si("resume", v, () => $("resume").replaceChildren(
     ...[v.auteur === "agent" && v.message && `Demande : ${v.message}`, ...v.resume].filter(Boolean).map((t) => el("li", t))));
   const derniere = fiche.versions[fiche.versions.length - 1];
-  $("valider").disabled = v !== derniere || fiche.production.etape === "approved";
+  $("valider").disabled = v !== derniere || (fiche.production.etape === "approved" && v.approuvee);
   $("valider").textContent = v.approuvee ? "Version validée" : "Valider cette version";
   $("revenir").disabled = v === derniere;
   $("pourquoi").hidden = v !== derniere || fiche.versions.length < 2;
+}
+
+const MODES = { draft: "Brouillon", schedule: "Programmée", now: "Immédiate" };
+
+function publication(p) {
+  const id = courante;
+  const { integration_id, network, ...reglages } = p.integration;
+  const li = el("li");
+  li.append(el("p", `Format : ${p.ratio || "inconnu"} · version ${p.version}`));
+  li.append(el("p", `Compte : ${integration_id}${network ? " (" + network + ")" : ""}`));
+  if (Object.keys(reglages).length) li.append(el("p", "Réglages : " + JSON.stringify(reglages)));
+  li.append(el("p", `Mode : ${MODES[p.mode] || p.mode} · date : ${p.date || "aucune"}`));
+  li.append(el("p", p.texte, { class: "texte" }));
+  li.append(el("video", null, { controls: "", preload: "metadata", playsinline: "",
+    class: p.ratio === "9:16" ? "vertical" : "horizontal",
+    src: `/api/productions/${id}/publications/${p.publication_id}/video`, "aria-label": "Vidéo de cette publication" }));
+  if (p.refus) li.append(el("p", `Refusée : ${p.refus.motif || "sans motif"}`, { class: "raison" }));
+  const motif = el("textarea", null, { rows: "2", maxlength: "2000" });
+  const etiquette = el("label", "Motif du refus ");
+  etiquette.append(motif);
+  const oui = el("button", "Approuver", { type: "button" });
+  const non = el("button", "Refuser", { type: "button", class: "discret" });
+  const decider = (b, decision) => agir(b, () => api(`productions/${id}/publications/${p.publication_id}/decision`,
+    { decision, empreinte: p.empreinte, refus_vu: p.refus && p.refus.id, motif: motif.value }));
+  oui.onclick = () => {
+    if (confirm(`Approuver cette publication ? Cet accord valide aussi la version ${p.version}.`)) decider(oui, "approuver");
+  };
+  non.onclick = () => {
+    if (!motif.value.trim()) { signaler("Écrivez le motif du refus."); return; }
+    if (confirm(`Refuser ? Plus aucun export de la version ${p.version} n'est déposé avant un nouvel accord sur la version, et ce contenu reste bloqué tant que vous ne l'approuvez pas.`)) decider(non, "refuser");
+  };
+  const gestes = el("div", null, { class: "rangee" });
+  gestes.append(oui);
+  if (!p.refus) { gestes.append(non); li.append(etiquette); }
+  li.append(gestes);
+  return li;
 }
 
 function afficher() {
@@ -197,7 +233,7 @@ function afficher() {
   $("rush-etat").textContent = monte ? "Fait : rush reçu et monté. Pour un autre rush, créez une nouvelle vidéo."
     : production.etape === "draft" ? "Aucun rush pour le moment." : "Rush reçu. Vous pouvez lancer le montage.";
   $("monter").disabled = production.etape === "draft" || enCours.some((t) => t.sorte === "montage");
-  for (const id of ["video", "correction", "comparer", "export"]) $(id).hidden = !monte;
+  for (const id of ["video", "publications", "correction", "comparer", "export"]) $(id).hidden = !monte;
   if (!monte) return;
 
   si("versions", versions.map((v) => [v.version, v.approuvee]), () => {
@@ -212,6 +248,9 @@ function afficher() {
   $("une-seule").hidden = versions.length > 1;
   $("deux").hidden = versions.length < 2;
   videos();
+
+  $("publications").hidden = fiche.publications.length === 0;
+  si("attente", [courante, fiche.publications], () => $("attente").replaceChildren(...fiche.publications.map(publication)));
 
   const demandes = travaux.filter((t) => t.sorte === "correction").reverse();
   $("sans-demande").hidden = demandes.length > 0;

@@ -330,10 +330,14 @@ class Isolement(Cas):
             demande = self.demander(c, pid, "rien")["id"]
             export = c.json("POST", f"/api/productions/{pid}/versions/1/exports", {"ratio": "9:16"})[1]["id"]
             self.travailler()
-            objets[u] = {"prod": pid, "dem": demande, "exp": export, "brut": self.creer(c, "brouillon")}
+            atelier = self.app.atelier(u)
+            publication = atelier.preparer_publication(pid, 1, "yt-1", "Texte", ratio="9:16")["publication_id"]
+            atelier.fermer()
+            objets[u] = {"prod": pid, "dem": demande, "exp": export, "brut": self.creer(c, "brouillon"),
+                         "pub": publication}
 
         def appels(o):
-            p, d, e, b = o["prod"], o["dem"], o["exp"], o["brut"]
+            p, d, e, b, x = o["prod"], o["dem"], o["exp"], o["brut"], o["pub"]
             return [("GET", f"/api/productions/{p}", None), ("POST", f"/api/productions/{p}/rush", b"x"),
                     ("POST", f"/api/productions/{b}/rush", b"x"), ("POST", f"/api/productions/{b}/montage", {}),
                     ("POST", f"/api/productions/{p}/montage", {}),
@@ -344,7 +348,10 @@ class Isolement(Cas):
                     ("POST", f"/api/productions/{p}/versions/1/apercu", {}),
                     ("GET", f"/api/productions/{p}/versions/1/video", None),
                     ("POST", f"/api/productions/{p}/versions/1/exports", {"ratio": "16:9"}),
-                    ("GET", f"/api/exports/{e}", None), ("GET", f"/api/exports/{e}/fichier", None)]
+                    ("GET", f"/api/exports/{e}", None), ("GET", f"/api/exports/{e}/fichier", None),
+                    ("GET", f"/api/productions/{p}/publications/{x}/video", None),
+                    ("POST", f"/api/productions/{p}/publications/{x}/decision",
+                     {"decision": "approuver", "empreinte": "x"})]
 
         # La liste couvre chaque route qui désigne un objet : une route ajoutée fait échouer le test.
         for _, motif, nom in web.Gestionnaire.ROUTES:
@@ -361,7 +368,7 @@ class Isolement(Cas):
                     self.assertEqual(statut, 404, f"{voleur} -> {victime} : {methode} {chemin} {donnees}")
                     self.assertNotIn(victime.encode(), donnees)
                     essais += 1
-        self.assertEqual(essais, 6 * 15)
+        self.assertEqual(essais, 6 * 17)
         self.assertEqual(self.empreinte(), avant)
         for u, c in clients.items():
             ids = {p["production_id"] for p in c.json("GET", "/api/productions")[1]["productions"]}
@@ -374,6 +381,170 @@ class Isolement(Cas):
                                        ("POST", "/api/productions", {"titre": "x"})]:
             self.assertEqual(anonyme.requete(methode, chemin, corps)[0], 401, chemin)
         self.assertEqual(self.empreinte(), avant)
+
+
+class AccordPublication(Cas):
+    """Accord par publication depuis la page, en mode obligatoire, avec le vrai atelier."""
+
+    def setUp(self):
+        super().setUp()
+        self.a = self.client()
+        self.pid = self.production(self.a)
+        atelier = self.atelier()
+        atelier._commande("workspace.settings", approbation_publication="obligatoire")
+        self.pub = atelier.preparer_publication(self.pid, 1, {"integration_id": "yt-1", "network": "youtube"},
+                                                "Mon texte", ratio="9:16")["publication_id"]
+
+    def atelier(self):
+        atelier = self.app.atelier("alice")
+        self.addCleanup(atelier.fermer)
+        return atelier
+
+    def affichee(self):
+        publications = self.detail(self.a, self.pid)["publications"]
+        self.assertEqual([p["publication_id"] for p in publications], [self.pub])
+        return publications[0]
+
+    def decider(self, client, decision, empreinte, *, pid=None, pub=None, motif="Texte à revoir", refus_vu=None):
+        return client.json("POST", f"/api/productions/{pid or self.pid}/publications/{pub or self.pub}/decision",
+                           {"decision": decision, "empreinte": empreinte, "motif": motif, "refus_vu": refus_vu})
+
+    def video(self, client, pid=None):
+        return client.requete("GET", f"/api/productions/{pid or self.pid}/publications/{self.pub}/video")
+
+    def depot_bloque(self):
+        with self.assertRaises(ContentFactoryError):
+            self.atelier().export_termine(self.pid, "9:16")
+
+    def sans_decision(self):
+        self.assertEqual(self.atelier().bus.state.all("Approval"), [])
+        self.depot_bloque()
+
+    def test_accord_puis_depot_permis(self):
+        p = self.affichee()
+        self.assertEqual((p["ratio"], p["integration"]["integration_id"], p["texte"], p["mode"], p["date"]),
+                         ("9:16", "yt-1", "Mon texte", "draft", None))
+        # La vidéo de la publication (9:16), pas la dernière rendue par la page ou par l'atelier (16:9).
+        self.atelier().exporter(self.pid, "16:9")
+        statut, donnees, _ = self.video(self.a)
+        self.assertEqual((statut, hashlib.sha256(donnees).hexdigest()), (200, p["sha256"]))
+        self.depot_bloque()
+        self.assertEqual(self.decider(self.a, "approuver", p["empreinte"])[0], 200)
+        self.assertEqual(self.atelier().export_termine(self.pid, "9:16")["sha256"], p["sha256"])
+        self.assertEqual(self.detail(self.a, self.pid)["publications"], [])
+        self.assertEqual(self.decider(self.a, "refuser", p["empreinte"])[0], 409)
+
+    def test_refus_puis_depot_bloque(self):
+        p = self.affichee()
+        self.assertEqual(self.decider(self.a, "refuser", p["empreinte"], motif=" ")[0], 400)
+        self.assertEqual(self.decider(self.a, "refuser", p["empreinte"])[0], 200)
+        self.depot_bloque()
+        decisions = self.atelier().bus.state.all("Approval")
+        self.assertEqual([(d["decision"], d["reason"], d["publication_id"]) for d in decisions],
+                         [("rejected", "Texte à revoir", self.pub)])
+        self.assertEqual(self.affichee()["refus"]["motif"], "Texte à revoir")
+
+    def refuser(self):
+        p = self.affichee()
+        self.assertEqual(self.decider(self.a, "refuser", p["empreinte"])[0], 200)
+        return self.affichee()
+
+    def decisions(self):
+        return [d["decision"] for d in self.atelier().bus.state.all("Approval")]
+
+    def test_refus_puis_accord_sur_le_meme_contenu(self):
+        p = self.refuser()
+        # Un onglet qui n'a pas vu le refus ne le lève pas, et un refus ne se répète pas.
+        self.assertEqual(self.decider(self.a, "approuver", p["empreinte"])[0], 409)
+        self.assertEqual(self.decider(self.a, "refuser", p["empreinte"], refus_vu=p["refus"]["id"])[0], 409)
+        self.depot_bloque()
+        statut, objet = self.decider(self.a, "approuver", p["empreinte"], refus_vu=p["refus"]["id"])
+        self.assertEqual(statut, 200, objet)
+        self.assertEqual(self.atelier().export_termine(self.pid, "9:16")["sha256"], p["sha256"])
+        self.assertEqual(self.decisions(), ["rejected", "approved"])
+        self.assertEqual(self.detail(self.a, self.pid)["publications"], [])
+
+    def test_refus_sur_production_deja_approuvee_puis_sortie(self):
+        self.assertEqual(self.decider(self.a, "approuver", self.affichee()["empreinte"])[0], 200)
+        premiere = self.pub
+        self.pub = self.atelier().preparer_publication(self.pid, 1, "yt-1", "Autre texte",
+                                                       ratio="16:9")["publication_id"]
+        self.refuser()
+        self.depot_bloque()  # le refus vaut aussi pour la version
+        valider = lambda: self.a.json("POST", f"/api/productions/{self.pid}/valider", {"version": 1})
+        statut, objet = valider()
+        self.assertEqual(statut, 200, objet)
+        self.assertEqual(valider()[0], 409)
+        self.assertTrue(self.atelier().export_termine(self.pid, "9:16"))
+        with self.assertRaisesRegex(ContentFactoryError, "publication de cet export refusée"):
+            self.atelier().export_termine(self.pid, "16:9")
+        self.assertIsNotNone(self.affichee()["refus"])
+        self.assertNotEqual(premiere, self.pub)
+
+    def test_role_sans_droit_ne_leve_pas_un_refus(self):
+        self.refuser()
+        atelier = self.atelier()
+        [membre] = atelier.bus.state.find("Membership", subject="alice")
+        for role in ("editor", "publisher"):
+            atelier.bus.state.put("Membership", dict(membre, role=role))
+            p = self.affichee()  # le refus reste visible
+            statut, objet = self.decider(self.a, "approuver", p["empreinte"], refus_vu=p["refus"]["id"])
+            self.assertEqual(statut, 400, objet)
+            self.assertIn("non autorisé", objet["erreur"])
+            self.assertEqual(self.a.json("POST", f"/api/productions/{self.pid}/valider", {"version": 1})[0], 400)
+        self.assertEqual(self.decisions(), ["rejected"])
+        self.depot_bloque()
+
+    def test_role_sans_droit_refuse(self):
+        p = self.affichee()
+        atelier = self.atelier()
+        [membre] = atelier.bus.state.find("Membership", subject="alice")
+        for role in ("editor", "publisher"):
+            atelier.bus.state.put("Membership", dict(membre, role=role))
+            for decision in ("approuver", "refuser"):
+                statut, objet = self.decider(self.a, decision, p["empreinte"])
+                self.assertEqual(statut, 400, objet)
+                self.assertIn("non autorisé", objet["erreur"])
+        self.sans_decision()
+
+    def test_autre_espace_et_autre_production_refuses(self):
+        p = self.affichee()
+        autre = self.production(self.a, "Autre", contenu=b"autre video")
+        b = self.client("bruno")
+        chez_bruno = self.creer(b)
+        for client, pid, attendu in ((b, self.pid, 404), (b, chez_bruno, 400), (self.a, autre, 400)):
+            self.assertEqual(self.video(client, pid)[0], attendu)
+            for decision in ("approuver", "refuser"):
+                statut, objet = self.decider(client, decision, p["empreinte"], pid=pid)
+                self.assertEqual(statut, attendu, objet)
+                self.assertIn("introuvable" if attendu == 404 else "publication inconnue", objet["erreur"])
+        self.sans_decision()
+
+    def test_texte_change_depuis_l_affichage(self):
+        p = self.affichee()
+        state = self.atelier().bus.state
+        state.put("Publication", dict(state.get("Publication", self.pub), caption="Autre texte"))
+        statut, objet = self.decider(self.a, "approuver", p["empreinte"])
+        self.assertEqual(statut, 409, objet)
+        self.assertIn("a changé", objet["erreur"])
+        self.sans_decision()
+
+    def test_video_changee_depuis_l_affichage(self):
+        p = self.affichee()
+        Path(self.atelier().video_publication(self.pid, self.pub)).write_bytes(b"autre contenu")
+        self.assertEqual(self.video(self.a)[0], 409)
+        statut, objet = self.decider(self.a, "approuver", p["empreinte"])
+        self.assertEqual(statut, 409, objet)
+        self.assertIn("vidéo", objet["erreur"])
+        self.sans_decision()
+
+    def test_nouvelle_version_depuis_l_affichage(self):
+        p = self.affichee()
+        self.atelier().corriger(self.pid, [{"op": "supprimer_mots", "premier_mot": 0, "dernier_mot": 0}],
+                                "coupe", 1)
+        self.assertEqual(self.detail(self.a, self.pid)["publications"], [])
+        self.assertEqual(self.decider(self.a, "approuver", p["empreinte"])[0], 409)
+        self.sans_decision()
 
 
 class Securite(Cas):

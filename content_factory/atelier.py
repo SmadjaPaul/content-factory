@@ -818,7 +818,10 @@ class Atelier:
         def approuver() -> dict[str, Any]:
             courante = self._attendre(production_id, version)
             etape = self.bus.state.get("Production", production_id)["stage"]
-            if etape != "review" and not (etape == "approved" and publication_id):
+            # Déjà approuvée : un nouvel accord ne sert qu'à une publication, ou après un refus.
+            decisions = self.bus.state.find("Approval", edit_version_id=courante["id"])
+            refusee = bool(decisions) and decisions[-1]["decision"] != "approved"
+            if etape != "review" and not (etape == "approved" and (publication_id or refusee)):
                 raise InvalidRequest(f"production {etape!r} : l'approbation suit une demande d'approbation")
             decision = {"production_id": production_id, "edit_version_id": courante["id"], "decision": "approved"}
             if motif:
@@ -832,6 +835,79 @@ class Atelier:
                     "etape": "approved"}
 
         return self._une_fois(cle, ["approuver", production_id, version, publication_id, motif], approuver)
+
+    @_erreurs_claires
+    def publications_en_attente(self, production_id: str) -> list[dict[str, Any]]:
+        """Publications de la version courante sans accord sur leur contenu exact, refusées comprises.
+
+        ``refus`` : la dernière décision sur ce contenu si elle n'est pas un accord, sinon ``None``.
+        """
+        self._production(production_id)
+        versions = self._versions(production_id)
+        if not versions:
+            return []
+        courante = versions[-1]
+        dernieres = {(d.get("publication_id"), d.get("content_digest")): d
+                     for d in self.bus.state.find("Approval", edit_version_id=courante["id"])}
+        ratios = {r["sha256"]: r["ratio"] for r in self._rendus(production_id)
+                  if r.get("edit_version_id") == courante["id"]}
+        attente = []
+        for publication in self.bus.state.find("Publication", production_id=production_id):
+            empreinte = empreinte_publication(publication)
+            decision = dernieres.get((publication["id"], empreinte))
+            if (publication["edit_version_id"] == courante["id"] and publication["state"] in ("draft", "failed")
+                    and (decision is None or decision["decision"] != "approved")):
+                attente.append({"publication_id": publication["id"], "version": courante["version"],
+                                "ratio": ratios.get(publication.get("export_sha256")),
+                                "integration": publication["target"], "texte": publication.get("caption"),
+                                "date": publication.get("date"), "mode": publication.get("mode") or "draft",
+                                "sha256": publication.get("export_sha256"), "empreinte": empreinte,
+                                "refus": decision and {"id": decision["id"], "motif": decision.get("reason")}})
+        return attente
+
+    @_erreurs_claires
+    def video_publication(self, production_id: str, publication_id: str) -> Path:
+        """Le fichier dont le SHA-256 est lié à la publication, ou un refus."""
+        self._production(production_id)
+        publication = self._publication(publication_id)
+        if publication["production_id"] != production_id:
+            raise InvalidRequest("publication inconnue")
+        try:
+            chemin = self._export_de(publication)
+        except IntegrityError:
+            chemin = None
+        if chemin is None or not chemin.is_file() or _sha256(chemin) != publication["export_sha256"]:
+            raise ConflictError("la vidéo liée à cette publication a changé ou a disparu : "
+                                "préparer à nouveau la publication")
+        return chemin
+
+    @_erreurs_claires
+    def decider_publication(self, production_id: str, publication_id: str, empreinte: str, *, accord: bool,
+                            motif: Optional[str] = None, refus_vu: Optional[str] = None) -> None:
+        """Accord ou refus humain sur le contenu affiché (``empreinte``), jamais sur un autre.
+
+        ``refus_vu`` : le refus affiché. Un accord ne lève pas un refus que la personne n'a pas vu.
+        """
+        self._production(production_id)
+        if self._publication(publication_id)["production_id"] != production_id:
+            raise InvalidRequest("publication inconnue")
+        self._exiger("approval.decide", production_id=production_id)
+        with self._groupe():
+            affichee = next((p for p in self.publications_en_attente(production_id)
+                             if p["publication_id"] == publication_id), None)
+            refus = affichee and affichee["refus"]
+            if (affichee is None or affichee["empreinte"] != empreinte or (refus and refus["id"]) != refus_vu
+                    or (refus and not accord)):
+                raise ConflictError("cette publication a changé ou n'attend plus d'accord : recharger la page")
+            if not accord:
+                self._commande("approval.decide", production_id=production_id, publication_id=publication_id,
+                               edit_version_id=self._version(production_id)["id"], decision="rejected",
+                               reason=motif)
+                return
+            self.video_publication(production_id, publication_id)
+            if self.bus.state.get("Production", production_id)["stage"] == "edit":
+                self._commande("production.transition", production_id=production_id, to_stage="review")
+            self.approuver(production_id, affichee["version"], publication_id=publication_id)
 
     # -- Publication -----------------------------------------------------------
 
