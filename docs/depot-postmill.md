@@ -31,6 +31,12 @@ que 200 ou 201 (aucune redirection suivie) ; fichier de plus de 1 Gio.
 
 - L'approbation est contrôlée au dépôt seulement. Une fois dans Postmill, le fichier
   peut y être publié sans repasser par l'atelier.
+- Si l'espace exige l'approbation (`approbation_publication = obligatoire`, `facultative` par
+  défaut), le dépôt est toujours refusé en pratique : la page web approuve une version, pas
+  une publication. Il manque un bouton d'accord par publication.
+- Une version approuvée mais dépassée par une plus récente peut encore être déposée ;
+  l'envoi Postiz, lui, la refuse.
+- En mode facultatif, un export refusé puis régénéré avec un autre contenu n'hérite pas du refus.
 - Le dépôt n'est pas inscrit au journal d'audit de l'atelier.
 - Un second dépôt du même fichier dans les 24 h rend le premier enregistrement
   (`Idempotency-Key`), même si la personne l'a supprimé entre-temps dans Postmill.
