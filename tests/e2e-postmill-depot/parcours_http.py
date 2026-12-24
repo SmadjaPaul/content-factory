@@ -33,10 +33,14 @@ JETONS = {nom: secrets.token_hex(32) for nom in ("alice", "bob")}
 FUTUR = "2999-01-01T00:00:00.000Z"
 DURCI = ["--read-only", "--tmpfs", "/tmp:size=512m", "--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
 MESURES = []
+#: Limite du conteneur : 4 processeurs au plus, moins si la machine en a moins.
+PROCESSEURS = str(min(4, os.cpu_count() or 1))
 
 
 def docker(*args):
-    return subprocess.run(["docker", *args], check=True, capture_output=True, text=True).stdout.strip()
+    fait = subprocess.run(["docker", *args], capture_output=True, text=True)
+    assert fait.returncode == 0, f"docker {args[0]} : {fait.stderr.strip()[-2000:]}"
+    return fait.stdout.strip()
 
 
 def dans(*commande):
@@ -139,7 +143,7 @@ def preparer(tmp):
     (config / "acces.json").write_text(json.dumps({"acces": acces}))
     for chemin in (tmp, config, cles, *config.iterdir(), *cles.iterdir()):
         chemin.chmod(0o755 if chemin.is_dir() else 0o644)  # lisibles par le compte 10001
-    docker("run", "-d", "--name", NOM, "--network", "host", *DURCI, "--memory", "4g", "--cpus", "4",
+    docker("run", "-d", "--name", NOM, "--network", "host", *DURCI, "--memory", "4g", "--cpus", PROCESSEURS,
            "--health-interval", "2s", "-v", f"{VOLUME}:/donnees", "-v", f"{MODELES}:/modeles:ro",
            "-v", f"{config}:/config:ro", "-v", f"{cles}:/secrets:ro", "-e", "CF_HTTP_ECOUTE=127.0.0.1",
            "-e", f"CF_HTTP_HOTES=127.0.0.1:{PORT}", "-e", "CF_HTTP_ATTENTE=2", "-e", f"POSTMILL_URL={PM}", IMAGE)
@@ -226,7 +230,7 @@ def main():
         assert not secret or secret not in journal.stdout + journal.stderr, "secret dans le journal"
     taille = int(docker("image", "inspect", "-f", "{{.Size}}", IMAGE))
     print(f"arrêt propre (code {code}) ; journal sans jeton ni clé ; image {taille / 1e9:.2f} Go")
-    print("OK", *MESURES, sep="\n")
+    print(f"OK (conteneur limité à {PROCESSEURS} processeurs et 4 Gio)", *MESURES, sep="\n")
 
 
 if __name__ == "__main__":

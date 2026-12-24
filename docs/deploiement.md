@@ -62,7 +62,7 @@ Le reste du système de fichiers est en lecture seule. Le processus tourne sous 
 - `SIGTERM` : arrêt propre. Un travail en cours est abandonné ; rappeler le même outil avec les
   mêmes arguments le relance ou rend ce qui est fini.
 - Ressources : les mesures sur 45 s de rush sont affichées par le check `E2E image HTTP`
-  (conteneur limité à 4 processeurs et 4 Gio). Elles sont reportées dans la PR PLT-1083.
+  (conteneur limité à 4 Gio et à 4 processeurs au plus). Elles sont reportées dans la PR PLT-1083.
 
 ## Sauvegarde
 
