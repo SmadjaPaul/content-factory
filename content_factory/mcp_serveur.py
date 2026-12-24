@@ -32,6 +32,7 @@ from .hyperframes import RATIOS
 from .identity import AgentPrincipal
 from .media import FfmpegToolchain
 from .moteurs import ErreurMoteur, MakeMyClip
+from .postmill import Postmill
 from .publication import MODES
 from .schema import validate_instance
 
@@ -40,7 +41,10 @@ journal = logging.getLogger("content_factory.mcp")
 #: Sous le délai de 60 s que beaucoup de clients MCP appliquent à un appel d'outil.
 ATTENTE_S = 45.0
 #: Outils qui transcrivent, rendent ou copient : lancés à part, leur état se relit par le même appel.
-LONGS = frozenset({"importer", "monter", "previsualiser", "exporter", "preparer_publication"})
+LONGS = frozenset({"importer", "monter", "previsualiser", "exporter", "preparer_publication",
+                   "deposer_dans_postmill"})
+#: Travaux dont la version « courante » est figée au premier appel.
+FIGES = ("previsualiser", "exporter", "deposer_dans_postmill")
 #: ``--outils correction`` : retoucher un montage existant, rien d'autre.
 CORRECTION = ("lire_montage", "corriger", "revenir_a", "lister_versions", "previsualiser")
 SUITE = ("Travail en cours. Rappeler ce même outil avec exactement les mêmes arguments "
@@ -129,6 +133,10 @@ def _outils() -> dict[str, tuple[str, dict[str, Any]]]:
         "exporter": (
             "Rend la vidéo finale au format « ratio » (version courante par défaut). Long.",
             _objet({**production, "ratio": _RATIO}, {"version": _VERSION})),
+        "deposer_dans_postmill": (
+            "Envoie un export terminé (16:9 ou 9:16) dans la médiathèque Postmill de la personne. Ne publie "
+            "rien. L'export doit exister : appeler exporter d'abord. Long.",
+            _objet({**production, "ratio": _RATIO}, {"version": _VERSION})),
         "demander_approbation": (
             "Soumet la version courante à la relecture d'un humain. N'approuve rien.",
             _objet(production)),
@@ -154,7 +162,7 @@ def _outils() -> dict[str, tuple[str, dict[str, Any]]]:
     }
 
 
-def _executer(atelier: Atelier, nom: str, a: dict[str, Any]) -> dict[str, Any]:
+def _executer(atelier: Atelier, nom: str, a: dict[str, Any], postmill: Postmill) -> dict[str, Any]:
     # Même agent et mêmes arguments = même demande : après un redémarrage, l'atelier rend le
     # résultat déjà enregistré au lieu d'un refus ou d'un doublon. L'import et les rendus sont
     # déjà réutilisés d'après leur empreinte.
@@ -179,6 +187,11 @@ def _executer(atelier: Atelier, nom: str, a: dict[str, Any]) -> dict[str, Any]:
         # Le chemin absolu reste au serveur : la page et le client connaissent la racine.
         resultat["fichier"] = Path(resultat.pop("chemin")).relative_to(atelier.racine).as_posix()
         return resultat
+    if nom == "deposer_dans_postmill":
+        export = atelier.export_termine(a.pop("production_id"), **a)
+        nom_fichier = f"{export['titre']}-v{export['version']}-{export['ratio'].replace(':', 'x')}.mp4"
+        depot = postmill.deposer(Path(export["chemin"]), nom_fichier, export["sha256"])
+        return {**{k: export[k] for k in ("version", "ratio", "sha256")}, **depot}
     if nom == "lister_versions":
         return {"versions": atelier.lister_versions(a["production_id"])}
     if nom == "demander_approbation":
@@ -207,11 +220,12 @@ class Serveur:
 
     def __init__(self, fabrique: Callable[[], Atelier], *, attente_s: float = ATTENTE_S,
                  production: Optional[str] = None, correction_seule: bool = False,
-                 dossiers: tuple[Path, ...] = ()) -> None:
+                 dossiers: tuple[Path, ...] = (), postmill: Optional[Postmill] = None) -> None:
         """``production`` : seule production accessible. ``correction_seule`` : voir ``CORRECTION``."""
         self.fabrique, self.attente_s = fabrique, attente_s
         self.production, self.correction_seule = production, correction_seule
         self.dossiers = dossiers  # jamais cités dans une erreur
+        self.postmill = postmill or Postmill()
         #: Travaux en cours ou finis. La clé porte ce qui peut changer le résultat.
         self.travaux: dict[str, Future] = {}
         #: Rendus demandés sans « version » : demande -> (version figée au premier appel, clé du travail).
@@ -264,7 +278,7 @@ class Serveur:
                         (p["ratio"] for p in atelier.lister_productions()
                          if p["production_id"] == arguments["production_id"]), "16:9")
             demande = None
-            if nom in ("previsualiser", "exporter") and "version" not in arguments:
+            if nom in FIGES and "version" not in arguments:
                 # Sans cela, chaque nouvelle version créée pendant le rendu en relancerait un autre.
                 demande = json.dumps([nom, arguments], sort_keys=True)
                 with self._verrou_figees:
@@ -298,7 +312,7 @@ class Serveur:
 
         def faire() -> None:
             try:
-                resultat = self._avec_atelier(lambda atelier: _executer(atelier, nom, arguments))
+                resultat = self._avec_atelier(lambda atelier: _executer(atelier, nom, arguments, self.postmill))
             except BaseException as erreur:  # rendu à l'appelant, jamais perdu avec le fil
                 travail.fini = time.monotonic()
                 travail.set_exception(erreur)
@@ -314,7 +328,7 @@ class Serveur:
             self._avec_atelier, lambda atelier: self._borner(atelier, arguments))
         if nom not in LONGS:
             resultat = await anyio.to_thread.run_sync(
-                self._avec_atelier, lambda atelier: _executer(atelier, nom, arguments))
+                self._avec_atelier, lambda atelier: _executer(atelier, nom, arguments, self.postmill))
             if nom == "lister_productions" and self.production is not None:
                 resultat["productions"] = [p for p in resultat["productions"]
                                            if p["production_id"] == self.production]
@@ -334,7 +348,7 @@ class Serveur:
                 signale = anyio.current_time()
                 await progres(signale - debut, message=f"{nom} : en cours")
         if not travail.done():
-            figee = {"version": arguments["version"]} if nom in ("previsualiser", "exporter") else {}
+            figee = {"version": arguments["version"]} if nom in FIGES else {}
             return {"etat": "en_cours", "message": SUITE, **figee}
         self.travaux.pop(cle, None)
         with self._verrou_figees:
@@ -438,6 +452,9 @@ def main(argv: Optional[list[str]] = None, *, moteur: Any = None, sonde: Any = N
     # Les clés Postiz sont au seul livreur : ce processus et ses outils ne les gardent pas.
     for variable in [v for v in os.environ if v.upper().startswith("POSTIZ_")]:
         del os.environ[variable]
+    # La clé Postmill reste dans ce processus : ffmpeg, node et whisper ne l'héritent pas.
+    postmill = Postmill.depuis_env(os.environ)
+    os.environ.pop("POSTMILL_API_KEY", None)
     principal = AgentPrincipal(options.agent, scopes=PERMISSIONS_AGENT, delegation_id=options.delegation)
     moteur = moteur or MakeMyClip()
 
@@ -447,7 +464,7 @@ def main(argv: Optional[list[str]] = None, *, moteur: Any = None, sonde: Any = N
 
     serveur = construire(Serveur(fabrique, attente_s=options.attente, production=options.production,
                                  correction_seule=options.outils == "correction",
-                                 dossiers=(options.racine, options.depot)))
+                                 dossiers=(options.racine, options.depot), postmill=postmill))
 
     async def servir() -> None:
         async with stdio_server() as (lecture, ecriture):

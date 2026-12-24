@@ -22,6 +22,9 @@ FFprobe, index de segments, jobs idempotents) :
 scènes (PySceneDetect, extra optionnel `scenes`) et l'export des timecodes. PLT-999 y
 ajoute la transcription (WhisperX, extra optionnel `whisperx`) et un benchmark CPU.
 
+PLT-1075 dépose les exports terminés dans la médiathèque Postmill, sans publier :
+[Dépôt Postmill](docs/depot-postmill.md).
+
 Les schémas versionnés sont dans `content_factory/schemas/v1/`, l'implémentation dans `content_factory/`.
 
 Tests (bibliothèque standard, aucune dépendance à installer) :

@@ -1,0 +1,73 @@
+name: E2E dépôt Postmill
+
+on:
+  pull_request:
+    paths:
+      - 'content_factory/atelier.py'
+      - 'content_factory/mcp_serveur.py'
+      - 'content_factory/postmill.py'
+      - 'content_factory/moteurs/**'
+      - 'tests/e2e-postmill-depot/**'
+      - '.github/workflows/e2e-postmill-depot.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # MakeMyClip (MIT), whisper.cpp v1.9.6 (MIT) : voir docs/moteur-montage.md.
+  MAKEMYCLIP_COMMIT: c1873ff7c2737f5a90311c73d1d63085acde40b4
+  WHISPER_COMMIT: 96ec4d9823e9d0211944172da35f9f29134af990
+  MODELE_URL: https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q5_0.bin
+  MODELE_SHA256: 394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2
+  # « Paris2024 - Virginie Chénier », TVA Nouvelles, CC BY 3.0, Wikimedia Commons.
+  SOURCE_URL: https://upload.wikimedia.org/wikipedia/commons/7/7b/Paris2024_-_Virginie_Ch%C3%A9nier.webm
+  SOURCE_SHA256: f68b422a747f9a422610488c8a9a109ff122ec07acd9852e5b4e56c0e6b5377d
+
+jobs:
+  depot:
+    # Machine GitHub : conteneurs jetables, aucun secret, aucun accès au cluster.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+          package-manager-cache: false
+      - name: ffmpeg et extra MCP
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-liberation >/dev/null
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet ".[mcp]"
+      - name: MakeMyClip
+        run: |
+          git clone --quiet https://github.com/MakeMyClip/editor "$RUNNER_TEMP/makemyclip"
+          cd "$RUNNER_TEMP/makemyclip"
+          git checkout --quiet "$MAKEMYCLIP_COMMIT"
+          corepack enable
+          pnpm install --frozen-lockfile
+          pnpm build
+      - name: whisper.cpp, modèle et extrait
+        run: |
+          git clone --quiet --depth 1 --branch v1.9.6 https://github.com/ggml-org/whisper.cpp "$RUNNER_TEMP/whisper"
+          test "$(git -C "$RUNNER_TEMP/whisper" rev-parse HEAD)" = "$WHISPER_COMMIT"
+          cmake -S "$RUNNER_TEMP/whisper" -B "$RUNNER_TEMP/whisper/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF >/dev/null
+          cmake --build "$RUNNER_TEMP/whisper/build" --target whisper-cli -j "$(nproc)" >/dev/null
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/modele.bin" "$MODELE_URL"
+          curl -fsSL --retry 3 -A 'content-factory-e2e/1.0' -o "$RUNNER_TEMP/source.webm" "$SOURCE_URL"
+          printf '%s  %s\n' "$MODELE_SHA256" "$RUNNER_TEMP/modele.bin" "$SOURCE_SHA256" "$RUNNER_TEMP/source.webm" | sha256sum -c
+      - name: Parcours réel jusqu'à Postmill
+        env:
+          CF_PYTHON: ${{ runner.temp }}/venv/bin/python
+          CF_MAKEMYCLIP_CLI: ${{ runner.temp }}/makemyclip/dist/cli.js
+          CF_WHISPER_PATH: ${{ runner.temp }}/whisper/build/bin/whisper-cli
+          MAKEMYCLIP_WHISPER_MODEL: ${{ runner.temp }}/modele.bin
+          CF_SOURCE: ${{ runner.temp }}/source.webm
+        run: bash tests/e2e-postmill-depot/run.sh

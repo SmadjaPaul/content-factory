@@ -95,6 +95,7 @@ def _arret_sur_sigterm() -> Iterator[None]:
 class MakeMyClip:
     def __init__(self, environnement: Optional[Mapping[str, str]] = None, *, delai_s: float = 3600) -> None:
         self.env = dict(os.environ if environnement is None else environnement)
+        self.env.pop("POSTMILL_API_KEY", None)  # ni node, ni ffmpeg, ni whisper n'en ont besoin
         self.delai_s = delai_s
         #: Origine des dates de la dernière transcription : ``{"dates", "raison"?}``.
         self.datage: dict[str, str] = {"dates": "whisper"}
