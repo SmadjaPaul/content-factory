@@ -5,6 +5,8 @@ v2.0.0 (``chat/tools/files.search.tool.ts`` : ``output[].{id,name,path,type}``).
 """
 
 import json
+import os
+import shutil
 import socket
 import threading
 import time
@@ -275,6 +277,85 @@ class Import(Cas):
             with self.assertRaisesRegex(ContentFactoryError, "délai de la liste"):
                 client.lister_videos()
         self.assertLess(time.monotonic() - debut, 3)
+
+    @contextmanager
+    def disque(self, *libres_mo):
+        """Espace libre annoncé à chaque contrôle, le dernier répété ; marge réglée à 100 Mio."""
+        valeurs = list(libres_mo)
+
+        def usage(chemin):
+            libre = valeurs.pop(0) if len(valeurs) > 1 else valeurs[0]
+            return shutil._ntuple_diskusage(20 << 30, 0, int(libre * (1 << 20)))
+
+        with mock.patch("shutil.disk_usage", usage), mock.patch.dict(os.environ, {"CF_IMPORT_MARGE_MO": "100"}):
+            yield
+
+    def test_refuse_sans_la_marge_avant_tout_appel(self):
+        with mediatheque() as (client, _, demandes, appels, _b), self.disque(99):
+            self.refuse("place insuffisante.*99 Mio libres.*100 Mio demandés", client)
+            self.assertEqual(([], []), (demandes, appels))
+
+    def test_refuse_quand_le_fichier_annonce_entame_la_marge(self):
+        with mediatheque() as (client, _, demandes, *_r), self.disque(100.001):
+            self.refuse("place insuffisante.*marge de 100 Mio", client)  # la vidéo n'entre pas dans le reste
+            self.assertEqual(1, len(demandes))
+
+    def test_place_reverifiee_pendant_le_telechargement(self):
+        with mediatheque() as (client, *_r), self.disque(500, 500, 50):
+            self.refuse("place insuffisante.*50 Mio libres", client)
+
+    def test_import_local_refuse_sans_la_marge_et_videos_gardees(self):
+        self.alice.importer(self.production, "rush.mp4")
+        avant = self.restes()
+        (self.tmp / "depot" / "gros.mp4").write_bytes(VIDEO)
+        for libres in ((99,), (500, 50)):
+            with self.disque(*libres), self.assertRaisesRegex(ContentFactoryError, "place insuffisante"):
+                self.alice.importer(self.production, "gros.mp4")
+            self.assertEqual(self.restes(), avant)
+
+    def test_copie_locale_d_un_processus_tue_effacee_au_demarrage(self):
+        self.alice.importer(self.production, "rush.mp4")
+        garde = self.restes()
+        dossier = next((self.tmp / "racine").glob("ws_*/prod_*/originaux"))
+        noms = []
+
+        def copier(flux, destination):
+            noms.extend(p.name for p in dossier.glob(".tmp-*"))
+            raise KeyboardInterrupt
+
+        (self.tmp / "depot" / "autre.mp4").write_bytes(VIDEO)
+        with mock.patch("shutil.copyfileobj", copier), self.assertRaises(KeyboardInterrupt):
+            self.alice.importer(self.production, "autre.mp4")
+        self.assertEqual(self.restes(), garde)  # interrompu : rien de partiel
+        (dossier / noms[0]).write_bytes(b"partiel")  # processus tué : le nettoyage n'a pas couru
+        self.atelier(humain("alice"))
+        self.assertEqual(self.restes(), garde)
+
+    def test_le_demarrage_garde_une_copie_locale_en_cours(self):
+        (self.tmp / "depot" / "autre.mp4").write_bytes(VIDEO)
+        dossier = None
+        vraie = shutil.copyfileobj
+
+        def copier(flux, destination):
+            nonlocal dossier
+            dossier = next((self.tmp / "racine").glob("ws_*/prod_*/originaux"))
+            self.atelier(humain("alice"))  # démarrage pendant la copie
+            self.assertEqual(len(list(dossier.glob(".tmp-*"))), 1)
+            vraie(flux, destination)
+
+        with mock.patch("shutil.copyfileobj", copier):
+            self.alice.importer(self.production, "autre.mp4")
+        self.assertEqual(len(self.restes()), 1)
+
+    def test_marge_par_defaut_et_reglage_illisible(self):
+        with mock.patch("shutil.disk_usage", lambda c: shutil._ntuple_diskusage(20 << 30, 0, 2000 << 20)), \
+                mock.patch.dict(os.environ, {"CF_IMPORT_MARGE_MO": ""}):
+            with self.assertRaisesRegex(ContentFactoryError, "2048 Mio"):
+                self.alice.importer(self.production, "rush.mp4")
+        with mock.patch.dict(os.environ, {"CF_IMPORT_MARGE_MO": "beaucoup"}):
+            with self.assertRaisesRegex(InvalidRequest, "CF_IMPORT_MARGE_MO"):
+                self.alice.importer(self.production, "rush.mp4")
+        self.assertEqual(self.restes(), [])
 
     def test_delai_total_pendant_la_poignee_de_main_tls(self):
         with socket.create_server(("127.0.0.1", 0)) as ecoute:

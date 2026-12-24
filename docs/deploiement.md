@@ -40,6 +40,7 @@ redémarrer après un changement. La délégation, elle, est relue à chaque app
 | `POSTMILL_URL` | adresse de Postmill, en `https` (ou `http` sur l'hôte local) | vide |
 | `CF_HTTP_ATTENTE` | secondes avant de répondre « en_cours » | 5 |
 | `CF_HTTP_ECOUTE`, `CF_HTTP_PORT` | adresse et port | `0.0.0.0`, 8000 |
+| `CF_IMPORT_MARGE_MO` | Mio gardés libres sur le volume par les imports | 2048 |
 | `CF_RACINE`, `CF_HTTP_ACCES` | données, fichier d'accès | `/donnees/racine`, `/config/acces.json` |
 | `MAKEMYCLIP_WHISPER_MODEL` | modèle de transcription | `/modeles/ggml-large-v3-turbo-q5_0.bin` |
 
@@ -91,3 +92,10 @@ instantané du volume, ou arrêter le conteneur avant de copier (base SQLite en 
   et aucun accord ne peut être donné depuis cette image.
 - Les fichiers de `/secrets` sont lisibles par les outils de montage (même compte).
 - Pas de limite de débit par jeton.
+
+## Place sur le volume
+
+- Au plus 3 imports en cours par accès, `importer` et `importer_depuis_postmill` ensemble.
+- Un import est refusé si la vidéo laisse moins de `CF_IMPORT_MARGE_MO` libres ; la place est revérifiée
+  pendant la copie. Le refus ne laisse aucun fichier partiel. Aucune vidéo existante n'est supprimée.
+- La marge ne borne pas les autres écritures (voix, rendus, envoi par la page locale).
