@@ -305,7 +305,7 @@ class Postmill:
             raise coupure
 
     def deposer(self, fichier: Path, nom: str, sha256: str) -> dict[str, str]:
-        """Envoie le MP4 ``fichier`` (empreinte ``sha256``) ; rend ``fichier_id`` et ``url``.
+        """Envoie le MP4 (ou le PNG) ``fichier`` (empreinte ``sha256``) ; rend ``fichier_id`` et ``url``.
 
         Aucune redirection n'est suivie : la clé ne part que vers l'adresse configurée.
         """
@@ -323,7 +323,7 @@ class Postmill:
             flux.seek(0)
             limite = uuid.uuid4().hex
             avant = (f"--{limite}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{nom}\"\r\n"
-                     "Content-Type: video/mp4\r\n\r\n").encode()
+                     f"Content-Type: {'image/png' if fichier.suffix == '.png' else 'video/mp4'}\r\n\r\n").encode()
             apres = f"\r\n--{limite}--\r\n".encode()
             try:
                 connexion.putrequest("POST", chemin)

@@ -35,6 +35,7 @@ from .moteurs import ErreurMoteur, MakeMyClip
 from .postmill import Postmill
 from .publication import MODES
 from .schema import validate_instance
+from . import visuels
 
 journal = logging.getLogger("content_factory.mcp")
 
@@ -44,7 +45,8 @@ ATTENTE_S = 45.0
 VOIX_EN_COURS_MAX = 3
 #: Outils qui transcrivent, rendent ou copient : lancés à part, leur état se relit par le même appel.
 LONGS = frozenset({"importer", "importer_depuis_postmill", "monter", "previsualiser", "exporter", "preparer_publication",
-                   "deposer_dans_postmill", "creer_voix_off"})
+                   "deposer_dans_postmill", "creer_voix_off",
+                   "creer_visuel", "deposer_visuel"})
 #: Travaux dont la version « courante » est figée au premier appel.
 FIGES = ("previsualiser", "exporter", "deposer_dans_postmill")
 #: ``--outils correction`` : retoucher un montage existant, rien d'autre.
@@ -170,6 +172,18 @@ def _outils() -> dict[str, tuple[str, dict[str, Any]]]:
                                           "description": "son de la vidéo pendant la voix, en dB (défaut "
                                                          f"{VOLUME_SOUS_LA_VOIX_DB:g})"},
                     "message": _borne(2000, "la demande d'origine, telle qu'écrite")})),
+        "creer_visuel": (
+            "Crée une image fixe PNG (titre et texte, charte de l'atelier) dans l'espace. 1:1 par défaut, "
+            "4:5 ou 9:16. « photo » : nom d'une image PNG ou JPEG du dossier de dépôt autorisé. Un texte "
+            "trop long est réduit, puis refusé : jamais coupé. Pas d'emoji. Ne dépose et ne publie rien.",
+            _objet({"titre": _borne(visuels.TITRE_MAX), "texte": _borne(visuels.TEXTE_MAX)},
+                   {"format": {"type": "string", "enum": list(visuels.FORMATS)},
+                    "signature": _borne(visuels.SIGNATURE_MAX, "nom de marque affiché au-dessus du titre"),
+                    "photo": _borne(500)})),
+        "deposer_visuel": (
+            "Envoie un visuel fait par creer_visuel (« fichier » de son résultat) dans la médiathèque "
+            "Postmill de la personne. Ne publie rien. Long.",
+            _objet({"fichier": _borne(200)})),
         "demander_approbation": (
             "Soumet la version courante à la relecture d'un humain. N'approuve rien.",
             _objet(production)),
@@ -242,6 +256,10 @@ def _executer(atelier: Atelier, nom: str, a: dict[str, Any], postmill: Postmill)
         resultat = atelier.creer_voix_off(a.pop("texte"), **a)
         resultat["fichier"] = Path(resultat.pop("chemin")).relative_to(atelier.racine).as_posix()
         return resultat
+    if nom == "creer_visuel":
+        return visuels.creer_visuel(atelier, a.pop("titre"), a.pop("texte"), **a)
+    if nom == "deposer_visuel":
+        return visuels.deposer_visuel(atelier, a["fichier"], postmill)
     if nom == "poser_voix_off":
         return atelier.poser_voix_off(a.pop("production_id"), a.pop("fichier"), a.pop("version_attendue"), **a)
     if nom == "demander_approbation":
@@ -297,6 +315,8 @@ class Serveur:
             outils.pop("creer_production", None)
             outils.pop("creer_voix_off", None)  # écrit dans l'espace, hors de la production
             outils.pop("poser_voix_off", None)  # lit un fichier de l'espace
+            outils.pop("creer_visuel", None)  # écrit dans l'espace
+            outils.pop("deposer_visuel", None)
         return outils
 
     def _borner(self, atelier: Atelier, arguments: dict[str, Any]) -> None:
@@ -406,6 +426,10 @@ class Serveur:
                     for c, t in self.travaux.items()) >= VOIX_EN_COURS_MAX:
                 raise InvalidRequest(f"{VOIX_EN_COURS_MAX} voix off déjà en cours : attendre la fin de l'une "
                                      "d'elles avant d'en demander une autre")
+            if nom == "creer_visuel" and sum(
+                    c.startswith('["creer_visuel"') and not t.done()
+                    for c, t in self.travaux.items()) >= VOIX_EN_COURS_MAX:
+                raise InvalidRequest(f"{VOIX_EN_COURS_MAX} visuels déjà en cours : attendre la fin de l'un d'eux")
             travail = self.travaux[cle] = self._lancer(nom, arguments)
         debut = signale = anyio.current_time()
         while not travail.done() and anyio.current_time() - debut < self.attente_s:
