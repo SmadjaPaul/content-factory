@@ -180,7 +180,7 @@ class ServeurHttp(Cas):
             publication = await self.patienter(appeler, "preparer_publication", production_id=production,
                                                version=1, integration_id="yt-1", texte="Démo")
             erreur, texte = await appeler("publier", publication_id=publication["publication_id"])
-            self.assertTrue(erreur and "approbation" in texte, texte)
+            self.assertTrue(erreur and "décision humaine" in texte, texte)
 
         self.client(ALICE, scenario)
         self.assertEqual(self.alice.bus.state.all("Approval"), [])
