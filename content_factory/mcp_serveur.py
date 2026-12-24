@@ -41,7 +41,7 @@ journal = logging.getLogger("content_factory.mcp")
 #: Sous le délai de 60 s que beaucoup de clients MCP appliquent à un appel d'outil.
 ATTENTE_S = 45.0
 #: Outils qui transcrivent, rendent ou copient : lancés à part, leur état se relit par le même appel.
-LONGS = frozenset({"importer", "monter", "previsualiser", "exporter", "preparer_publication",
+LONGS = frozenset({"importer", "importer_depuis_postmill", "monter", "previsualiser", "exporter", "preparer_publication",
                    "deposer_dans_postmill", "creer_voix_off"})
 #: Travaux dont la version « courante » est figée au premier appel.
 FIGES = ("previsualiser", "exporter", "deposer_dans_postmill")
@@ -99,6 +99,14 @@ def _outils() -> dict[str, tuple[str, dict[str, Any]]]:
             "Copie dans le projet une vidéo du dossier de dépôt autorisé. « chemin » est relatif à ce "
             "dossier (mp4, mov, m4v, mkv, webm). À faire avant monter.",
             _objet({**production, "chemin": _borne(500)})),
+        "lister_medias_postmill": (
+            "Liste les vidéos de la médiathèque Postmill de la personne, les plus récentes d'abord, 50 par "
+            "page. " + DONNEES,
+            _objet({}, {"page": {"type": "integer", "minimum": 1}})),
+        "importer_depuis_postmill": (
+            "Copie dans le projet une vidéo de la médiathèque Postmill de la personne, ajoutée par elle dans "
+            "Postmill. « media_id » vient de lister_medias_postmill. À faire avant monter. Long.",
+            _objet({**production, "media_id": _borne(100)})),
         "monter": (
             "Transcrit les vidéos importées et crée le premier montage (version 1) : silences coupés, "
             "sous-titres. Long (plusieurs minutes possibles).",
@@ -180,6 +188,10 @@ def _executer(atelier: Atelier, nom: str, a: dict[str, Any], postmill: Postmill)
         return {"productions": atelier.lister_productions()}
     if nom == "importer":
         return atelier.importer(a["production_id"], a["chemin"])
+    if nom == "lister_medias_postmill":
+        return atelier.lister_medias_postmill(postmill, a.get("page", 1))
+    if nom == "importer_depuis_postmill":
+        return atelier.importer_depuis_postmill(a["production_id"], a["media_id"], postmill)
     if nom == "monter":
         return atelier.monter(a.pop("production_id"), cle=cle, **a)
     if nom == "lire_montage":

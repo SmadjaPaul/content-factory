@@ -1,0 +1,352 @@
+"""Import depuis la médiathèque Postmill (PLT-1083), avec de vrais serveurs HTTP locaux.
+
+NOT_TESTED : le vrai Postmill. La forme de la réponse de ``filesSearch`` est déduite de sa source
+v2.0.0 (``chat/tools/files.search.tool.ts`` : ``output[].{id,name,path,type}``).
+"""
+
+import json
+import threading
+import time
+import unittest
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from content_factory.errors import ContentFactoryError, InvalidRequest, PermissionDenied
+from content_factory.identity import AgentPrincipal
+from content_factory.postmill import PAR_PAGE, Postmill
+from tests.test_atelier import FUTUR, Cas, creer_espace, humain, ouvrir
+# Les modules, pas les classes : importées, unittest rejouerait ici tous leurs tests.
+from tests import test_mcp_http as http_essai, test_mcp_serveur as stdio_essai
+
+CLE_ALICE, CLE_BOB = "cle-postmill-alice-essai", "cle-postmill-bob-essai"
+VIDEO = b"video de la mediatheque" * 100
+
+
+@contextmanager
+def serveur(repondre):
+    """``repondre(requete, corps)`` sur un port libre ; rend l'adresse et les requêtes reçues."""
+    recues = []
+
+    class Requete(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def servir(self):
+            corps = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            recues.append((self.command, self.path, dict(self.headers), corps))
+            repondre(self, corps)
+
+        do_GET = do_POST = servir
+
+    http = ThreadingHTTPServer(("127.0.0.1", 0), Requete)
+    fil = threading.Thread(target=http.serve_forever, daemon=True)
+    fil.start()
+    try:
+        yield f"http://127.0.0.1:{http.server_port}", recues
+    finally:
+        http.shutdown()
+        http.server_close()
+
+
+def envoyer(requete, statut, corps=b"", **entetes):
+    requete.send_response(statut)
+    entetes = {"Content-Length": str(len(corps)), **{n.replace("_", "-"): v for n, v in entetes.items()}}
+    for nom, valeur in entetes.items():
+        requete.send_header(nom, valeur)
+    requete.end_headers()
+    requete.wfile.write(corps)
+
+
+def mcp(bibliotheques, *, sse=False):
+    """Faux ``/api/mcp`` : une bibliothèque par clé, pages de ``PAR_PAGE``."""
+
+    def repondre(requete, corps):
+        cle = requete.headers.get("Authorization", "").removeprefix("Bearer ")
+        if requete.path != "/api/mcp" or cle not in bibliotheques:
+            return envoyer(requete, 403, b"Invalid API Key")
+        message = json.loads(corps)
+        if message["method"] == "notifications/initialized":
+            return envoyer(requete, 202)
+        if message["method"] == "initialize":
+            resultat = {"protocolVersion": "2025-06-18", "capabilities": {}}
+        else:
+            assert requete.headers["Mcp-Session-Id"] == "s1"
+            assert message["params"]["name"] == "filesSearch"
+            page = message["params"]["arguments"]["page"]
+            sortie = {"output": bibliotheques[cle][(page - 1) * PAR_PAGE:page * PAR_PAGE]}
+            resultat = {"content": [{"type": "text", "text": json.dumps(sortie)}]}
+        texte = json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": resultat})
+        if sse:
+            texte = f"event: message\ndata: {texte}\n\n"
+        envoyer(requete, 200, texte.encode(), Mcp_Session_Id="s1",
+                Content_Type="text/event-stream" if sse else "application/json")
+
+    return repondre
+
+
+def fichier(identifiant, adresse):
+    return {"id": identifiant, "name": f"{identifiant}.mp4", "path": adresse, "type": "video/mp4", "tags": []}
+
+
+def videos(requete, corps):
+    envoyer(requete, 200, VIDEO)
+
+
+@contextmanager
+def mediatheque(fichiers=videos, adresse=None, **options):
+    """Les deux hôtes. ``adresse(base)`` : l'adresse que Postmill annonce pour ``m-alice``."""
+    adresse = adresse or (lambda base: f"{base}/tenant/a.mp4")
+    bibliotheques = {CLE_ALICE: [], CLE_BOB: []}
+    with serveur(fichiers) as (medias, demandes), serveur(mcp(bibliotheques, **options)) as (postmill, appels):
+        bibliotheques[CLE_ALICE].append(fichier("m-alice", adresse(medias)))
+        bibliotheques[CLE_BOB].append(fichier("m-bob", f"{medias}/tenant/b.mp4"))
+        client = Postmill(postmill, CLE_ALICE, medias=medias, delai_s=10)
+        yield client, medias, demandes, appels, bibliotheques
+
+
+class Import(Cas):
+    def setUp(self):
+        super().setUp()
+        self.production = self.alice.creer_production("x")["production_id"]
+
+    def restes(self):
+        return sorted(p.name for p in (self.tmp / "racine").glob("ws_*/prod_*/originaux/*"))
+
+    def refuse(self, motif, client, identifiant="m-alice", erreur=ContentFactoryError):
+        with self.assertRaisesRegex(erreur, motif) as contexte:
+            self.alice.importer_depuis_postmill(self.production, identifiant, client)
+        self.assertNotIn(CLE_ALICE, str(contexte.exception))
+        self.assertEqual([], self.restes())
+        self.assertEqual([], self.alice._assets(self.production))
+
+    def test_liste_puis_import_idempotent_sans_cle_vers_l_hote_des_fichiers(self):
+        with mediatheque() as (client, _, demandes, appels, _b):
+            liste = self.alice.lister_medias_postmill(client)
+            self.assertEqual([{"media_id": "m-alice", "nom": "m-alice.mp4", "type": "video/mp4"}], liste["medias"])
+            self.assertFalse(liste["suite"])
+            premier = self.alice.importer_depuis_postmill(self.production, "m-alice", client)
+            self.assertEqual(premier, self.alice.importer_depuis_postmill(self.production, "m-alice", client))
+        self.assertEqual([premier["sha256"] + ".mp4"], self.restes())
+        self.assertEqual(1, len(self.alice._assets(self.production)))
+        original = self.alice._original(self.production, self.alice._assets(self.production)[0])
+        self.assertEqual(VIDEO, original.read_bytes())
+        self.assertEqual(["/tenant/a.mp4"] * 2, [d[1] for d in demandes])
+        for _methode, _chemin, entetes, _corps in demandes:
+            self.assertNotIn("Authorization", entetes)
+            self.assertNotIn(CLE_ALICE, json.dumps(entetes))
+        self.assertTrue(all(a[2]["Authorization"] == f"Bearer {CLE_ALICE}" for a in appels))
+
+    def test_page_suivante_et_reponse_en_flux(self):
+        with mediatheque(sse=True) as (client, medias, _, _a, bibliotheques):
+            bibliotheques[CLE_ALICE][:0] = [fichier(f"m{i}", f"{medias}/t/{i}.mp4") for i in range(PAR_PAGE)]
+            self.assertTrue(client.lister_videos(1)["suite"])
+            self.assertEqual(["m-alice"], [m["media_id"] for m in client.lister_videos(2)["medias"]])
+            self.alice.importer_depuis_postmill(self.production, "m-alice", client)
+
+    def test_autre_adresse_refusee_avant_tout_telechargement(self):
+        for adresse in (
+                lambda base: base.replace("127.0.0.1", "localhost") + "/t/a.mp4",
+                lambda base: "http://127.0.0.1:1/t/a.mp4",
+                lambda base: base.replace("http:", "https:") + "/t/a.mp4",
+                lambda base: base.replace("//", "//u:p@") + "/t/a.mp4",
+                lambda base: base + "@exemple.invalid/a.mp4",
+                lambda base: base + "/t/a.mp4?x=1",
+                lambda base: base + "/t/../a.mp4",
+                lambda base: base + "/t/a.mp4\r\nX-A: 1",
+                lambda base: "/uploads/a.mp4"):
+            with self.subTest(adresse("http://127.0.0.1:9")), mediatheque(adresse=adresse) as (client, _, demandes, *_r):
+                self.refuse("adresse du média refusée", client, erreur=InvalidRequest)
+                self.assertEqual([], demandes)
+
+    def test_redirection_refusee(self):
+        with serveur(videos) as (ailleurs, recues):
+            def rediriger(requete, corps):
+                envoyer(requete, 302, Location=ailleurs + "/t/a.mp4")
+
+            with mediatheque(rediriger) as (client, *_r):
+                self.refuse("HTTP 302", client)
+        self.assertEqual([], recues)
+
+    def test_taille_annoncee_trop_grande_ou_absente(self):
+        def enorme(requete, corps):
+            envoyer(requete, 200, b"x", Content_Length=str(2 * 1024**3))
+
+        def sans_taille(requete, corps):
+            requete.send_response(200)
+            requete.end_headers()
+            requete.wfile.write(VIDEO)
+
+        with mediatheque(enorme) as (client, *_r):
+            self.refuse("trop gros", client, erreur=InvalidRequest)
+        with mediatheque(sans_taille) as (client, *_r):
+            self.refuse("taille du média non annoncée", client)
+        with mediatheque() as (client, _, _d, _a, _b):
+            with self.assertRaisesRegex(InvalidRequest, "trop gros"):
+                client.telecharger("/t/a.mp4", self.tmp / "petit", taille_max=len(VIDEO) - 1)
+            self.assertFalse((self.tmp / "petit").exists())
+
+    def test_coupure_en_cours(self):
+        def couper(requete, corps):
+            envoyer(requete, 200, VIDEO[:10], Content_Length=str(len(VIDEO)))
+            requete.close_connection = True
+
+        with mediatheque(couper) as (client, *_r):
+            self.refuse("interrompu", client)
+
+    def test_delai_total(self):
+        def goutte(requete, corps):
+            requete.send_response(200)
+            requete.send_header("Content-Length", "100")
+            requete.end_headers()
+            try:
+                for _ in range(100):
+                    requete.wfile.write(b"x")
+                    time.sleep(0.05)
+            except OSError:
+                pass
+
+        with mediatheque(goutte) as (client, *_r):
+            client.delai_s = 0.5
+            self.refuse("délai de téléchargement dépassé", client)
+
+    def test_media_d_une_autre_personne(self):
+        with mediatheque() as (client, _, demandes, *_r):
+            self.refuse("média introuvable", client, "m-bob", InvalidRequest)
+            self.assertEqual([], demandes)
+
+    def test_reglage_absent(self):
+        client = Postmill("https://postmill.invalid", CLE_ALICE)
+        self.refuse("import depuis Postmill non activé", client, erreur=InvalidRequest)
+        self.refuse("non activé.*https obligatoire", Postmill("https://postmill.invalid", CLE_ALICE,
+                    medias="http://medias.invalid"), erreur=InvalidRequest)
+        self.alice.importer(self.production, "rush.mp4")
+
+    def test_extension_refusee(self):
+        with mediatheque(adresse=lambda base: base + "/t/a.png") as (client, _, demandes, *_r):
+            self.refuse("extension non prise en charge", client, erreur=InvalidRequest)
+            self.assertEqual([], demandes)
+
+    def test_sans_le_droit_d_importer_rien_n_est_appele(self):
+        delegation = self.alice.deleguer("lecteur", expire_le="2099-01-01T00:00:00Z",
+                                         permissions=("edit.version.commit",))
+        agent = self.atelier(AgentPrincipal("lecteur", scopes=("edit.version.commit",),
+                                            delegation_id=delegation))
+        with mediatheque() as (client, _, demandes, appels, _b):
+            with self.assertRaises(ContentFactoryError):
+                agent.lister_medias_postmill(client)
+            with self.assertRaises(ContentFactoryError):
+                agent.importer_depuis_postmill(self.production, "m-alice", client)
+            self.assertEqual(([], []), (demandes, appels))
+
+    def test_delegation_revoquee_pendant_le_telechargement(self):
+        agent = self.agent()
+
+        def revoquer(requete, corps):
+            humaine = self.atelier_du_fil()
+            humaine.revoquer(agent.principal.delegation_id)
+            humaine.fermer()
+            envoyer(requete, 200, VIDEO)
+
+        with mediatheque(revoquer) as (client, *_r):
+            with self.assertRaises(PermissionDenied):
+                agent.importer_depuis_postmill(self.production, "m-alice", client)
+        self.assertEqual([], self.restes())
+
+    def atelier_du_fil(self):
+        return ouvrir(self.tmp, humain("alice"))
+
+    def test_attend_le_verrou_des_travaux_lourds(self):
+        with mediatheque() as (client, _, demandes, *_r):
+            def importer():
+                atelier = self.atelier_du_fil()
+                try:
+                    atelier.importer_depuis_postmill(self.production, "m-alice", client)
+                finally:
+                    atelier.fermer()
+
+            fil = threading.Thread(target=importer)
+            with self.alice._verrou_lourd():
+                fil.start()
+                fil.join(1)
+                self.assertTrue(fil.is_alive())
+                self.assertEqual([], demandes)
+            fil.join(20)
+            self.assertEqual(1, len(demandes))
+
+
+@unittest.skipIf(stdio_essai.Client is None, "extra « mcp » non installé")
+class OutilsStdio(Cas):
+    delegation = stdio_essai.ServeurMcp.delegation
+    session = stdio_essai.ServeurMcp.session
+
+    def test_lister_puis_importer(self):
+        with mediatheque() as (client, medias, demandes, _a, _b):
+            async def scenario(appeler, mcp_client):
+                _, production = await appeler("creer_production", titre="x")
+                erreur, liste = await appeler("lister_medias_postmill")
+                self.assertFalse(erreur, liste)
+                self.assertEqual("m-alice", liste["medias"][0]["media_id"])
+                erreur, importe = await appeler("importer_depuis_postmill", media_id="m-alice", **production)
+                self.assertFalse(erreur, importe)
+                self.assertIn("media_asset_id", importe)
+
+            self.session(scenario, env={"POSTMILL_URL": client._url, "POSTMILL_API_KEY": CLE_ALICE,
+                                        "CF_POSTMILL_MEDIAS": medias})
+            self.assertEqual(1, len(demandes))
+
+    def test_reglage_absent_le_serveur_demarre(self):
+        async def scenario(appeler, client):
+            _, production = await appeler("creer_production", titre="x")
+            erreur, texte = await appeler("importer_depuis_postmill", media_id="m", **production)
+            self.assertTrue(erreur)
+            self.assertIn("import depuis Postmill non activé", texte)
+            erreur, importe = await appeler("importer", chemin="rush.mp4", **production)
+            self.assertFalse(erreur, importe)
+
+        self.session(scenario)
+
+
+@unittest.skipIf(stdio_essai.Client is None, "extra « mcp » non installé")
+class CloisonnementHttp(Cas):
+    _base = http_essai.ServeurHttp
+    entree, ecrire_acces = _base.entree, _base.ecrire_acces
+    demarrer, arreter, http = _base.demarrer, _base.arreter, _base.http
+    client, patienter = _base.client, _base.patienter
+
+    def setUp(self):
+        super().setUp()
+        (self.tmp / "depot-bob").mkdir()
+        ws_bob = creer_espace(self.tmp / "racine", "Bob", "bob")
+        bob = ouvrir(self.tmp, humain("bob"), workspace_id=ws_bob)
+        self.acces = [
+            self.entree("alice", http_essai.ALICE, self.ws, "depot",
+                        self.alice.deleguer("agent-a", expire_le=FUTUR), "agent-a"),
+            self.entree("bob", http_essai.BOB, ws_bob, "depot-bob",
+                        bob.deleguer("agent-b", expire_le=FUTUR), "agent-b")]
+        bob.fermer()
+        self.processus = None
+        self.addCleanup(self.arreter)
+
+    def test_chaque_personne_n_importe_que_ses_medias(self):
+        for acces, cle in zip(self.acces[:2], (CLE_ALICE, CLE_BOB)):
+            (self.tmp / f"{acces['nom']}.cle").write_text(cle)
+            acces["postmill_cle_fichier"] = str(self.tmp / f"{acces['nom']}.cle")
+        with mediatheque() as (postmill, medias, demandes, _a, _b):
+            self.demarrer(POSTMILL_URL=postmill._url, CF_POSTMILL_MEDIAS=medias)
+
+            async def scenario(appeler, client):
+                production = (await self.patienter(appeler, "creer_production", titre="x"))["production_id"]
+                erreur, texte = await appeler("importer_depuis_postmill", production_id=production,
+                                              media_id="m-alice" if self.qui == http_essai.BOB else "m-bob")
+                self.assertTrue(erreur)
+                self.assertIn("média introuvable", texte)
+                await self.patienter(appeler, "importer_depuis_postmill", production_id=production,
+                                     media_id="m-bob" if self.qui == http_essai.BOB else "m-alice")
+
+            for self.qui in (http_essai.ALICE, http_essai.BOB):
+                self.client(self.qui, scenario)
+            self.assertEqual(["/tenant/a.mp4", "/tenant/b.mp4"], [d[1] for d in demandes])
+
+
+if __name__ == "__main__":
+    unittest.main()

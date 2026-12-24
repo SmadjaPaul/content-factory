@@ -484,34 +484,63 @@ class Atelier:
             creer_prive(copie)
             with copie.open("wb") as destination:
                 shutil.copyfileobj(flux, destination)
-            empreinte = _sha256(copie)
-            info = self.sonde(copie)
-            if min(info.duration_ms, info.width, info.height, info.fps) < 1:
-                raise InvalidRequest("ce fichier n'est pas une vidéo exploitable")
-            nom = empreinte + extension
+            return self._enregistrer_original(production_id, copie, extension, cle)
 
-            def enregistrer() -> dict[str, Any]:
-                existant = next((a for a in self._assets(production_id)
-                                 if a["provenance"]["sha256"] == empreinte), None)
-                if existant is not None:
-                    self._original(production_id, existant)
-                    return {"media_asset_id": existant["id"], "sha256": empreinte,
-                            "duree_ms": existant["media"]["duration_ms"]}
-                if self._versions(production_id):
-                    raise InvalidRequest("le montage existe déjà : importer avant de monter")
-                if self.bus.state.get("Production", production_id)["stage"] == "draft":
-                    self._commande("production.transition", production_id=production_id, to_stage="ingest")
-                identifiant = self._commande(
-                    "media.register", provenance={"source": "upload", "sha256": empreinte, "immutable": True},
-                    media={"duration_ms": info.duration_ms, "fps": info.fps, "width": info.width,
-                           "height": info.height, "container": info.container},
-                    object_ref={**self._cle_objet("originals", production_id, nom),
-                                "size_bytes": copie.stat().st_size})["media_asset_id"]
-                os.chmod(copie, 0o400)
-                os.replace(copie, dossier / nom)
-                return {"media_asset_id": identifiant, "sha256": empreinte, "duree_ms": info.duration_ms}
+    def _enregistrer_original(self, production_id: str, copie: Path, extension: str,
+                              cle: Optional[str]) -> dict[str, Any]:
+        """Contrôle la copie provisoire et l'enregistre sous son SHA-256, en lecture seule."""
+        empreinte = _sha256(copie)
+        info = self.sonde(copie)
+        if min(info.duration_ms, info.width, info.height, info.fps) < 1:
+            raise InvalidRequest("ce fichier n'est pas une vidéo exploitable")
+        nom = empreinte + extension
 
-            return self._une_fois(cle, ["importer", production_id, empreinte], enregistrer)
+        def enregistrer() -> dict[str, Any]:
+            existant = next((a for a in self._assets(production_id)
+                             if a["provenance"]["sha256"] == empreinte), None)
+            if existant is not None:
+                self._original(production_id, existant)
+                return {"media_asset_id": existant["id"], "sha256": empreinte,
+                        "duree_ms": existant["media"]["duration_ms"]}
+            if self._versions(production_id):
+                raise InvalidRequest("le montage existe déjà : importer avant de monter")
+            if self.bus.state.get("Production", production_id)["stage"] == "draft":
+                self._commande("production.transition", production_id=production_id, to_stage="ingest")
+            identifiant = self._commande(
+                "media.register", provenance={"source": "upload", "sha256": empreinte, "immutable": True},
+                media={"duration_ms": info.duration_ms, "fps": info.fps, "width": info.width,
+                       "height": info.height, "container": info.container},
+                object_ref={**self._cle_objet("originals", production_id, nom),
+                            "size_bytes": copie.stat().st_size})["media_asset_id"]
+            os.chmod(copie, 0o400)
+            os.replace(copie, self._dossier(production_id) / "originaux" / nom)
+            return {"media_asset_id": identifiant, "sha256": empreinte, "duree_ms": info.duration_ms}
+
+        return self._une_fois(cle, ["importer", production_id, empreinte], enregistrer)
+
+    @_erreurs_claires
+    def lister_medias_postmill(self, postmill: Any, page: int = 1) -> dict[str, Any]:
+        """Vidéos de la médiathèque de la personne ; même droit que l'import."""
+        self._acces()
+        self._exiger("media.register")
+        return postmill.lister_videos(page)
+
+    @_erreurs_claires
+    def importer_depuis_postmill(self, production_id: str, media_id: str, postmill: Any, *,
+                                 cle: Optional[str] = None) -> dict[str, Any]:
+        """Comme :meth:`importer`, depuis la médiathèque Postmill. L'adresse ne vient jamais de l'appelant."""
+        self._production(production_id)
+        self._exiger("media.register")
+        chemin = postmill.localiser(media_id)
+        extension = Path(chemin).suffix.lower()
+        if extension not in EXTENSIONS:
+            raise InvalidRequest(f"extension non prise en charge (attendues : {', '.join(sorted(EXTENSIONS))})")
+        dossier = self._dossier(production_id) / "originaux"
+        with self._verrou_lourd(), self._provisoire(dossier, extension) as copie:
+            creer_prive(copie)
+            postmill.telecharger(chemin, copie)
+            self._acces()  # délégation révoquée pendant le téléchargement : rien n'est gardé
+            return self._enregistrer_original(production_id, copie, extension, cle)
 
     @_erreurs_claires
     def monter(self, production_id: str, *, message: str = "Premier montage",

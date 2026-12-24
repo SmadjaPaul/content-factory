@@ -50,6 +50,8 @@ l'environnement : les déclarer dans `env`.
 | `creer_production` | `titre`, `ratio?`, `duree_cible_ms?` |
 | `lister_productions` | |
 | `importer` | `production_id`, `chemin` (relatif au dépôt) |
+| `lister_medias_postmill` | `page?` ([Importer depuis Postmill](#importer-depuis-postmill)) |
+| `importer_depuis_postmill` | `production_id`, `media_id` |
 | `monter` | `production_id`, `message?` |
 | `lire_montage` | `production_id`, `version?` |
 | `corriger` | `production_id`, `operations`, `message`, `version_attendue` |
@@ -68,6 +70,39 @@ Le schéma de `operations` est lu dans `correction.schema`
 ([correction-par-messages.md](correction-par-messages.md)). Les rendus sont désignés par
 `fichier`, relatif à la racine.
 
+## Importer depuis Postmill
+
+La personne ajoute sa vidéo dans l'interface web de Postmill. L'agent l'importe.
+
+1. `lister_medias_postmill` : vidéos de la médiathèque, 50 par page, 20 pages au plus. Rend
+   `media_id`, `nom`, `type`. Aucune adresse.
+2. `importer_depuis_postmill` : copie la vidéo dans la production. Mêmes droits, mêmes contrôles
+   et même déduplication (SHA-256) que `importer`.
+
+Réglages du serveur :
+
+| Variable | Rôle |
+| --- | --- |
+| `POSTMILL_URL`, `POSTMILL_API_KEY` | Liste, par le serveur MCP de Postmill (`/api/mcp`). En HTTP à plusieurs, la clé vient du fichier d'accès. |
+| `CF_POSTMILL_MEDIAS` | Adresse de base des fichiers (par exemple `https://medias.exemple.org`). Absente : « import depuis Postmill non activé » ; le reste de l'atelier fonctionne. |
+
+Le serveur MCP en HTTP ou stdio doit pouvoir joindre cet hôte. Ouvrir ce chemin réseau est un
+geste de déploiement, hors de ce dépôt.
+
+Règles du téléchargement :
+
+- Seul l'hôte, le port et le schéma de `CF_POSTMILL_MEDIAS` sont admis. L'agent ne donne aucune adresse.
+- HTTPS (HTTP pour un hôte local seulement). Aucune redirection suivie.
+- La clé Postmill n'est jamais envoyée à cet hôte.
+- 1 Gio au plus, taille annoncée obligatoire, durée totale 10 minutes au plus.
+- Formats : mp4, mov, m4v, mkv, webm, puis contrôle par ffprobe.
+- Le verrou des travaux lourds est tenu pendant le téléchargement : un rendu attend.
+- Écriture dans un fichier provisoire, puis renommage. Un échec ne laisse rien.
+
+Non essayé avec le vrai Postmill : la forme de la réponse de `filesSearch` par `/api/mcp` (source
+v2.0.0 : `libraries/nestjs-libraries/src/chat/tools/files.search.tool.ts`, entrées `type` et `page`,
+sortie `output[].{id,name,path,type}`) et l'hôte des médias. Les tests utilisent des serveurs locaux.
+
 ## Droits
 
 - La délégation (existence, agent, espace, expiration, révocation, droits, rôle du délégant)
@@ -82,7 +117,7 @@ Le schéma de `operations` est lu dans `correction.schema`
 
 ## Travaux longs
 
-Beaucoup de clients coupent un appel après 60 s. `importer`, `monter`, `previsualiser`,
+Beaucoup de clients coupent un appel après 60 s. `importer`, `importer_depuis_postmill`, `monter`, `previsualiser`,
 `exporter`, `preparer_publication`, `deposer_dans_postmill` et `creer_voix_off` répondent donc au plus tard après 45 s
 (`--attente`) : `{"etat": "en_cours", …}`. Rappeler le même outil avec les mêmes arguments
 donne l'état puis le résultat, sans relancer le travail.
