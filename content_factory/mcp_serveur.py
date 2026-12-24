@@ -24,7 +24,7 @@ import mcp_types as types
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 
-from . import correction
+from . import correction, voix
 from .atelier import PERMISSIONS_AGENT, Atelier, CommandeRefusee
 from .canonical import digest
 from .errors import ConflictError, ContentFactoryError, DependencyMissing, InvalidRequest, PermissionDenied
@@ -42,7 +42,7 @@ journal = logging.getLogger("content_factory.mcp")
 ATTENTE_S = 45.0
 #: Outils qui transcrivent, rendent ou copient : lancés à part, leur état se relit par le même appel.
 LONGS = frozenset({"importer", "monter", "previsualiser", "exporter", "preparer_publication",
-                   "deposer_dans_postmill"})
+                   "deposer_dans_postmill", "creer_voix_off"})
 #: Travaux dont la version « courante » est figée au premier appel.
 FIGES = ("previsualiser", "exporter", "deposer_dans_postmill")
 #: ``--outils correction`` : retoucher un montage existant, rien d'autre.
@@ -137,6 +137,13 @@ def _outils() -> dict[str, tuple[str, dict[str, Any]]]:
             "Envoie un export terminé (16:9 ou 9:16) dans la médiathèque Postmill de la personne. Ne publie "
             "rien. L'export doit exister : appeler exporter d'abord. Long.",
             _objet({**production, "ratio": _RATIO}, {"version": _VERSION})),
+        "creer_voix_off": (
+            "Lit un texte français à voix haute (voix de synthèse) et donne un fichier audio WAV dans "
+            "l'espace. Ne le pose pas sur le montage. Long.",
+            _objet({"texte": _borne(voix.TEXTE_MAX)},
+                   {"voix": {"type": "string", "enum": list(voix.VOIX)},
+                    "vitesse": {"type": "number", "minimum": voix.VITESSE_MIN, "maximum": voix.VITESSE_MAX,
+                                "description": "1 = normale"}})),
         "demander_approbation": (
             "Soumet la version courante à la relecture d'un humain. N'approuve rien.",
             _objet(production)),
@@ -194,6 +201,10 @@ def _executer(atelier: Atelier, nom: str, a: dict[str, Any], postmill: Postmill)
         return {**{k: export[k] for k in ("version", "ratio", "sha256")}, **depot}
     if nom == "lister_versions":
         return {"versions": atelier.lister_versions(a["production_id"])}
+    if nom == "creer_voix_off":
+        resultat = atelier.creer_voix_off(a.pop("texte"), **a)
+        resultat["fichier"] = Path(resultat.pop("chemin")).relative_to(atelier.racine).as_posix()
+        return resultat
     if nom == "demander_approbation":
         return atelier.demander_approbation(a["production_id"])
     if nom == "preparer_publication":
@@ -245,6 +256,7 @@ class Serveur:
             outils = {nom: outils[nom] for nom in CORRECTION}
         if self.production is not None:
             outils.pop("creer_production", None)
+            outils.pop("creer_voix_off", None)  # écrit dans l'espace, hors de la production
         return outils
 
     def _borner(self, atelier: Atelier, arguments: dict[str, Any]) -> None:

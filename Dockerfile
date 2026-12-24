@@ -1,5 +1,5 @@
 # Atelier vidéo en HTTP (PLT-1083). Voir docs/deploiement.md. amd64 et arm64.
-# Construit par .github/workflows/e2e-image-http.yml ; publié nulle part.
+# Construit par .github/workflows/e2e-image-http.yml ; publié dans GHCR par publish-image.yml.
 ARG PYTHON=python:3.12-slim-trixie@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 ARG NODE=node:24.24.0-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
 # Instantané Debian : mêmes paquets à chaque construction. L'avancer pour les correctifs de sécurité.
@@ -49,7 +49,7 @@ USER 10001:10001
 ENV PYTHONPATH=/app PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp \
     CF_RACINE=/donnees/racine CF_HTTP_ACCES=/config/acces.json CF_HTTP_ECOUTE=0.0.0.0 CF_HTTP_PORT=8000 \
     CF_NODE=/usr/local/bin/node CF_MAKEMYCLIP_CLI=/opt/makemyclip/dist/cli.js \
-    CF_WHISPER_PATH=/usr/local/bin/whisper-cli \
+    CF_WHISPER_PATH=/usr/local/bin/whisper-cli CF_VOIX_MODELES=/modeles \
     MAKEMYCLIP_WHISPER_MODEL=/modeles/ggml-large-v3-turbo-q5_0.bin
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=10s --start-period=20s CMD ["python3", "-m", "content_factory.mcp_http", "sonde"]

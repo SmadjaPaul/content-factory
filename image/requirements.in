@@ -1,1 +1,2 @@
 mcp==2.4.1
+kokoro-onnx==0.6.1
