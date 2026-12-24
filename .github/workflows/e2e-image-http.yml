@@ -52,6 +52,10 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" -m compileall -q content_factory tests
       - name: Image (construction seule)
         run: docker build -t content-factory-atelier:ci .
+      - name: Visuels réels dans l'image
+        run: |
+          docker run --rm --network none -e CF_VISUELS_EXIGES=1 -v "$PWD/tests:/app/tests:ro" \
+            --entrypoint python3 content-factory-atelier:ci -m unittest tests.test_visuels -v
       - name: Voix off réelle dans l'image
         run: |
           mkdir "$RUNNER_TEMP/voix"

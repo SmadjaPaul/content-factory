@@ -28,7 +28,8 @@ DEPOT_CODE = Path(__file__).resolve().parents[1]
 OUTILS = {"creer_production", "lister_productions", "importer", "monter", "lire_montage", "corriger",
           "revenir_a", "previsualiser", "lister_versions", "exporter", "demander_approbation",
           "preparer_publication", "publier", "etat_publication", "deposer_dans_postmill",
-          "creer_voix_off", "poser_voix_off", "lister_medias_postmill", "importer_depuis_postmill"}
+          "creer_voix_off", "poser_voix_off", "lister_medias_postmill", "importer_depuis_postmill",
+          "creer_visuel", "deposer_visuel"}
 
 
 @unittest.skipIf(Client is None, "extra « mcp » non installé")
@@ -360,7 +361,8 @@ class ServeurMcp(Cas):
 
         async def hostile(appeler, client):
             noms = {o.name for o in (await client.list_tools()).tools}
-            self.assertEqual(noms, OUTILS - {"creer_production", "creer_voix_off", "poser_voix_off"})
+            self.assertEqual(noms, OUTILS - {"creer_production", "creer_voix_off", "poser_voix_off",
+                                              "creer_visuel", "deposer_visuel"})
             await self.refus(appeler, "outil inconnu", "creer_production", titre="en douce")
             liste = await self.ok(appeler, "lister_productions")
             self.assertEqual([p["production_id"] for p in liste["productions"]], [mienne])
