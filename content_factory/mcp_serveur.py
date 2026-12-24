@@ -17,7 +17,7 @@ import threading
 import time
 from concurrent.futures import Future
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, Optional
 
 import anyio
 import mcp_types as types
@@ -55,6 +55,9 @@ LONGS = frozenset({"importer", "importer_depuis_postmill", "monter", "previsuali
                    "deposer_dans_postmill", "creer_voix_off", "poser_voix_off"})
 #: Travaux dont la version « courante » est figée au premier appel.
 FIGES = ("previsualiser", "exporter", "deposer_dans_postmill")
+#: Un résultat jamais relu de ces outils est périmé si la version courante a changé depuis leur fin.
+#: Pas le dépôt : il a eu lieu, son résultat est toujours rendu.
+SUIVENT_LA_VERSION = ("previsualiser", "exporter", "poser_voix_off")
 #: ``--outils correction`` : retoucher un montage existant, rien d'autre.
 CORRECTION = ("lire_montage", "corriger", "revenir_a", "lister_versions", "previsualiser")
 SUITE = ("Travail en cours. Rappeler ce même outil avec exactement les mêmes arguments "
@@ -207,6 +210,11 @@ def _outils() -> dict[str, tuple[str, dict[str, Any]]]:
     }
 
 
+def _courante(atelier: Atelier, arguments: Mapping[str, Any]) -> Optional[int]:
+    versions = atelier.lister_versions(arguments["production_id"])
+    return versions[-1]["version"] if versions else None
+
+
 def _executer(atelier: Atelier, nom: str, a: dict[str, Any], postmill: Postmill) -> dict[str, Any]:
     # Même agent et mêmes arguments = même demande : après un redémarrage, l'atelier rend le
     # résultat déjà enregistré au lieu d'un refus ou d'un doublon. L'import et les rendus sont
@@ -354,11 +362,13 @@ class Serveur:
                 with self._verrou_figees:
                     version, ancienne = self.figees.get(demande, (None, ""))
                 travail = self.travaux.get(ancienne)
-                if travail and travail.done() and time.monotonic() - travail.fini > 2 * self.attente_s:
+                if travail and travail.done() and (
+                        time.monotonic() - travail.fini > 2 * self.attente_s
+                        or nom != "deposer_dans_postmill" and travail.exception() is None
+                        and travail.courante != _courante(atelier, arguments)):
                     version = None  # résultat jamais relu : la demande repart de la version courante
                 if version is None:
-                    versions = atelier.lister_versions(arguments["production_id"])
-                    version = versions[-1]["version"] if versions else None
+                    version = _courante(atelier, arguments)
                 if version is None:
                     raise InvalidRequest("aucun montage : utiliser monter")
                 arguments["version"] = version
@@ -379,10 +389,18 @@ class Serveur:
 
     def _lancer(self, nom: str, arguments: dict[str, Any]) -> Future:
         travail: Future = Future()
+        travail.courante = None  # version courante du montage à la fin du travail
+
+        def executer(atelier: Atelier) -> dict[str, Any]:
+            production = {"production_id": arguments.get("production_id")}  # _executer consomme les arguments
+            resultat = _executer(atelier, nom, arguments, self.postmill)
+            if nom in SUIVENT_LA_VERSION:
+                travail.courante = _courante(atelier, production)
+            return resultat
 
         def faire() -> None:
             try:
-                resultat = self._avec_atelier(lambda atelier: _executer(atelier, nom, arguments, self.postmill))
+                resultat = self._avec_atelier(executer)
             except BaseException as erreur:  # rendu à l'appelant, jamais perdu avec le fil
                 travail.fini = time.monotonic()
                 travail.set_exception(erreur)
@@ -405,10 +423,13 @@ class Serveur:
             return resultat
         cle = await anyio.to_thread.run_sync(self._cle, nom, arguments)
         travail = self.travaux.get(cle)
-        # Un échec jamais relu n'est rendu que s'il est récent ; une publication préparée ou une voix posée
-        # est toujours redemandée à l'atelier, car la version et l'état ont pu changer.
+        perime = (nom == "poser_voix_off" and travail is not None and travail.done()
+                  and travail.exception() is None and travail.courante != await anyio.to_thread.run_sync(
+                      self._avec_atelier, lambda atelier: _courante(atelier, arguments)))
+        # Un échec jamais relu n'est rendu que s'il est récent ; une publication préparée est toujours
+        # redemandée à l'atelier, car la version et l'état ont pu changer ; une voix posée, si la version a changé.
         if travail is None or (travail.done() and (
-                nom in ("preparer_publication", "poser_voix_off") if travail.exception() is None
+                perime or nom == "preparer_publication" if travail.exception() is None
                 else time.monotonic() - travail.fini > 2 * self.attente_s)):
             # Chaque synthèse ou import attend le verrou dans son fil : la file d'une personne est bornée.
             for outils, maximum, message in FILES:

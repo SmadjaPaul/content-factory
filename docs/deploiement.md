@@ -96,6 +96,9 @@ instantané du volume, ou arrêter le conteneur avant de copier (base SQLite en 
 ## Place sur le volume
 
 - Au plus 3 imports en cours par accès, `importer` et `importer_depuis_postmill` ensemble.
+- Une seule copie d'import à la fois par racine : la suivante attend, puis voit la place déjà prise.
+  Un import du dossier de dépôt peut donc attendre la fin d'un téléchargement Postmill.
+- Une vidéo du dossier de dépôt déjà importée est rendue même sous la marge (rien n'est copié).
 - Un import est refusé si la vidéo laisse moins de `CF_IMPORT_MARGE_MO` libres ; la place est revérifiée
   pendant la copie. Le refus ne laisse aucun fichier partiel. Aucune vidéo existante n'est supprimée.
 - La marge ne borne pas les autres écritures (voix, rendus, envoi par la page locale).

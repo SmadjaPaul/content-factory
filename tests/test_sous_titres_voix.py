@@ -69,6 +69,21 @@ class Datation(unittest.TestCase):
         cue = sous_titres(ecrits, dates, 10400)[-1]
         self.assertEqual((cue["text"], cue["in_ms"]), ("Merci et à bientôt.", 8360))
 
+    def test_mots_repartis_ne_compte_chaque_mot_qu_une_fois(self):
+        surs = [f"k{n}" for n in range(20)]  # assez de mots reconnus, loin avant les trous
+        ecrits = surs + ["avale"] * 12 + ["pivot"] + ["perdu"] * 12 + ["fin"]
+        entendu = [(m, n * 100, n * 100 + 90) for n, m in enumerate(surs)]
+        _, repartis = dater(ecrits, entendus(*entendu, ("pivot", 9000, 9050), ("fin", 9100, 9200)), 9300)
+        self.assertLessEqual(repartis, len(ecrits) - len(surs))
+
+    def test_phrase_courte_avalee_reste_lisible(self):
+        ecrits = mots_ecrits("Bonjour. Merci beaucoup à tous. Voici la suite.")
+        dates, _ = dater(ecrits, entendus(("bonjour", 0, 1000), ("voici", 1300, 1700), ("la", 1700, 1900),
+                                          ("suite", 1900, 2600)), 4000)
+        cue = sous_titres(ecrits, dates, 4000)[1]
+        self.assertEqual((cue["text"], cue["in_ms"]), ("Merci beaucoup à tous.", 1000))
+        self.assertGreaterEqual(cue["out_ms"] - cue["in_ms"], 1000, cue)
+
     def test_lignes_coupees_aux_phrases_aux_pauses_et_a_la_longueur(self):
         ecrits = ["Oui.", "Non", "puis", "a" * 30, "b" * 30]
         cues = sous_titres(ecrits, [(0, 100), (150, 400), (2000, 2400), (2500, 3000), (3000, 3500)], 3600)

@@ -23,6 +23,8 @@ PAUSE_MS = 600
 RECONNUS_MIN = 0.4
 #: Temps minimal d'une unité de ``_poids`` (environ un caractère) : 25 par seconde, plus vite que la parole.
 _MS_PAR_UNITE = 40
+#: Temps d'affichage d'une unité d'une phrase avalée par la transcription (environ 16 par seconde).
+_MS_LECTURE = 60
 #: Écart minimal entre les débuts de deux lignes, si les dates sont inutilisables.
 _ECART_MS = 100
 _BIDI = {0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)}
@@ -93,7 +95,8 @@ def dater(ecrits: Sequence[str], entendus: Sequence[Mapping[str, Any]],
             "lettres), rappeler creer_voix_off, ou poser la voix sans sous_titres")
 
     dates: list[tuple[int, int]] = []
-    repartis, i, fin = 0, 0, 0
+    repartis: set[int] = set()  # rangs : un voisin repris n'est compté qu'une fois
+    i, fin = 0, 0
     while i < len(ecrits):
         if connues[i] is not None:
             debut = max(connues[i][0], fin)
@@ -125,14 +128,18 @@ def dater(ecrits: Sequence[str], entendus: Sequence[Mapping[str, Any]],
                 i2 += 1
                 while i2 < len(ecrits) and connues[i2] is None:
                     i2 += 1
+        # Une phrase courte avalée entre voisins collés : le temps de la lire, pris sur la suite. Un mot
+        # seul ne décale rien (les décalages s'ajouteraient d'un trou à l'autre).
+        if depart is None and i2 - i1 > 1 and total <= LIGNE_MAX and limite - debut < total * _MS_PAR_UNITE:
+            limite = max(limite, min(duree_ms, debut + total * _MS_LECTURE))
         fait = 0
         for mot in ecrits[i1:i2]:
             avant = debut + (limite - debut) * fait // total
             fait += _poids(mot)
             dates.append((avant, debut + (limite - debut) * fait // total))
-        repartis += i2 - i1
+        repartis.update(range(i1, i2))
         i, fin = i2, limite
-    return dates, repartis
+    return dates, len(repartis)
 
 
 def sous_titres(ecrits: Sequence[str], dates: Sequence[tuple[int, int]], duree_ms: int) -> list[dict[str, Any]]:
