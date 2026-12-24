@@ -11,6 +11,8 @@ dependencies = []
 [project.optional-dependencies]
 # Serveur MCP (PRD-213), SDK officiel. Voir docs/serveur-mcp.md.
 mcp = ["mcp==2.4.1"]
+# Voix off (PLT-1083). Voir docs/voix-off.md.
+voix = ["kokoro-onnx==0.6.1"]
 # Détection de scènes (PLT-998). Changer une version : voir docs/pipeline-analyse.md.
 scenes = ["scenedetect-headless==0.7.4", "opencv-python-headless==5.1.0.95"]
 # Transcription (PLT-999). Versions du uv.lock de WhisperX 3.8.6 ; mêmes règles que `scenes`.

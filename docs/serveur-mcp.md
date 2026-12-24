@@ -59,6 +59,7 @@ l'environnement : les déclarer dans `env`.
 | `exporter` | `production_id`, `ratio`, `version?` |
 | `demander_approbation` | `production_id` |
 | `deposer_dans_postmill` | `production_id`, `ratio`, `version?` ([depot-postmill.md](depot-postmill.md)) |
+| `creer_voix_off` | `texte`, `voix?`, `vitesse?` ([voix-off.md](voix-off.md)) ; absent avec `--production` |
 | `preparer_publication` | `production_id`, `version`, `integration_id`, `texte`, `reseau?`, `reglages?`, `date?`, `mode?`, `ratio?` |
 | `publier` | `publication_id` |
 | `etat_publication` | `publication_id` |
@@ -82,7 +83,7 @@ Le schéma de `operations` est lu dans `correction.schema`
 ## Travaux longs
 
 Beaucoup de clients coupent un appel après 60 s. `importer`, `monter`, `previsualiser`,
-`exporter`, `preparer_publication` et `deposer_dans_postmill` répondent donc au plus tard après 45 s
+`exporter`, `preparer_publication`, `deposer_dans_postmill` et `creer_voix_off` répondent donc au plus tard après 45 s
 (`--attente`) : `{"etat": "en_cours", …}`. Rappeler le même outil avec les mêmes arguments
 donne l'état puis le résultat, sans relancer le travail.
 Un résultat terminé jamais relu ne masque pas un nouvel état : fichier remplacé, version changée,

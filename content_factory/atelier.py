@@ -20,11 +20,12 @@ import sqlite3
 import stat
 import tempfile
 import uuid
+import wave
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 
-from . import parole
+from . import parole, voix as synthese
 from .canonical import canonical_json, digest
 from .commands import COMMAND_SPECS
 from .entities import make_entity, new_id, utcnow_iso
@@ -787,6 +788,37 @@ class Atelier:
                 **self._cle_objet("exports", production_id, nom), "sha256": empreinte,
                 "edit_version_id": entite["id"], "ratio": ratio}])
         return {**resultat, "sha256": empreinte, "reutilise": False}
+
+    @_erreurs_claires
+    def creer_voix_off(self, texte: str, *, voix: str = synthese.VOIX[0], vitesse: float = 1.0) -> dict[str, Any]:
+        """Un fichier WAV sous ``<workspace>/voix/``, réutilisé pour la même demande."""
+        self._acces()
+        self._exiger("media.register")  # même droit qu'ajouter un son à l'espace
+        if not isinstance(texte, str) or not texte.strip():
+            raise InvalidRequest("texte : obligatoire")
+        if len(texte) > synthese.TEXTE_MAX:
+            raise InvalidRequest(f"texte trop long : {synthese.TEXTE_MAX} caractères au plus")
+        if voix not in synthese.VOIX:
+            raise InvalidRequest(f"voix inconnue (attendues : {', '.join(synthese.VOIX)})")
+        if type(vitesse) not in (int, float) or not synthese.VITESSE_MIN <= vitesse <= synthese.VITESSE_MAX:
+            raise InvalidRequest(f"vitesse : de {synthese.VITESSE_MIN} à {synthese.VITESSE_MAX}")
+        try:
+            fichiers = synthese.modeles()
+        except synthese.VoixIndisponible as erreur:
+            raise ContentFactoryError(str(erreur)) from None
+        nom = digest([texte, voix, float(vitesse), synthese.FICHIERS]).split(":")[-1] + ".wav"
+        sortie = self.racine / self.workspace_id / "voix" / nom
+        with self._verrou_lourd():
+            if not sortie.is_file():
+                with self._provisoire(sortie.parent, ".wav") as copie:
+                    creer_prive(copie)
+                    if echec := synthese.synthetiser(texte, voix, float(vitesse), copie, fichiers):
+                        raise ErreurMoteur(echec)
+                    self._acces()  # délégation révoquée pendant la synthèse : rien n'est gardé
+                    os.replace(copie, sortie)
+        with wave.open(str(sortie)) as son:
+            duree_ms = son.getnframes() * 1000 // son.getframerate()
+        return {"chemin": str(sortie), "duree_ms": duree_ms, "sha256": _sha256(sortie)}
 
     @_erreurs_claires
     def demander_approbation(self, production_id: str, *, cle: Optional[str] = None) -> dict[str, Any]:
