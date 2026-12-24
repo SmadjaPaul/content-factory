@@ -21,7 +21,7 @@ concurrency:
 
 env:
   # Commit essayé quand ce fichier change ; à la main, celui demandé.
-  KUBE_OPS_SHA: ${{ inputs.kube_ops_sha || 'e001781934191e6bd3503e23f0164c8b7aa6cf6a' }}
+  KUBE_OPS_SHA: ${{ inputs.kube_ops_sha || '078276b6d66d4458218f963ca7faa36bfdbdf62f' }}
 
 jobs:
   atelier:
