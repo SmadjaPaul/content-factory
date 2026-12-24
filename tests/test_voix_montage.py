@@ -13,6 +13,7 @@ import math
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import wave
@@ -20,10 +21,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
-from content_factory import voix
+from content_factory import correction, voix
 from content_factory.atelier import Atelier, creer_espace
 from content_factory.canonical import digest
-from content_factory.errors import ConflictError, IntegrityError, InvalidRequest, PermissionDenied
+from content_factory.errors import (ConflictError, ContentFactoryError, IntegrityError, InvalidRequest,
+                                    PermissionDenied)
 from content_factory.identity import AgentPrincipal
 from content_factory.moteurs import MakeMyClip
 from tests.test_atelier import FUTUR, Cas, humain, supprimer
@@ -76,6 +78,26 @@ class Poser(Cas):
         self.assertEqual(self.alice.lire_montage(self.production)["voix_off"]["debut_ms"], 600)
         self.alice.revenir_a(self.production, 1)
         self.assertNotIn("voix_off", self.alice.lire_montage(self.production))
+
+    def test_montage_sans_parole(self):
+        production = self.alice.creer_production("Muette")["production_id"]
+        self.alice.importer(production, "rush.mp4")
+        avant = self.appels("transcrire")
+        with self.assertRaisesRegex(InvalidRequest, "sans_parole"):
+            self.alice.monter(production, sans_parole="oui")
+        monte = self.alice.monter(production, sans_parole=True)
+        self.assertEqual((monte["version"], monte["datation"]), (1, []))
+        self.assertEqual(self.appels("transcrire"), avant)  # rien n'est transcrit
+        lu = self.alice.lire_montage(production)
+        self.assertEqual((lu["sans_parole"], lu["duree_ms"], lu["mots"], lu["sous_titres"]), (True, 8000, [], []))
+        self.assertEqual([(p["in_ms"], p["out_ms"]) for p in lu["plans"]], [(0, 8000)])
+        for simuler in (False, True):
+            with self.assertRaisesRegex(InvalidRequest, "aucun mot à corriger"):
+                self.alice.corriger(production, supprimer(0, 0), "coupe", 1, simuler=simuler)
+        self.alice.poser_voix_off(production, self.voix, 1)
+        self.assertEqual(self.alice.lire_montage(production)["voix_off"]["debut_ms"], 0)
+        self.assertEqual(self.alice.revenir_a(production, 1)["version"], 3)
+        self.assertNotIn("voix_off", self.alice.lire_montage(production))
 
     def test_voix_d_un_autre_espace_inconnue(self):
         bob = creer_espace(self.tmp / "racine", "Bob", "bob")
@@ -260,6 +282,97 @@ class ExportAvecVoix(unittest.TestCase):
         self.assertGreater(amplitude(sortie, VOIX_HZ, 1.3), 0.1)
         for t in (0.3, 2.3, 3.4):
             self.assertLess(amplitude(sortie, VOIX_HZ, t), 0.005, t)
+
+    def moteur_reel(self, **reglages) -> tuple[Atelier, str]:
+        """Le vrai moteur, sans rien imposer. ``whisper`` : un faux modèle suffit s'il n'est pas lancé."""
+        modele = self.tmp / "modele.bin"
+        modele.write_bytes(b"x")
+        espace = creer_espace(self.tmp / "racine", "Alice", "alice")
+        moteur = MakeMyClip({**os.environ, "MAKEMYCLIP_FFMPEG_PATH": FFMPEG,
+                             "MAKEMYCLIP_WHISPER_MODEL": str(modele), "CF_WHISPER_PATH": sys.executable,
+                             **reglages})
+        atelier = Atelier(self.tmp / "racine", moteur, humain("alice"), depot=self.tmp / "depot")
+        self.addCleanup(atelier.fermer)
+        return atelier, espace
+
+    def importee(self, atelier) -> str:
+        production = atelier.creer_production("Démo")["production_id"]
+        atelier.importer(production, "rush.mp4")
+        return production
+
+    def parcours_sans_parole(self, atelier, espace, production):
+        """Monte sans paroles, pose une voix, exporte avec puis sans elle : la vidéo reste entière."""
+        atelier.monter(production, sans_parole=True)
+        self.assertEqual(atelier.lire_montage(production)["duree_ms"], 6000)
+        self.assertEqual(atelier.lire_montage(production)["sous_titres"], [])
+        atelier.poser_voix_off(production, deposer_voix(atelier.racine, espace, 1.5), 1, debut_ms=2000)
+        avec = Path(atelier.previsualiser(production)["chemin"])
+        self.assertEqual(sonder(Path(atelier.exporter(production, "16:9")["chemin"]))["video"], (150, 6.0))
+        atelier.revenir_a(production, 1)
+        sans = Path(atelier.exporter(production, "16:9")["chemin"])
+        for chemin in (avec, sans):
+            self.assertEqual(sonder(chemin)["video"], (150, 6.0))
+        self.assertAlmostEqual(sonder(avec)["audio"][1], 6.0, delta=0.03)
+        mesures = {t: amplitude(avec, VOIX_HZ, t) for t in (0.5, 2.1, 2.9, 4.3)}
+        print("\nsans parole, voix (amplitude) : " + " ; ".join(f"{t} s : {v:.4f}" for t, v in mesures.items()))
+        for t in (0.5, 4.3):
+            self.assertLess(mesures[t], 0.005, t)
+        for t in (2.1, 2.9):
+            self.assertGreater(mesures[t], 0.1, t)
+
+    def test_video_sans_piste_son(self):
+        self.source(avec_son=False)
+        atelier, espace = self.moteur_reel()
+        production = self.importee(atelier)
+        # Sans le choix explicite, la transcription échoue : une erreur, pas un montage muet.
+        with self.assertRaises(ContentFactoryError):
+            atelier.monter(production)
+        self.assertEqual(atelier.lister_versions(production), [])
+        self.parcours_sans_parole(atelier, espace, production)
+
+    def test_sept_videos_muettes_assemblees_par_lots(self):
+        atelier, _ = self.moteur_reel()
+        production = atelier.creer_production("Lots")["production_id"]
+        for rang in range(7):  # plus de six plans : le moteur exporte par lots puis assemble
+            ffmpeg("-f", "lavfi", "-i", f"testsrc=s={320 + 2 * rang}x180:r=25:d=1", "-pix_fmt", "yuv420p",
+                   self.tmp / "depot" / f"{rang}.mp4")
+            atelier.importer(production, f"{rang}.mp4")
+        atelier.monter(production, sans_parole=True)
+        sortie = Path(atelier.exporter(production, "16:9")["chemin"])
+        self.assertEqual(sonder(sortie)["video"], (175, 7.0))
+        self.assertAlmostEqual(sonder(sortie)["audio"][1], 7.0, delta=0.03)
+
+    def test_piste_son_silencieuse(self):
+        ffmpeg("-f", "lavfi", "-i", "testsrc=s=320x180:r=25:d=6", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
+               "-pix_fmt", "yuv420p", "-t", "6", self.tmp / "depot" / "rush.mp4")
+        atelier, espace = self.moteur_reel()
+        production = self.importee(atelier)
+        with self.assertRaisesRegex(InvalidRequest, "aucune parole reconnue.*sans_parole"):
+            atelier.monter(production)
+        self.assertEqual(atelier.lister_versions(production), [])
+        self.parcours_sans_parole(atelier, espace, production)
+
+    def test_transcription_en_panne_est_une_erreur(self):
+        self.source()  # du son : Whisper est lancé, et il échoue
+        atelier, _ = self.moteur_reel(CF_WHISPER_PATH="false")
+        production = self.importee(atelier)
+        with self.assertRaisesRegex(ContentFactoryError, "false a échoué"):
+            atelier.monter(production)
+        self.assertEqual(atelier.lister_versions(production), [])
+
+    def test_video_parlee_montee_comme_avant(self):
+        self.source()
+        atelier, _ = self.atelier()
+        production = self.importee(atelier)
+        atelier.monter(production)
+        document_monte = atelier._version(production)["document"]
+        attendu = correction.document_initial(
+            atelier._mots(production, document_monte), document_monte["sources"], [], production_id=production,
+            ratio="16:9", fps=25, titre="Démo")
+        self.assertEqual(document_monte, attendu)
+        self.assertNotIn("sans_parole", document_monte)
+        self.assertEqual(atelier.lister_versions(production)[0]["resume"],
+                         ["Premier montage à partir des médias importés."])
 
     @unittest.skipUnless(REEL, "modèle de voix ou extra « voix » absent")
     def test_vraie_voix_creee_puis_posee(self):

@@ -574,11 +574,17 @@ class Atelier:
             return self._enregistrer_original(production_id, copie, extension, cle)
 
     @_erreurs_claires
-    def monter(self, production_id: str, *, message: str = "Premier montage",
+    def monter(self, production_id: str, *, message: str = "Premier montage", sans_parole: bool = False,
                cle: Optional[str] = None) -> dict[str, Any]:
-        """Transcrit les originaux puis dépose la version 1."""
+        """Transcrit les originaux puis dépose la version 1.
+
+        ``sans_parole`` : choix explicite de l'appelant. Rien n'est transcrit, chaque vidéo est gardée
+        entière, sans sous-titre. Une transcription en échec ne mène jamais à ce montage.
+        """
         message = _message(message)
-        demande = ["monter", production_id, message]
+        if type(sans_parole) is not bool:
+            raise InvalidRequest("sans_parole : true ou false")
+        demande = ["monter", production_id, message, *(["sans_parole"] if sans_parole else [])]
         production = self._production(production_id)
         fait = self._deja_fait(cle, demande)
         if fait is not None:
@@ -598,6 +604,8 @@ class Atelier:
                                 "object_ref": asset["object_ref"], "duration_ms": asset["media"]["duration_ms"],
                                 "width": asset["media"]["width"], "height": asset["media"]["height"],
                                 "fps": asset["media"]["fps"]})
+                if sans_parole:
+                    continue
                 dossier = self._dossier(production_id) / "transcriptions"
                 fichier = dossier / f"{sha}.json"
                 # Un repli sur les dates Whisper n'est pas gardé : on réessaie à chaque nouveau montage.
@@ -617,23 +625,31 @@ class Atelier:
                     transcriptions.append({**mot, "id": len(transcriptions), "source_id": identifiant})
                 pauses.extend({**p, "source_id": identifiant} for p in contenu["pauses"])
 
-        document = self.correction.document_initial(
-            transcriptions, sources, pauses, production_id=production_id, ratio=production["target_ratio"],
-            fps=50 if assets[0]["media"]["fps"] >= 49 else 25, titre=production["title"])
+        reglages = {"production_id": production_id, "ratio": production["target_ratio"],
+                    "fps": 50 if assets[0]["media"]["fps"] >= 49 else 25, "titre": production["title"]}
+        if sans_parole:
+            document = self.correction.document_sans_parole(sources, **reglages)
+        elif not transcriptions:
+            raise InvalidRequest("aucune parole reconnue : pour garder la vidéo entière sans sous-titres, "
+                                 "relancer monter avec sans_parole à true")
+        else:
+            document = self.correction.document_initial(transcriptions, sources, pauses, **reglages)
 
         def deposer() -> dict[str, Any]:
             if self._versions(production_id):
                 raise ConflictError("le montage existe déjà : utiliser corriger")
             if [a["id"] for a in self._assets(production_id)] != [s["media_asset_id"] for s in sources]:
                 raise ConflictError("un média a été importé pendant le montage : relancer monter")
-            for source in sources:
+            for source in [] if sans_parole else sources:
                 sha = source["sha256"]
                 self._commande(
                     "rendition.register", media_asset_id=source["media_asset_id"], kind="transcript",
                     object_ref=self._cle_objet("transcripts", production_id, f"{sha}.json"),
                     sha256=_sha256(self._dossier(production_id) / "transcriptions" / f"{sha}.json"))
-            rendu = self._deposer(production_id, document, message, ["Premier montage à partir des médias importés."])
-            return {**rendu, "datation": self._datation(production_id, document)}
+            resume = ("Montage sans paroles : vidéos entières, sans sous-titres." if sans_parole
+                      else "Premier montage à partir des médias importés.")
+            rendu = self._deposer(production_id, document, message, [resume])
+            return {**rendu, "datation": [] if sans_parole else self._datation(production_id, document)}
 
         return self._une_fois(cle, demande, deposer)
 
@@ -650,6 +666,9 @@ class Atelier:
         _entier(version_attendue, "version_attendue")
         if not isinstance(operations, (list, tuple)):
             raise InvalidRequest("operations : liste attendue")
+        if self._version(production_id)["document"].get("sans_parole"):
+            raise InvalidRequest("ce montage est sans paroles : il n'y a aucun mot à corriger "
+                                 "(poser_voix_off, revenir_a et exporter restent possibles)")
 
         if simuler:
             courante = self._attendre(production_id, version_attendue)
@@ -715,16 +734,25 @@ class Atelier:
         """Plans, mots et sous-titres avec leurs identifiants."""
         production = self._production(production_id)
         entite = self._version(production_id, version)
-        montage, zones = self._relire(production_id, entite["document"],
-                                      self._mots(production_id, entite["document"]))
-        del montage["dates"]
+        if entite["document"].get("sans_parole"):
+            video = next(p for p in entite["document"]["tracks"] if p["kind"] == "video")["clips"]
+            montage, zones = {
+                "sans_parole": True, "duree_ms": entite["document"]["duration_ms"], "phrases": [], "mots": [],
+                "plans": [{k: c[k] for k in ("id", "source_id", "start_ms", "in_ms", "out_ms")} for c in video],
+                "sous_titres": []}, []
+            datation = []
+        else:
+            montage, zones = self._relire(production_id, entite["document"],
+                                          self._mots(production_id, entite["document"]))
+            del montage["dates"]
+            datation = self._datation(production_id, entite["document"])
         voix_off = entite["document"].get("voix_off")
         if voix_off:
             montage["voix_off"] = {**{k: voix_off[k] for k in ("debut_ms", "duree_ms", "volume_origine_db")},
                                    "fichier": f"{self.workspace_id}/voix/{voix_off['fichier']}",
                                    "attribution": synthese.ATTRIBUTION}
         return {"production_id": production_id, "version": entite["version"], "etape": production["stage"],
-                "datation": self._datation(production_id, entite["document"]), **montage,
+                "datation": datation, **montage,
                 "parole_non_transcrite": parole.entendues(zones, montage["plans"])}
 
     @_erreurs_claires

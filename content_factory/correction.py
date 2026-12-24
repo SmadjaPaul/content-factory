@@ -1066,6 +1066,56 @@ def document_initial(
     return montage.ecrire(document)
 
 
+@_sans_surprise
+def document_sans_parole(
+    sources: Sequence[Mapping[str, Any]],
+    *,
+    production_id: str,
+    ratio: str = "16:9",
+    fps: int = 25,
+    titre: Optional[str] = None,
+) -> dict[str, Any]:
+    """Montage sans paroles, demandé par l'appelant : chaque source entière (à l'image près), sans sous-titre.
+
+    Il n'a ni mots ni réglages de correction : il ne se corrige pas.
+    """
+    if ratio not in RATIOS:
+        raise InvalidRequest(f"ratio {ratio!r} inconnu (attendus : {', '.join(RATIOS)})")
+    pas, depart, video = 1000 // fps, 0, []
+
+    def timecode(ms: int) -> str:
+        secondes, images = divmod(ms * fps // 1000, fps)
+        return f"{secondes // 3600:02d}:{secondes // 60 % 60:02d}:{secondes % 60:02d}:{images:02d}"
+
+    for rang, source in enumerate(sources, 1):
+        fin = source["duration_ms"] // pas * pas
+        if not fin:
+            raise InvalidRequest(f"source {source['id']} plus courte qu'une image")
+        video.append({"id": f"plan-{rang}", "source_id": source["id"], "in_ms": 0, "out_ms": fin,
+                      "in_timecode": timecode(0), "out_timecode": timecode(fin), "start_ms": depart})
+        depart += fin
+    largeur, hauteur = RATIOS[ratio]
+    document: dict[str, Any] = {
+        "schema_version": "edit-document/v1", "production_id": production_id, "sans_parole": True,
+        "timebase": {"fps": fps, "unit": "ms"}, "duration_ms": depart,
+        "ratio": {"name": ratio, "width": largeur, "height": hauteur},
+        "sources": copy.deepcopy(list(sources)),
+        "tracks": [{"id": "v", "kind": "video", "clips": video},
+                   {"id": "a", "kind": "audio",
+                    "clips": [{**c, "id": "son-" + c["id"].removeprefix("plan-")} for c in video]},
+                   {"id": "s", "kind": "subtitle", "language": "fr-FR", "cues": []}],
+        "audio": {"mix": []}, "subtitles": {"primary": "fr-FR", "burn_in": False, "sidecar": False},
+        "provenance": {"sources_sha256": {s["id"]: s["sha256"] for s in sources},
+                       "tool": "content_factory.correction"},
+        "output": {"container": "mp4", "video_codec": "h264", "audio_codec": "aac",
+                   "resolution": {"width": largeur, "height": hauteur}, "fps": fps, "duration_ms": depart},
+    }
+    if titre:
+        document["title"] = titre
+    assert_valid_edit_document(document)
+    return document
+
+
 def _zones_ecrites(document: Mapping[str, Any]) -> set[tuple[int, ...]]:
     """Zones corrigées affichées par les sous-titres du document, même écrit par une version antérieure."""
     textes = {w["id"]: w["text"] for p in document["tracks"] if p["kind"] == "subtitle"

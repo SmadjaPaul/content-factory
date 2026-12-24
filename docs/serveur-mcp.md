@@ -52,7 +52,7 @@ l'environnement : les déclarer dans `env`.
 | `importer` | `production_id`, `chemin` (relatif au dépôt) |
 | `lister_medias_postmill` | `page?` ([Importer depuis Postmill](#importer-depuis-postmill)) |
 | `importer_depuis_postmill` | `production_id`, `media_id` |
-| `monter` | `production_id`, `message?` |
+| `monter` | `production_id`, `message?`, `sans_parole?` ([Montage sans paroles](#montage-sans-paroles)) |
 | `lire_montage` | `production_id`, `version?` |
 | `corriger` | `production_id`, `operations`, `message`, `version_attendue` |
 | `revenir_a` | `production_id`, `version`, `version_attendue?`, `message?` |
@@ -70,6 +70,15 @@ l'environnement : les déclarer dans `env`.
 Le schéma de `operations` est lu dans `correction.schema`
 ([correction-par-messages.md](correction-par-messages.md)). Les rendus sont désignés par
 `fichier`, relatif à la racine.
+
+## Montage sans paroles
+
+`monter` avec `sans_parole: true` crée la version 1 sans rien transcrire : chaque vidéo importée
+est gardée entière (à l'image près), sans coupe ni sous-titre. C'est le choix de l'appelant :
+sans lui, une transcription en échec ou sans aucun mot est une erreur, jamais un montage muet.
+
+`poser_voix_off`, `previsualiser`, `exporter`, `revenir_a` et `lire_montage` fonctionnent.
+`corriger` répond qu'il n'y a aucun mot à corriger.
 
 ## Importer depuis Postmill
 

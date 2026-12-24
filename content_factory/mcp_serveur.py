@@ -111,8 +111,11 @@ def _outils() -> dict[str, tuple[str, dict[str, Any]]]:
             _objet({**production, "media_id": _borne(100)})),
         "monter": (
             "Transcrit les vidéos importées et crée le premier montage (version 1) : silences coupés, "
-            "sous-titres. Long (plusieurs minutes possibles).",
-            _objet(production, {"message": _borne(2000)})),
+            "sous-titres. Long (plusieurs minutes possibles). « sans_parole »: true, seulement si la personne "
+            "veut une vidéo muette ou sans parole (par exemple portée par une voix off) : rien n'est "
+            "transcrit, les vidéos sont gardées entières, sans sous-titres, et corriger n'est pas possible. "
+            "Ne pas l'utiliser pour contourner une panne de transcription.",
+            _objet(production, {"message": _borne(2000), "sans_parole": {"type": "boolean"}})),
         "lire_montage": (
             "Lit le montage : phrases, plans, mots (avec « visible ») et sous-titres, avec leurs identifiants, "
             "et le numéro de version. « parole_non_transcrite » : son audible sans aucun mot (bornes en ms "
@@ -316,6 +319,8 @@ class Serveur:
             # Une valeur par défaut écrite ou omise désigne la même demande.
             if nom == "monter":
                 arguments.setdefault("message", MESSAGE_MONTAGE)
+                if not arguments.get("sans_parole"):
+                    arguments.pop("sans_parole", None)
             elif nom == "preparer_publication":
                 arguments.setdefault("mode", "draft")
                 if not arguments.get("reglages"):

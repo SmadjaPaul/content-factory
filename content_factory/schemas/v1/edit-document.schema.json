@@ -13,6 +13,7 @@
     }, "audio": {"$ref": "#/$defs/Audio"},
     "correction": {"type": "object", "description": "Réglages et textes corrigés de content_factory.correction."},
     "voix_off": {"$ref": "#/$defs/VoixOff"},
+    "sans_parole": {"type": "boolean", "description": "Montage demandé sans paroles : ni mots, ni sous-titres, ni correction."},
     "subtitles": {"$ref": "#/$defs/Subtitles"}, "provenance": {"$ref": "#/$defs/Provenance"}, "output": {"$ref": "#/$defs/Output"}, "title": {"type": "string", "minLength": 1}
   },
   "$defs": {

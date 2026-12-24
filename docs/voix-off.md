@@ -84,5 +84,8 @@ existantes ne changent pas.
 
 ## Reste
 
-- `monter` exige des paroles : une vidéo muette ou sans parole ne peut pas recevoir de voix.
+- Vidéo muette ou sans parole : `monter` avec `sans_parole: true`
+  ([serveur-mcp.md](serveur-mcp.md#montage-sans-paroles)), puis `poser_voix_off`.
+- Pas de sous-titres pour la voix off : la synthèse ne donne pas l'instant des mots. Les répartir selon
+  la longueur du texte n'est pas vérifiable sans mesure.
 - Le moteur HyperFrames ignore la voix off (l'atelier rend avec MakeMyClip).
