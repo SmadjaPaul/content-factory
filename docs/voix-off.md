@@ -102,7 +102,9 @@ existantes ne changent pas.
   plus, il refuse et dit combien de caractères retirer : rien n'est coupé.
 - Limites dans `LIMITES_TEXTE` (`atelier.py`). Vérifiées le 24/12/2026 : X 280 (un lien compte 23,
   <https://docs.x.com/fundamentals/counting-characters>), Bluesky 300 graphèmes (un lien compte en
-  entier, lexique `app.bsky.feed.post`). Les autres ne sont pas vérifiées. Les graphèmes et les emojis
+  entier, lexique `app.bsky.feed.post`). En cas de doute sur un lien, le compte pour X est au plus
+  haut. « X » et « twitter » désignent `x`. Un brouillon préparé sans attribution n'est pas modifié :
+  son rejeu et `etat_publication` donnent un `avertissement`. Les autres ne sont pas vérifiées. Les graphèmes et les emojis
   composés sont comptés large : un refus peut venir un peu tôt. Sans `reseau` connu, la longueur n'est
   pas contrôlée et le résultat le dit.
 - `deposer_dans_postmill` n'envoie que le fichier : il n'y a pas de texte à compléter. Le résultat donne

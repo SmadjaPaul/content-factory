@@ -177,6 +177,34 @@ class Restes(Cas):
             with self.assertRaises(ConflictError):
                 self.alice.poser_voix_off(self.production, self.voix, 1, **reglages)
 
+    def test_meme_pose_apres_revenir_a_est_un_conflit(self):
+        self.alice.poser_voix_off(self.production, self.voix, 1)
+        self.alice.revenir_a(self.production, 1)
+        with self.assertRaisesRegex(ConflictError, "version attendue 1, version courante 3"):
+            self.alice.poser_voix_off(self.production, self.voix, 1)
+        self.assertEqual(len(self.alice.lister_versions(self.production)), 3)
+
+    def test_brouillon_sans_attribution_rejoue_avec_avertissement(self):
+        self.alice.poser_voix_off(self.production, self.voix, 1)
+        cible = {"integration_id": "compte"}
+        with mock.patch("content_factory.atelier._avec_attribution", lambda texte, reseau: (texte, "")):
+            ancien = self.alice.preparer_publication(self.production, 2, cible, "Ancien", cle="p")
+        rejoue = self.alice.preparer_publication(self.production, 2, cible, "Ancien", cle="p")
+        self.assertEqual(rejoue["publication_id"], ancien["publication_id"])
+        self.assertIn("attribution obligatoire", rejoue["avertissement"])
+        etat = self.alice.etat_publication(ancien["publication_id"])
+        self.assertIn("attribution obligatoire", etat["avertissement"])
+        self.assertEqual(etat["texte"], "Ancien")  # jamais modifié
+        neuf = self.alice.preparer_publication(self.production, 2, cible, "Neuf", cle="n")
+        self.assertNotIn("avertissement", self.alice.etat_publication(neuf["publication_id"]))
+
+    def test_x_et_twitter_sont_le_reseau_x(self):
+        self.alice.poser_voix_off(self.production, self.voix, 1)
+        for reseau in ("X", " twitter ", "Twitter"):
+            with self.assertRaisesRegex(InvalidRequest, "limite 280"):
+                self.preparer("a" * 280, reseau=reseau)
+        self.assertIn("limite_non_verifiee", self.preparer("Bonjour")[0])
+
     def test_sans_parole_dit_le_choix_et_la_sortie_marche(self):
         production = self.alice.creer_production("Muette")["production_id"]
         self.alice.importer(production, "rush.mp4")
@@ -247,6 +275,12 @@ class Restes(Cas):
         self.assertEqual(_longueur("a.fr", "x"), 23)
         self.assertEqual(_longueur("é 漢 🎉", "x"), 1 + 1 + 2 + 1 + 2)
         self.assertEqual(_longueur("https://exemple.fr é", "bluesky"), 20)
+        # En cas de doute, au plus haut.
+        self.assertEqual(_longueur("https://a.fr/" + "漢" * 200, "x"), 23 + 400)
+        self.assertEqual(_longueur("http://" + "a" * 200, "x"), 207)
+        self.assertEqual(_longueur("oui.non/" + "a" * 200, "x"), 208)
+        self.assertEqual(_longueur("été.fr", "x"), 23)
+        self.assertEqual(_longueur("(https://a.fr/b).", "x"), 23 + 3)
 
 
 class MoteurReel(MakeMyClip):
