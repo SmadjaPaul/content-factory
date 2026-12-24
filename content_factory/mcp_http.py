@@ -94,7 +94,8 @@ def lire_acces(fichier: Path) -> list[Acces]:
     return acces
 
 
-def _serveur(racine: Path, a: Acces, postmill_url: str, attente_s: float, moteur: Any, sonde: Any) -> Serveur:
+def _serveur(racine: Path, a: Acces, postmill_url: str, medias: str, attente_s: float, moteur: Any,
+             sonde: Any) -> Serveur:
     principal = AgentPrincipal(a.agent, scopes=PERMISSIONS_HTTP, delegation_id=a.delegation_id)
     moteur = moteur or MakeMyClip()
 
@@ -103,7 +104,7 @@ def _serveur(racine: Path, a: Acces, postmill_url: str, attente_s: float, moteur
                        sonde=_sonder(sonde))
 
     return Serveur(fabrique, attente_s=attente_s, dossiers=(racine, a.depot),
-                   postmill=Postmill(postmill_url, a.cle_postmill))
+                   postmill=Postmill(postmill_url, a.cle_postmill, medias=medias))
 
 
 class _Porte:
@@ -135,14 +136,14 @@ class _Porte:
 
 
 def application(racine: Path, acces: list[Acces], *, hotes: list[str], origines: list[str] = [],
-                postmill_url: str = "", attente_s: float = ATTENTE_HTTP_S, moteur: Any = None,
+                postmill_url: str = "", postmill_medias: str = "", attente_s: float = ATTENTE_HTTP_S, moteur: Any = None,
                 sonde: Any = None) -> Starlette:
     """L'application ASGI. ``moteur`` et ``sonde`` ne servent qu'aux tests."""
     racine = Path(racine).resolve()
     securite = TransportSecuritySettings(allowed_hosts=hotes, allowed_origins=origines)
     gestionnaires = []
     for a in acces:
-        serveur = _serveur(racine, a, postmill_url, attente_s, moteur, sonde)
+        serveur = _serveur(racine, a, postmill_url, postmill_medias, attente_s, moteur, sonde)
         # Sans état : aucune session à voler ni à perdre au redémarrage.
         gestionnaires.append((a.jeton_sha256, StreamableHTTPSessionManager(
             app=construire(serveur), stateless=True, json_response=True, security_settings=securite,
@@ -176,6 +177,7 @@ def servir(env: Mapping[str, str], *, moteur: Any = None, sonde: Any = None) -> 
     app = application(
         Path(env["CF_RACINE"]), lire_acces(Path(env["CF_HTTP_ACCES"])), hotes=_liste(env["CF_HTTP_HOTES"]),
         origines=_liste(env.get("CF_HTTP_ORIGINES", "")), postmill_url=env.get("POSTMILL_URL", ""),
+        postmill_medias=env.get("CF_POSTMILL_MEDIAS", ""),
         attente_s=float(env.get("CF_HTTP_ATTENTE") or ATTENTE_HTTP_S), moteur=moteur, sonde=sonde)
     # Ni journal des requêtes, ni en-têtes écrits : aucun jeton dans les journaux.
     uvicorn.run(app, host=env.get("CF_HTTP_ECOUTE") or "127.0.0.1", port=int(env.get("CF_HTTP_PORT") or 8000),

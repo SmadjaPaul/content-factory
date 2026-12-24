@@ -26,7 +26,7 @@ DEPOT_CODE = Path(__file__).resolve().parents[1]
 OUTILS = {"creer_production", "lister_productions", "importer", "monter", "lire_montage", "corriger",
           "revenir_a", "previsualiser", "lister_versions", "exporter", "demander_approbation",
           "preparer_publication", "publier", "etat_publication", "deposer_dans_postmill",
-          "creer_voix_off"}
+          "creer_voix_off", "lister_medias_postmill", "importer_depuis_postmill"}
 
 
 @unittest.skipIf(Client is None, "extra « mcp » non installé")
