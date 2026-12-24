@@ -56,6 +56,19 @@ compte de la machine. N'exposez jamais ce port (pas de tunnel, pas de proxy).
 - Chaque objet est cherché dans l'espace de l'utilisateur ; celui d'un autre
   répond « introuvable », comme un objet absent.
 
+## Accord sur une publication
+
+Pour chaque publication préparée de la version courante, sans décision, la page montre le
+format, le compte, les réglages, le texte, la date, le mode et la vidéo dont le SHA-256 est
+lié à la publication. Deux gestes : « Approuver » et « Refuser » (motif obligatoire).
+
+- Commande `approval.decide` : humain seulement, rôle `owner` ou `reviewer`. Si la
+  production est encore en montage, l'accord la passe d'abord en relecture (`owner` ou
+  `editor`) : un `reviewer` attend donc la demande d'approbation.
+- L'accord est refusé si le contenu affiché ou le fichier vidéo a changé.
+- Approuver une publication valide aussi la version. Refuser une publication refuse aussi
+  la version jusqu'à un nouvel accord.
+
 ## Demandes de correction
 
 La page enregistre la demande (`<racine>/web/travaux.sqlite3`). Un fil traite les
@@ -123,4 +136,5 @@ CSRF, traversée de chemin, `Range`, texte hostile et envois trop gros.
 - Un seul serveur par dossier de données.
 - Se déconnecter remplace le cookie ; une copie de l'ancien reste valable jusqu'à
   son expiration.
-- Pas de suppression de vidéo ni de publication depuis la page.
+- Pas de suppression de vidéo, ni de préparation, d'envoi ou de suppression de publication
+  depuis la page.

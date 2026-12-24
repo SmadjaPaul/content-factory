@@ -41,7 +41,8 @@ progress { width: 100%; margin-top: .5rem; }
 .deux { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin-bottom: .75rem; }
 .travail { margin: .75rem 0 0; padding: .6rem .8rem; border-left: 4px solid var(--accent); background: var(--carte); border-radius: 6px; }
 .travail.echec, .travail.bloque { border-left-color: var(--rouge); }
-#demandes li, #exports li { border-top: 1px solid var(--ligne); padding: .6rem 0; }
+.texte { white-space: pre-wrap; }
+#attente li, #demandes li, #exports li { border-top: 1px solid var(--ligne); padding: .6rem 0; }
 #demandes p { margin: .2rem 0; white-space: pre-wrap; }
 .fait { color: var(--vert); font-weight: 600; }
 .non_realisable { font-weight: 600; }

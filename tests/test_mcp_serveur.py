@@ -3,14 +3,17 @@
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 try:
     import anyio
     from mcp import Client, StdioServerParameters
+    from content_factory import mcp_serveur
     from content_factory.mcp_serveur import _sans_chemin
 except ImportError:
     Client = None
@@ -128,6 +131,21 @@ class ServeurMcp(Cas):
         self.session(scenario, env=cles)
         vues = [ligne for ligne in (self.tmp / "appels.txt").read_text().split("\n") if ligne.startswith("postiz=")]
         self.assertEqual(vues, ["postiz="])
+
+    def test_la_cle_postmill_est_retiree_au_demarrage(self):
+        arguments = ["--racine", str(self.tmp / "racine"), "--depot", str(self.tmp / "depot"),
+                     "--workspace", self.ws, "--agent", "agent-mcp", "--delegation", "inutilisee"]
+        herite = []
+
+        def a_la_place_du_service(*_):  # un sous-processus lancé pendant le service
+            herite.append(subprocess.run(
+                [sys.executable, "-c", "import os; print('POSTMILL_API_KEY' in os.environ)"],
+                capture_output=True, text=True, check=True).stdout.strip())
+
+        with mock.patch.dict("os.environ", {"POSTMILL_API_KEY": "cle-de-test"}), \
+                mock.patch.object(mcp_serveur.anyio, "run", a_la_place_du_service):
+            mcp_serveur.main(arguments, moteur=object())
+        self.assertEqual(herite, ["False"])
 
     def tue(self, etape, nom, arguments, production=None):
         """Un serveur tué (SIGKILL) pendant ``etape`` : l'appel n'aboutit pas."""

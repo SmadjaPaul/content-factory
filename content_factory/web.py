@@ -648,6 +648,8 @@ class Gestionnaire(BaseHTTPRequestHandler):
         ("POST", r"/api/demandes/(\w+)/relancer", "relancer"),
         ("POST", r"/api/productions/(\w+)/revenir", "revenir"),
         ("POST", r"/api/productions/(\w+)/valider", "valider"),
+        ("GET", r"/api/productions/(\w+)/publications/(\w+)/video", "video_publication"),
+        ("POST", r"/api/productions/(\w+)/publications/(\w+)/decision", "decider_publication"),
         ("POST", r"/api/productions/(\w+)/versions/(\d{1,9})/apercu", "apercu"),
         ("GET", r"/api/productions/(\w+)/versions/(\d{1,9})/video", "video"),
         ("POST", r"/api/productions/(\w+)/versions/(\d{1,9})/exports", "exporter"),
@@ -871,12 +873,14 @@ class Gestionnaire(BaseHTTPRequestHandler):
         try:
             production = self._production(atelier, identifiant)
             versions = atelier.lister_versions(identifiant)
+            publications = atelier.publications_en_attente(identifiant)
         finally:
             atelier.fermer()
         travaux = [dict(t) for t in self.app.sql(
             "select * from travaux where utilisateur=? and production=? order by rowid", utilisateur, identifiant)]
         self._json({
             "production": production,
+            "publications": publications,
             "versions": [{"version": v["version"], "message": v["message"], "resume": v["resume"],
                           "cree_le": v["cree_le"], "duree_ms": v["duree_ms"], "approuvee": v["approuvee"],
                           "auteur": "agent" if v["cree_par"].startswith("agent") else "vous",
@@ -992,6 +996,31 @@ class Gestionnaire(BaseHTTPRequestHandler):
         finally:
             atelier.fermer()
         self._json({"version": version})
+
+    def r_decider_publication(self, session, identifiant, publication) -> None:
+        corps = self._corps()
+        decision, empreinte, motif = corps.get("decision"), corps.get("empreinte"), corps.get("motif")
+        if decision not in ("approuver", "refuser") or not isinstance(empreinte, str):
+            raise Refus(400, "Décision illisible.")
+        if decision == "refuser" and (not isinstance(motif, str) or not 0 < len(motif.strip()) <= 2000):
+            raise Refus(400, "Écrivez le motif du refus (2000 caractères au plus).")
+        atelier = self._ouvrir(session)
+        try:
+            self._production(atelier, identifiant)
+            atelier.decider_publication(identifiant, publication, empreinte, accord=decision == "approuver",
+                                        motif=motif.strip() if decision == "refuser" else None)
+        finally:
+            atelier.fermer()
+        self._json({"decision": decision})
+
+    def r_video_publication(self, session, identifiant, publication) -> None:
+        atelier = self._ouvrir(session)
+        try:
+            self._production(atelier, identifiant)
+            chemin = atelier.video_publication(identifiant, publication)
+        finally:
+            atelier.fermer()
+        self._envoyer_fichier(chemin)
 
     def r_apercu(self, session, identifiant, version) -> None:
         self._rendu(session, identifiant, version, "apercu", None)
