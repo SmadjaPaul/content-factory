@@ -22,7 +22,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Mapping
+from typing import Callable, Mapping
 from urllib.parse import urlsplit
 
 from .errors import ContentFactoryError, IntegrityError, InvalidRequest
@@ -253,15 +253,17 @@ class Postmill:
         except InvalidRequest as erreur:
             raise InvalidRequest(f"{NON_ACTIVE} : {erreur}") from None
 
-    def telecharger(self, chemin: str, destination: Path, *, taille_max: int = TAILLE_MAX) -> None:
+    def telecharger(self, chemin: str, destination: Path, *, taille_max: int = TAILLE_MAX,
+                    place: Callable[[int], None] = lambda reste: None) -> None:
         """Copie le fichier ``chemin`` (rendu par :meth:`localiser`). Aucune clé n'est envoyée,
-        aucune redirection suivie ; taille et durée totale bornées."""
+        aucune redirection suivie ; taille et durée totale bornées. ``place`` reçoit les octets
+        restant à écrire, avant le premier puis avant chaque bloc, et lève pour arrêter."""
         classe, hote, port, _ = self._source()
         connexion = classe(hote, port, timeout=self.delai_s)
         minuteur, fin, copies = _echeance(connexion, self.delai_s)
         depasse = "délai de téléchargement dépassé"
         try:
-            self._recevoir(connexion, chemin, destination, taille_max)
+            self._recevoir(connexion, chemin, destination, taille_max, place)
         except ContentFactoryError:
             # L'horloge, pas le minuteur : le délai TLS du socket peut tomber juste avant lui.
             if time.monotonic() >= fin:
@@ -274,7 +276,7 @@ class Postmill:
                 copie.close()
 
     def _recevoir(self, connexion: http.client.HTTPConnection, chemin: str, destination: Path,
-                  taille_max: int) -> None:
+                  taille_max: int, place: Callable[[int], None]) -> None:
         coupure = ContentFactoryError("téléchargement du média interrompu")
         try:
             connexion.request("GET", chemin, headers={"Accept-Encoding": "identity"})
@@ -288,6 +290,7 @@ class Postmill:
             raise ContentFactoryError("taille du média non annoncée : téléchargement refusé")
         if int(annonce) > taille_max:
             raise InvalidRequest(f"média trop gros ({taille_max} octets au plus)")
+        place(int(annonce))
         recu = 0
         with open(destination, "wb") as sortie:
             while True:
@@ -300,6 +303,7 @@ class Postmill:
                 recu += len(bloc)
                 if recu > int(annonce):  # envoi par morceaux : http.client ignore la taille annoncée
                     raise ContentFactoryError("média plus gros que la taille annoncée : téléchargement refusé")
+                place(int(annonce) - recu + len(bloc))
                 sortie.write(bloc)
         if recu != int(annonce):
             raise coupure

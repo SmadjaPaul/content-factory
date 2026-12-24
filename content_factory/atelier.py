@@ -24,6 +24,7 @@ import uuid
 import wave
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 
 from . import parole, voix as synthese
@@ -76,6 +77,11 @@ LIMITES_TEXTE = {"x": 280, "bluesky": 300, "mastodon": 500, "threads": 500, "ins
                  "youtube": 5000, "facebook": 63206}
 SORTIE_SANS_PAROLE = ("pour avoir les mots, créer une nouvelle production (creer_production), y importer les "
                       "mêmes fichiers originaux, puis monter sans « sans_parole »")
+
+
+#: Espace gardé libre par les imports (``CF_IMPORT_MARGE_MO``) : un rendu écrit environ 1,9 Gio
+#: d'intermédiaires pour 5 minutes en 1080p.
+MARGE_IMPORT_MO = 2048
 
 
 class CommandeRefusee(ContentFactoryError):
@@ -169,6 +175,22 @@ def _avec_attribution(texte: str, reseau: Optional[str]) -> tuple[str, str]:
     raise InvalidRequest(f"texte trop long pour « {reseau} » (limite {limite}) avec l'attribution obligatoire "
                          f"de la voix off : retirer {_longueur(legende, reseau) - limite} caractères du texte"
                          f"{conseil}. Rien n'est coupé.")
+
+
+def _verifier_place(dossier: Path, demande: int = 0) -> None:
+    """Refuse si écrire ``demande`` octets entame la marge gardée libre sur le volume de ``dossier``.
+
+    Rien n'est effacé pour faire de la place.
+    """
+    reglage = os.environ.get("CF_IMPORT_MARGE_MO") or str(MARGE_IMPORT_MO)
+    if not reglage.isascii() or not reglage.isdigit():
+        raise InvalidRequest("CF_IMPORT_MARGE_MO : nombre entier de Mio attendu")
+    marge, libre = int(reglage), shutil.disk_usage(dossier).free
+    if libre - demande < marge << 20:
+        demandes = -(-demande // (1 << 20))  # arrondi au-dessus
+        raise ContentFactoryError(f"place insuffisante sur le volume : {libre >> 20} Mio libres, "
+                                  f"{demandes + marge} Mio demandés ({demandes} Mio à écrire et une marge de "
+                                  f"{marge} Mio). Aucune vidéo existante n'est supprimée.")
 
 
 def _dossier_prive(chemin: Path) -> Path:
@@ -548,11 +570,23 @@ class Atelier:
             os.close(descripteur)
             raise InvalidRequest(f"extension non prise en charge (attendues : {', '.join(sorted(EXTENSIONS))})")
         dossier = self._dossier(production_id) / "originaux"
-        with os.fdopen(descripteur, "rb") as flux, self._provisoire(dossier, extension) as copie:
-            creer_prive(copie)
-            with copie.open("wb") as destination:
-                shutil.copyfileobj(flux, destination)
-            return self._enregistrer_original(production_id, copie, extension, cle)
+        with os.fdopen(descripteur, "rb") as flux:
+            taille = os.fstat(flux.fileno()).st_size
+            _verifier_place(self.racine, taille)
+            with self._provisoire(dossier, ".depot" + extension) as copie:
+                creer_prive(copie)
+                with copie.open("wb") as destination:
+                    # Verrou du fichier, tenu jusqu'à l'enregistrement : le démarrage n'efface que les
+                    # copies d'un processus arrêté. Un import n'attend pas la fin d'un rendu.
+                    fcntl.flock(destination, fcntl.LOCK_EX)
+
+                    def ecrire(bloc: bytes) -> None:
+                        _verifier_place(dossier, max(taille - destination.tell(), len(bloc)))
+                        destination.write(bloc)
+
+                    shutil.copyfileobj(flux, SimpleNamespace(write=ecrire))
+                    destination.flush()
+                    return self._enregistrer_original(production_id, copie, extension, cle)
 
     def _enregistrer_original(self, production_id: str, copie: Path, extension: str,
                               cle: Optional[str]) -> dict[str, Any]:
@@ -601,6 +635,7 @@ class Atelier:
         self._exiger("media.register")
         if self._versions(production_id):  # avant de télécharger jusqu'à 1 Gio pour rien
             raise InvalidRequest("le montage existe déjà : importer avant de monter")
+        _verifier_place(self.racine)
         chemin = postmill.localiser(media_id)
         extension = Path(chemin).suffix.lower()
         if extension not in EXTENSIONS:
@@ -609,7 +644,7 @@ class Atelier:
         # « .postmill » : ces copies n'existent que sous le verrou lourd, le démarrage peut les effacer.
         with self._verrou_lourd(), self._provisoire(dossier, ".postmill" + extension) as copie:
             creer_prive(copie)
-            postmill.telecharger(chemin, copie)
+            postmill.telecharger(chemin, copie, place=lambda reste: _verifier_place(dossier, reste))
             # Délégation révoquée ou réduite pendant le téléchargement : rien n'est gardé.
             self._acces()
             self._exiger("media.register")
@@ -875,6 +910,13 @@ class Atelier:
                       "ws_*/prod_*/originaux/.tmp-*.postmill.*", "ws_*/voix/.tmp-*"):
             for reste in self.racine.glob(motif):
                 reste.unlink(missing_ok=True)
+        for reste in self.racine.glob("ws_*/prod_*/originaux/.tmp-*.depot.*"):  # hors du verrou lourd
+            try:
+                with reste.open("rb") as flux:
+                    fcntl.flock(flux, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    reste.unlink(missing_ok=True)
+            except OSError:  # copie en cours, ou déjà enregistrée
+                pass
 
     def _solder_interrompus(self) -> None:
         """Sous le verrou lourd, aucun rendu n'est en cours : ce qui reste vient d'un processus tué."""

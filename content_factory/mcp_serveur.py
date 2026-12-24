@@ -42,6 +42,14 @@ journal = logging.getLogger("content_factory.mcp")
 ATTENTE_S = 45.0
 #: Voix off demandées et pas encore terminées, par accès (un serveur par personne en HTTP).
 VOIX_EN_COURS_MAX = 3
+IMPORTS_EN_COURS_MAX = 3
+#: Travaux dont la file d'une personne est bornée : outils, maximum, message.
+FILES = (
+    (("creer_voix_off",), VOIX_EN_COURS_MAX,
+     f"{VOIX_EN_COURS_MAX} voix off déjà en cours : attendre la fin de l'une d'elles avant d'en demander une autre"),
+    (("importer", "importer_depuis_postmill"), IMPORTS_EN_COURS_MAX,
+     f"{IMPORTS_EN_COURS_MAX} imports déjà en cours : attendre la fin de l'un d'eux avant d'en demander un autre"),
+)
 #: Outils qui transcrivent, rendent ou copient : lancés à part, leur état se relit par le même appel.
 LONGS = frozenset({"importer", "importer_depuis_postmill", "monter", "previsualiser", "exporter", "preparer_publication",
                    "deposer_dans_postmill", "creer_voix_off"})
@@ -400,12 +408,12 @@ class Serveur:
         if travail is None or (travail.done() and (
                 nom == "preparer_publication" if travail.exception() is None
                 else time.monotonic() - travail.fini > 2 * self.attente_s)):
-            # Chaque synthèse attend le verrou dans son fil : la file d'une personne est bornée.
-            if nom == "creer_voix_off" and sum(
-                    c.startswith('["creer_voix_off"') and not t.done()
-                    for c, t in self.travaux.items()) >= VOIX_EN_COURS_MAX:
-                raise InvalidRequest(f"{VOIX_EN_COURS_MAX} voix off déjà en cours : attendre la fin de l'une "
-                                     "d'elles avant d'en demander une autre")
+            # Chaque synthèse ou import attend le verrou dans son fil : la file d'une personne est bornée.
+            for outils, maximum, message in FILES:
+                prefixes = tuple(f'["{outil}"' for outil in outils)
+                if nom in outils and sum(c.startswith(prefixes) and not t.done()
+                                         for c, t in self.travaux.items()) >= maximum:
+                    raise InvalidRequest(message)
             travail = self.travaux[cle] = self._lancer(nom, arguments)
         debut = signale = anyio.current_time()
         while not travail.done() and anyio.current_time() - debut < self.attente_s:

@@ -308,10 +308,44 @@ class Import(Cas):
         self.alice.importer(self.production, "rush.mp4")
         avant = self.restes()
         (self.tmp / "depot" / "gros.mp4").write_bytes(VIDEO)
-        for libres in ((99,), (500, 500, 50)):
+        for libres in ((99,), (500, 50)):
             with self.disque(*libres), self.assertRaisesRegex(ContentFactoryError, "place insuffisante"):
                 self.alice.importer(self.production, "gros.mp4")
             self.assertEqual(self.restes(), avant)
+
+    def test_copie_locale_d_un_processus_tue_effacee_au_demarrage(self):
+        self.alice.importer(self.production, "rush.mp4")
+        garde = self.restes()
+        dossier = next((self.tmp / "racine").glob("ws_*/prod_*/originaux"))
+        noms = []
+
+        def copier(flux, destination):
+            noms.extend(p.name for p in dossier.glob(".tmp-*"))
+            raise KeyboardInterrupt
+
+        (self.tmp / "depot" / "autre.mp4").write_bytes(VIDEO)
+        with mock.patch("shutil.copyfileobj", copier), self.assertRaises(KeyboardInterrupt):
+            self.alice.importer(self.production, "autre.mp4")
+        self.assertEqual(self.restes(), garde)  # interrompu : rien de partiel
+        (dossier / noms[0]).write_bytes(b"partiel")  # processus tué : le nettoyage n'a pas couru
+        self.atelier(humain("alice"))
+        self.assertEqual(self.restes(), garde)
+
+    def test_le_demarrage_garde_une_copie_locale_en_cours(self):
+        (self.tmp / "depot" / "autre.mp4").write_bytes(VIDEO)
+        dossier = None
+        vraie = shutil.copyfileobj
+
+        def copier(flux, destination):
+            nonlocal dossier
+            dossier = next((self.tmp / "racine").glob("ws_*/prod_*/originaux"))
+            self.atelier(humain("alice"))  # démarrage pendant la copie
+            self.assertEqual(len(list(dossier.glob(".tmp-*"))), 1)
+            vraie(flux, destination)
+
+        with mock.patch("shutil.copyfileobj", copier):
+            self.alice.importer(self.production, "autre.mp4")
+        self.assertEqual(len(self.restes()), 1)
 
     def test_marge_par_defaut_et_reglage_illisible(self):
         with mock.patch("shutil.disk_usage", lambda c: shutil._ntuple_diskusage(20 << 30, 0, 2000 << 20)), \
