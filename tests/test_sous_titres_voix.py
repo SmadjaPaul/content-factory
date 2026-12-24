@@ -7,6 +7,7 @@ le mot affiché et le mot prononcé exige la vraie voix Kokoro, MakeMyClip et le
 import array
 import hashlib
 import itertools
+import json
 import os
 import tempfile
 import unittest
