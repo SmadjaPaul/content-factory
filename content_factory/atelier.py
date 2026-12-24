@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 
 from . import parole, voix as synthese
+from . import sous_titres_voix
 from .canonical import canonical_json, digest
 from .commands import COMMAND_SPECS
 from .correction import GAIN_MIN_DB
@@ -796,6 +797,10 @@ class Atelier:
             montage["voix_off"] = {**{k: voix_off[k] for k in ("debut_ms", "duree_ms", "volume_origine_db")},
                                    "fichier": f"{self.workspace_id}/voix/{voix_off['fichier']}",
                                    "attribution": synthese.ATTRIBUTION}
+            if "sous_titres" in voix_off:
+                montage["voix_off"]["sous_titres"] = [
+                    {"in_ms": voix_off["debut_ms"] + c["in_ms"], "out_ms": voix_off["debut_ms"] + c["out_ms"],
+                     "texte": c["text"]} for c in voix_off["sous_titres"]]
         return {"production_id": production_id, "version": entite["version"], "etape": production["stage"],
                 "datation": datation, **montage,
                 "parole_non_transcrite": parole.entendues(zones, montage["plans"])}
@@ -969,6 +974,13 @@ class Atelier:
                     self._acces()
                     self._exiger("media.register")
                     os.replace(copie, sortie)
+            # Le texte écrit : celui des sous-titres de la voix.
+            ecrit = sortie.with_suffix(".txt")
+            if not ecrit.is_file():
+                with self._provisoire(sortie.parent, ".txt") as copie:
+                    creer_prive(copie)
+                    copie.write_text(texte, "utf-8")
+                    os.replace(copie, ecrit)
         return {"chemin": str(sortie), "duree_ms": _duree_son_ms(sortie), "sha256": _sha256(sortie),
                 "attribution": synthese.ATTRIBUTION}
 
@@ -979,14 +991,39 @@ class Atelier:
             raise IntegrityError("voix off absente ou modifiée")
         return chemin
 
+    def _sous_titres_voix(self, wav: Path, duree_ms: int) -> tuple[list[dict[str, Any]], int]:
+        """Texte écrit de la voix ``wav``, daté par transcription ; et le nombre de mots répartis.
+
+        La transcription est gardée à côté de la voix : un rejeu donne les mêmes dates.
+        """
+        ecrit, dates_gardees = wav.with_suffix(".txt"), wav.with_suffix(".mots.json")
+        if not ecrit.is_file():
+            raise InvalidRequest("texte de cette voix absent : rappeler creer_voix_off avec le même texte, "
+                                 "puis reposer la voix")
+        ecrits = sous_titres_voix.mots_ecrits(ecrit.read_text("utf-8"))
+        with self._verrou_lourd():
+            self._acces()
+            if not dates_gardees.is_file():
+                with tempfile.TemporaryDirectory(dir=self.racine, prefix="travail-") as travail:
+                    mots = self.moteur.transcrire(wav, Path(travail), source_id="voix")
+                if not mots or not ecrits:
+                    raise ContentFactoryError("aucune parole reconnue dans la voix off : sous-titres impossibles")
+                with self._provisoire(wav.parent, ".json") as copie:
+                    creer_prive(copie)
+                    copie.write_text(json.dumps([{k: m[k] for k in ("texte", "debut_ms", "fin_ms")}
+                                                 for m in mots], ensure_ascii=False), "utf-8")
+                    os.replace(copie, dates_gardees)
+        dates, repartis = sous_titres_voix.dater(ecrits, json.loads(dates_gardees.read_text("utf-8")))
+        return sous_titres_voix.sous_titres(ecrits, dates, duree_ms), repartis
+
     @_erreurs_claires
     def poser_voix_off(self, production_id: str, fichier: str, version_attendue: int, *, debut_ms: int = 0,
                        volume_origine_db: float = VOLUME_SOUS_LA_VOIX_DB, message: Optional[str] = None,
-                       cle: Optional[str] = None) -> dict[str, Any]:
+                       sous_titres: bool = False, cle: Optional[str] = None) -> dict[str, Any]:
         """Nouvelle version : la voix off ``fichier`` commence à ``debut_ms`` du montage.
 
         Le montage porte une seule voix off : la poser à nouveau la remplace. ``volume_origine_db`` :
-        gain du son du montage pendant la voix.
+        gain du son du montage pendant la voix. ``sous_titres`` : graver le texte écrit de la voix.
         """
         self._production(production_id)
         self._exiger("edit.version.commit", production_id=production_id)
@@ -995,6 +1032,8 @@ class Atelier:
             raise InvalidRequest("debut_ms : 0 ou plus")
         if type(volume_origine_db) not in (int, float) or not GAIN_MIN_DB <= volume_origine_db <= 0:
             raise InvalidRequest(f"volume_origine_db : de {GAIN_MIN_DB} à 0")
+        if type(sous_titres) is not bool:
+            raise InvalidRequest("sous_titres : true ou false")
         trouve = _VOIX.fullmatch(fichier) if isinstance(fichier, str) else None
         # Même message pour une voix absente et pour celle d'un autre espace.
         if not trouve or trouve[1] not in (None, self.workspace_id):
@@ -1005,6 +1044,9 @@ class Atelier:
         voix_off = {"fichier": trouve[2], "sha256": _sha256(chemin), "debut_ms": debut_ms,
                     "duree_ms": _duree_son_ms(chemin), "volume_origine_db": float(volume_origine_db)}
         message = _message(f"Voix off posée à {debut_ms} ms" if message is None else message)
+        repartis = 0
+        if sous_titres:
+            voix_off["sous_titres"], repartis = self._sous_titres_voix(chemin, voix_off["duree_ms"])
 
         def poser() -> dict[str, Any]:
             courante = self._attendre(production_id, version_attendue)
@@ -1014,8 +1056,11 @@ class Atelier:
             assert_valid_edit_document(document)
             resume = [f"Voix off posée à {debut_ms} ms ({voix_off['duree_ms']} ms), son du montage à "
                       f"{volume_origine_db:g} dB pendant la voix.", *_alerte_voix(document)]
-            return {**self._deposer(production_id, document, message, resume),
-                    "attribution": synthese.ATTRIBUTION}
+            rendu = {**self._deposer(production_id, document, message, resume),
+                     "attribution": synthese.ATTRIBUTION}
+            if sous_titres:
+                rendu["sous_titres_voix"] = {"nombre": len(voix_off["sous_titres"]), "mots_repartis": repartis}
+            return rendu
 
         demande = ["poser_voix_off", production_id, voix_off, message, version_attendue]
         if cle is None:

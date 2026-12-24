@@ -686,14 +686,16 @@ def _composition(document: Mapping[str, Any], ratio: str, cadrage: Optional[Mapp
         clips.append(element)
 
     pistes_rendu = [{"id": "v0", "kind": "video", "muted": False, "transitions": [], "clips": clips}]
-    textes = []
+    parole: list[Mapping[str, Any]] = []
     if (document.get("subtitles") or {}).get("burn_in", True):
         langue = (document.get("subtitles") or {}).get("primary")
         for piste in pistes.get("subtitle", []):
             if langue and piste.get("language") not in (None, langue):
                 continue
-            for cue in piste.get("cues") or []:
-                textes += _sous_titre(cue, largeur, hauteur, len(textes))
+            parole += piste.get("cues") or []
+    textes = []
+    for cue in _avec_la_voix(parole, document):
+        textes += _sous_titre(cue, largeur, hauteur, len(textes))
     if textes:
         pistes_rendu.append({"id": "captions", "kind": "video", "muted": False, "transitions": [], "clips": textes})
 
@@ -702,6 +704,28 @@ def _composition(document: Mapping[str, Any], ratio: str, cadrage: Optional[Mapp
         raise InvalidRequest("loudness_lufs entre -30 et -9 attendu")
     return {"width": largeur, "height": hauteur, "fps": document["timebase"]["fps"], "fit": fit,
             "loudness": {"targetLufs": -14 if cible is None else cible}, "tracks": pistes_rendu}
+
+
+def _avec_la_voix(parole: list[Mapping[str, Any]], document: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """Les sous-titres de la parole, et ceux de la voix off s'ils sont demandés.
+
+    Tant que ceux de la voix sont à l'écran (du premier au dernier), la parole n'est pas sous-titrée :
+    deux textes ne se superposent pas. Ceux de la voix sont gravés même si ``burn_in`` est faux.
+    """
+    voix = document.get("voix_off") or {}
+    decalage, fin = voix.get("debut_ms", 0), document["duration_ms"]
+    dits = [{"index": f"voix {n}", "in_ms": decalage + c["in_ms"], "out_ms": min(decalage + c["out_ms"], fin),
+             "text": c["text"]} for n, c in enumerate(voix.get("sous_titres") or [], 1)
+            if decalage + c["in_ms"] < fin]
+    if not dits:
+        return parole
+    pris, rendu = (dits[0]["in_ms"], dits[-1]["out_ms"]), []
+    for cue in parole:
+        for debut, sortie in ((cue["in_ms"], min(cue["out_ms"], pris[0])),
+                              (max(cue["in_ms"], pris[1]), cue["out_ms"])):
+            if sortie - debut >= 100:  # un reste plus bref ne se lit pas
+                rendu.append({**cue, "in_ms": debut, "out_ms": sortie})
+    return sorted([*rendu, *dits], key=lambda c: c["in_ms"])
 
 
 def _entre(valeur: Any, bas: float, haut: float) -> bool:

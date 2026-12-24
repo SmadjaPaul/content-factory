@@ -44,7 +44,7 @@ ATTENTE_S = 45.0
 VOIX_EN_COURS_MAX = 3
 #: Outils qui transcrivent, rendent ou copient : lancés à part, leur état se relit par le même appel.
 LONGS = frozenset({"importer", "importer_depuis_postmill", "monter", "previsualiser", "exporter", "preparer_publication",
-                   "deposer_dans_postmill", "creer_voix_off"})
+                   "deposer_dans_postmill", "creer_voix_off", "poser_voix_off"})
 #: Travaux dont la version « courante » est figée au premier appel.
 FIGES = ("previsualiser", "exporter", "deposer_dans_postmill")
 #: ``--outils correction`` : retoucher un montage existant, rien d'autre.
@@ -169,7 +169,9 @@ def _outils() -> dict[str, tuple[str, dict[str, Any]]]:
                     "volume_origine_db": {"type": "number", "minimum": correction.GAIN_MIN_DB, "maximum": 0,
                                           "description": "son de la vidéo pendant la voix, en dB (défaut "
                                                          f"{VOLUME_SOUS_LA_VOIX_DB:g})"},
-                    "message": _borne(2000, "la demande d'origine, telle qu'écrite")})),
+                    "message": _borne(2000, "la demande d'origine, telle qu'écrite"),
+                    "sous_titres": {"type": "boolean", "description": "graver en sous-titres le texte écrit "
+                                    "de la voix (défaut : false). Long la première fois."}})),
         "demander_approbation": (
             "Soumet la version courante à la relecture d'un humain. N'approuve rien.",
             _objet(production)),

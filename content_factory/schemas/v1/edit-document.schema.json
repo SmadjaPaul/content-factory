@@ -100,7 +100,13 @@
     "VoixOff": {
       "type": "object", "additionalProperties": false, "description": "Voix off ajoutée au son du montage, à un instant de la timeline.",
       "required": ["fichier", "sha256", "debut_ms", "duree_ms", "volume_origine_db"], "properties": {
-        "fichier": {"type": "string", "pattern": "^[0-9a-f]{64}\\.wav$"}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "debut_ms": {"type": "integer", "minimum": 0}, "duree_ms": {"type": "integer", "minimum": 1}, "volume_origine_db": {"type": "number", "minimum": -60, "maximum": 0}
+        "fichier": {"type": "string", "pattern": "^[0-9a-f]{64}\\.wav$"}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "debut_ms": {"type": "integer", "minimum": 0}, "duree_ms": {"type": "integer", "minimum": 1}, "volume_origine_db": {"type": "number", "minimum": -60, "maximum": 0},
+        "sous_titres": {"type": "array", "description": "Texte écrit de la voix, daté depuis son début.", "items": {"$ref": "#/$defs/SousTitreVoix"}}
+      }
+    },
+    "SousTitreVoix": {
+      "type": "object", "additionalProperties": false, "required": ["in_ms", "out_ms", "text"], "properties": {
+        "in_ms": {"type": "integer", "minimum": 0}, "out_ms": {"type": "integer", "minimum": 1}, "text": {"type": "string", "minLength": 1}
       }
     },
     "Subtitles": {
