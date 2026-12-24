@@ -406,6 +406,34 @@ class Import(Cas):
         self.assertEqual(sorted(issues), ["importé", "place insuffisante"])
         self.assertEqual(len(self.restes()), 1)
 
+    def test_import_en_cours_refus_apres_une_attente_bornee(self):
+        chemin = self.tmp / "racine" / "verrou-imports"
+        with mediatheque() as (client, *_r):
+            appels = (lambda a: a.importer(self.production, "rush.mp4"),
+                      lambda a: a.importer_depuis_postmill(self.production, "m-alice", client))
+            for appeler in appels:
+                issues = []
+
+                def lancer():
+                    atelier = self.atelier(humain("alice"))
+                    try:
+                        issues.append(appeler(atelier))
+                    except ContentFactoryError as erreur:
+                        issues.append(str(erreur))
+
+                with chemin.open("a") as verrou, \
+                        mock.patch("content_factory.atelier.ATTENTE_IMPORT_S", 0.3, create=True):
+                    fcntl.flock(verrou, fcntl.LOCK_EX)  # un autre import copie
+                    fil = threading.Thread(target=lancer, daemon=True)
+                    fil.start()
+                    fil.join(5)
+                    en_attente = fil.is_alive()
+                    fcntl.flock(verrou, fcntl.LOCK_UN)
+                    fil.join(30)
+                self.assertFalse(en_attente, "l'import attend sans borne")
+                self.assertEqual(issues, ["un autre import est en cours, réessaie dans quelques minutes"])
+                self.assertEqual(self.restes(), [])
+
     def test_marge_par_defaut_et_reglage_illisible(self):
         with mock.patch("shutil.disk_usage", lambda c: shutil._ntuple_diskusage(20 << 30, 0, 2000 << 20)), \
                 mock.patch.dict(os.environ, {"CF_IMPORT_MARGE_MO": ""}):

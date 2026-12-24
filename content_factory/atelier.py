@@ -19,6 +19,7 @@ import shutil
 import sqlite3
 import stat
 import tempfile
+import time
 import unicodedata
 import uuid
 import wave
@@ -83,6 +84,8 @@ SORTIE_SANS_PAROLE = ("pour avoir les mots, créer une nouvelle production (cree
 #: Espace gardé libre par les imports (``CF_IMPORT_MARGE_MO``) : un rendu écrit environ 1,9 Gio
 #: d'intermédiaires pour 5 minutes en 1080p.
 MARGE_IMPORT_MO = 2048
+#: Attente d'un import derrière un autre avant de refuser : le temps d'une copie locale, pas d'un téléchargement.
+ATTENTE_IMPORT_S = 10.0
 
 
 class CommandeRefusee(ContentFactoryError):
@@ -550,10 +553,20 @@ class Atelier:
     @contextmanager
     def _verrou_imports(self) -> Iterator[None]:
         """Une seule copie d'import à la fois : la suivante voit la place déjà prise et est refusée avant
-        de copier. À prendre après le verrou lourd, jamais avant."""
+        de copier. Elle attend au plus ``ATTENTE_IMPORT_S``, puis refuse sans avoir rien écrit. À prendre
+        après le verrou lourd, jamais avant."""
         creer_prive(self.racine / "verrou-imports")
         with open(self.racine / "verrou-imports", "a") as verrou:
-            fcntl.flock(verrou, fcntl.LOCK_EX)
+            fin = time.monotonic() + ATTENTE_IMPORT_S
+            while True:
+                try:
+                    fcntl.flock(verrou, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= fin:
+                        raise ContentFactoryError(
+                            "un autre import est en cours, réessaie dans quelques minutes") from None
+                    time.sleep(0.2)
             yield
 
     @contextmanager

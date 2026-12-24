@@ -1,5 +1,6 @@
 """Serveur MCP (PRD-213), avec le vrai client du SDK et le serveur en sous-processus."""
 
+import fcntl
 import hashlib
 import json
 import os
@@ -386,6 +387,23 @@ class ServeurMcp(Cas):
                 "poser_voix_off", {"production_id": production, "fichier": fichier, "version_attendue": 1},
                 lambda: None)
         self.assertEqual((resultat["version"], poser.call_count), (2, 1))
+
+    def test_import_en_cours_refus_clair_par_le_mcp(self):
+        serveur = mcp_serveur.Serveur(lambda: ouvrir(self.tmp, HumanPrincipal("alice"), workspace_id=self.ws),
+                                      attente_s=30)
+        production = self.alice.creer_production("x")["production_id"]
+
+        async def progres(*_, **__):
+            pass
+
+        async def demander():
+            return await serveur.appeler("importer", {"production_id": production, "chemin": "rush.mp4"}, progres)
+
+        with (self.tmp / "racine" / "verrou-imports").open("a") as verrou, \
+                mock.patch("content_factory.atelier.ATTENTE_IMPORT_S", 0.3):
+            fcntl.flock(verrou, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(ContentFactoryError, "un autre import est en cours"):
+                anyio.run(demander)
 
     def test_liste_exacte_des_outils(self):
         async def scenario(appeler, client):
