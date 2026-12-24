@@ -12,6 +12,7 @@
       "type": "array", "items": {"$ref": "#/$defs/Transition"}
     }, "audio": {"$ref": "#/$defs/Audio"},
     "correction": {"type": "object", "description": "Réglages et textes corrigés de content_factory.correction."},
+    "voix_off": {"$ref": "#/$defs/VoixOff"},
     "subtitles": {"$ref": "#/$defs/Subtitles"}, "provenance": {"$ref": "#/$defs/Provenance"}, "output": {"$ref": "#/$defs/Output"}, "title": {"type": "string", "minLength": 1}
   },
   "$defs": {
@@ -93,6 +94,12 @@
     "MusicBed": {
       "type": "object", "additionalProperties": false, "required": ["source_id"], "properties": {
         "source_id": {"type": "string", "minLength": 1}, "gain_db": {"type": "number"}, "ducking": {"type": "boolean"}, "fade_in_ms": {"type": "integer", "minimum": 0}, "fade_out_ms": {"type": "integer", "minimum": 0}
+      }
+    },
+    "VoixOff": {
+      "type": "object", "additionalProperties": false, "description": "Voix off ajoutée au son du montage, à un instant de la timeline.",
+      "required": ["fichier", "sha256", "debut_ms", "duree_ms", "volume_origine_db"], "properties": {
+        "fichier": {"type": "string", "pattern": "^[0-9a-f]{64}\\.wav$"}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "debut_ms": {"type": "integer", "minimum": 0}, "duree_ms": {"type": "integer", "minimum": 1}, "volume_origine_db": {"type": "number", "minimum": -60, "maximum": 0}
       }
     },
     "Subtitles": {

@@ -1,0 +1,278 @@
+"""Voix off posée sur le montage (PLT-1083).
+
+Les règles se testent sans outil externe. Les mesures sur l'export exigent le vrai moteur
+(MakeMyClip, Node, ffmpeg avec ``drawtext``) ; la synthèse Kokoro, ``CF_VOIX_MODELES``.
+Sous le vrai moteur, seule la transcription est imposée : le montage exige des mots.
+"""
+
+import array
+import hashlib
+import importlib.util
+import json
+import math
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+import wave
+from contextlib import contextmanager
+from pathlib import Path
+from unittest import mock
+
+from content_factory import voix
+from content_factory.atelier import Atelier, creer_espace
+from content_factory.canonical import digest
+from content_factory.errors import ConflictError, IntegrityError, InvalidRequest, PermissionDenied
+from content_factory.identity import AgentPrincipal
+from content_factory.moteurs import MakeMyClip
+from tests.test_atelier import FUTUR, Cas, humain, supprimer
+from tests.test_moteurs import document
+
+REEL = bool(os.environ.get("CF_VOIX_MODELES")) and importlib.util.find_spec("kokoro_onnx") is not None
+FFMPEG = os.environ.get("MAKEMYCLIP_FFMPEG_PATH") or shutil.which("ffmpeg")
+CLI = os.environ.get("CF_MAKEMYCLIP_CLI") or f"{os.environ.get('CF_OUTILS', '')}/makemyclip/dist/cli.js"
+MOTEUR = bool(FFMPEG and Path(CLI).is_file() and shutil.which(os.environ.get("CF_NODE", "node")))
+#: Son du montage : grave, pour le séparer de la voix.
+FOND_HZ = 100
+#: Voix de substitution des mesures : un son aigu, absent du montage.
+VOIX_HZ = 1500
+
+
+def son(chemin: Path, duree_s: float, hz: int = VOIX_HZ) -> Path:
+    """Un WAV mono 24 kHz, au format de ``creer_voix_off``."""
+    chemin.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(chemin), "wb") as fichier:
+        fichier.setparams((1, 2, 24_000, 0, "NONE", ""))
+        fichier.writeframes(array.array("h", (int(6000 * math.sin(2 * math.pi * hz * i / 24_000))
+                                              for i in range(round(24_000 * duree_s)))).tobytes())
+    return chemin
+
+
+def deposer_voix(racine: Path, espace: str, duree_s: float = 1.0) -> str:
+    """Écrit une voix là où ``creer_voix_off`` l'écrit ; rend son « fichier »."""
+    nom = hashlib.sha256(f"{duree_s}".encode()).hexdigest() + ".wav"
+    son(racine / espace / "voix" / nom, duree_s)
+    return f"{espace}/voix/{nom}"
+
+
+class Poser(Cas):
+    def setUp(self):
+        super().setUp()
+        self.production = self.monte()
+        self.voix = deposer_voix(self.tmp / "racine", self.ws)
+
+    def test_nouvelle_version_et_versions_intactes(self):
+        avant = self.alice._version(self.production)
+        pose = self.alice.poser_voix_off(self.production, self.voix, 1, debut_ms=600, volume_origine_db=-20)
+        self.assertEqual(pose["version"], 2)
+        self.assertIn("CC BY 4.0", pose["attribution"])
+        self.assertEqual(self.alice._version(self.production, 1), avant)
+        lu = self.alice.lire_montage(self.production)["voix_off"]
+        self.assertEqual((lu["fichier"], lu["debut_ms"], lu["duree_ms"], lu["volume_origine_db"]),
+                         (self.voix, 600, 1000, -20.0))
+        # Une correction garde la voix ; revenir à la version 1 la retire.
+        self.alice.corriger(self.production, supprimer(0, 0), "retire bonjour", 2)
+        self.assertEqual(self.alice.lire_montage(self.production)["voix_off"]["debut_ms"], 600)
+        self.alice.revenir_a(self.production, 1)
+        self.assertNotIn("voix_off", self.alice.lire_montage(self.production))
+
+    def test_voix_d_un_autre_espace_inconnue(self):
+        bob = creer_espace(self.tmp / "racine", "Bob", "bob")
+        sienne = deposer_voix(self.tmp / "racine", bob, 2.0)
+        for demande in (sienne, sienne.rsplit("/", 1)[1], f"{self.ws}/voix/../../{sienne}", "../x.wav", 7):
+            with self.subTest(demande=demande), self.assertRaisesRegex(InvalidRequest, "^voix off inconnue"):
+                self.alice.poser_voix_off(self.production, demande, 1)
+        self.assertEqual(len(self.alice.lister_versions(self.production)), 1)
+
+    def test_reglages_refuses(self):
+        duree = self.alice.lire_montage(self.production)["duree_ms"]
+        for attendu, reglage in (("debut_ms", {"debut_ms": -1}), ("après la fin", {"debut_ms": duree}),
+                                 ("debut_ms", {"debut_ms": 1.5}), ("volume", {"volume_origine_db": 3}),
+                                 ("volume", {"volume_origine_db": -61})):
+            with self.subTest(reglage=reglage), self.assertRaisesRegex(InvalidRequest, attendu):
+                self.alice.poser_voix_off(self.production, self.voix, 1, **reglage)
+        with self.assertRaises(ConflictError):
+            self.alice.poser_voix_off(self.production, self.voix, 2)
+
+    def test_voix_qui_ne_tient_plus_est_signalee(self):
+        longue = deposer_voix(self.tmp / "racine", self.ws, 30.0)
+        pose = self.alice.poser_voix_off(self.production, longue, 1)
+        self.assertIn("coupée à la fin", pose["resume"][-1])
+        duree = self.alice.lire_montage(self.production)["duree_ms"]
+        self.alice.poser_voix_off(self.production, self.voix, 2, debut_ms=duree - 500)
+        corrige = self.alice.corriger(self.production, supprimer(5, 7), "coupe la fin", 3)
+        self.assertTrue(any("n'est plus entendue" in ligne for ligne in corrige["resume"]), corrige["resume"])
+
+    def test_fichier_modifie_refuse_au_rendu(self):
+        self.alice.poser_voix_off(self.production, self.voix, 1)
+        son(self.tmp / "racine" / self.voix, 1.0, hz=900)
+        with self.assertRaisesRegex(IntegrityError, "voix off absente ou modifiée"):
+            self.alice.exporter(self.production, "16:9")
+
+    def test_reste_de_synthese_efface(self):
+        reste = self.tmp / "racine" / self.ws / "voix" / ".tmp-interrompu.wav"
+        reste.write_bytes(b"RIFF")
+        self.atelier(humain("alice"))
+        self.assertFalse(reste.exists())
+
+    def test_droits_relus_apres_l_attente_du_verrou(self):
+        delegation = self.alice.deleguer("agent-voix", expire_le=FUTUR)
+        scopes = tuple(self.alice.bus.state.get("Delegation", delegation)["permissions"])
+        agent = self.atelier(AgentPrincipal("agent-voix", scopes=scopes, delegation_id=delegation))
+        # Le fichier existe déjà : aucune synthèse, seul le contrôle après le verrou peut refuser.
+        nom = digest(["Bonjour", "ff_siwis", 1.0, voix.FICHIERS]).split(":")[-1] + ".wav"
+        son(self.tmp / "racine" / self.ws / "voix" / nom, 1.0)
+        verrou = Atelier._verrou_lourd
+
+        @contextmanager
+        def revoquer_pendant_l_attente(atelier, **options):
+            with verrou(atelier, **options) as libre:
+                self.alice.revoquer(delegation)
+                yield libre
+
+        with mock.patch.object(voix, "modeles", return_value=[]):
+            self.assertIn("CC BY 4.0", agent.creer_voix_off("Bonjour")["attribution"])
+            with mock.patch.object(Atelier, "_verrou_lourd", revoquer_pendant_l_attente), \
+                    self.assertRaises(PermissionDenied):
+                agent.creer_voix_off("Bonjour")
+
+
+class MoteurReel(MakeMyClip):
+    """Le vrai moteur de rendu ; la transcription est imposée."""
+
+    def transcrire(self, media, dossier, *, source_id="src-1", premier_id=0):
+        return [{"id": premier_id + i, "source_id": source_id, "texte": t, "debut_ms": 200 + 900 * i,
+                 "fin_ms": 900 + 900 * i} for i, t in enumerate("un deux trois quatre cinq six".split())]
+
+    def pauses(self, media):
+        return []
+
+
+def ffmpeg(*arguments) -> subprocess.CompletedProcess:
+    return subprocess.run([FFMPEG, "-v", "error", "-nostdin", "-y", *map(str, arguments)], check=True,
+                          capture_output=True)
+
+
+def sonder(chemin: Path) -> dict:
+    sortie = subprocess.run([str(Path(FFMPEG).with_name("ffprobe")), "-v", "error", "-show_entries",
+                             "stream=codec_type,nb_frames,duration", "-of", "json", str(chemin)],
+                            check=True, capture_output=True).stdout
+    return {s["codec_type"]: (int(s.get("nb_frames", 0)), float(s["duration"]))
+            for s in json.loads(sortie)["streams"]}
+
+
+def amplitude(chemin: Path, hz: int, debut: float, duree: float = 0.4) -> float:
+    """Amplitude (0 à 1) de la composante ``hz`` sur la fenêtre."""
+    pcm = array.array("h", ffmpeg("-i", chemin, "-vn", "-ac", "1", "-ar", "48000", "-f", "s16le", "-").stdout)
+    fenetre = pcm[round(debut * 48_000):round((debut + duree) * 48_000)]
+    assert len(fenetre) > 0.9 * duree * 48_000, f"son absent à {debut} s"
+    angle = 2 * math.pi * hz / 48_000
+    return 2 * math.hypot(sum(v * math.cos(angle * i) for i, v in enumerate(fenetre)),
+                          sum(v * math.sin(angle * i) for i, v in enumerate(fenetre))) / len(fenetre) / 32768
+
+
+def aigus_db(chemin: Path, debut: float, duree: float = 0.4) -> float:
+    """Niveau moyen au-dessus de 800 Hz : une voix y passe, le son grave du montage non."""
+    filtres = f"atrim={debut}:{debut + duree}," + "highpass=f=800," * 3 + "volumedetect"
+    rapport = subprocess.run([FFMPEG, "-hide_banner", "-nostats", "-nostdin", "-i", str(chemin), "-vn", "-af",
+                              filtres, "-f", "null", "-"], check=True, capture_output=True, text=True).stderr
+    return float(rapport.split("mean_volume:")[1].split("dB")[0])
+
+
+@unittest.skipUnless(MOTEUR, "MakeMyClip, Node ou ffmpeg absents (voir docs/moteur-montage.md)")
+class ExportAvecVoix(unittest.TestCase):
+    def setUp(self):
+        dossier = tempfile.TemporaryDirectory()
+        self.addCleanup(dossier.cleanup)
+        self.tmp = Path(dossier.name).resolve()
+        (self.tmp / "depot").mkdir()
+
+    def source(self, *, avec_son=True, duree=6) -> Path:
+        chemin = self.tmp / "depot" / "rush.mp4"
+        audio = ["-f", "lavfi", "-i", f"sine=f={FOND_HZ}:d={duree}:r=48000"] if avec_son else []
+        ffmpeg("-f", "lavfi", "-i", f"testsrc=s=320x180:r=25:d={duree}", *audio, "-pix_fmt", "yuv420p",
+               "-shortest", chemin)
+        return chemin
+
+    def atelier(self) -> tuple[Atelier, str]:
+        espace = creer_espace(self.tmp / "racine", "Alice", "alice")
+        atelier = Atelier(self.tmp / "racine", MoteurReel(), humain("alice"), depot=self.tmp / "depot")
+        self.addCleanup(atelier.fermer)
+        return atelier, espace
+
+    def exporte(self, atelier, fichier, debut_ms, **reglages) -> tuple[Path, Path]:
+        """Monte la source, pose la voix, exporte les versions 1 (sans) et 2 (avec)."""
+        production = atelier.creer_production("Démo")["production_id"]
+        atelier.importer(production, "rush.mp4")
+        atelier.monter(production)
+        atelier.poser_voix_off(production, fichier, 1, debut_ms=debut_ms, **reglages)
+        sans, avec = (atelier.exporter(production, "16:9", version=v) for v in (1, 2))
+        self.assertNotIn("attribution", sans)
+        self.assertIn("CC BY 4.0", avec["attribution"])
+        return Path(sans["chemin"]), Path(avec["chemin"])
+
+    def assert_meme_duree(self, sans, avec):
+        a, b = sonder(sans), sonder(avec)
+        self.assertEqual(a["video"], b["video"])
+        self.assertAlmostEqual(a["audio"][1], b["audio"][1], delta=0.03)
+
+    def test_voix_au_bon_instant_et_son_d_origine_baisse(self):
+        self.source()
+        atelier, espace = self.atelier()
+        fichier = deposer_voix(atelier.racine, espace, 1.5)
+        sans, avec = self.exporte(atelier, fichier, 2000, volume_origine_db=-18)
+        self.assert_meme_duree(sans, avec)
+        mesures = {t: (amplitude(avec, VOIX_HZ, t),
+                       20 * math.log10(amplitude(avec, FOND_HZ, t) / amplitude(sans, FOND_HZ, t)))
+                   for t in (0.5, 1.5, 2.1, 2.9, 3.7, 4.3)}
+        print(f"\nvidéo {sonder(sans)['video']} -> {sonder(avec)['video']} ; voix (amplitude à {VOIX_HZ} Hz), "
+              "son d'origine (avec/sans) : "
+              + " ; ".join(f"{t} s : {v:.4f}, {f:+.1f} dB" for t, (v, f) in mesures.items()))
+        for t in (0.5, 1.5, 3.7, 4.3):  # avant et après la voix (2 à 3,5 s)
+            self.assertLess(mesures[t][0], 0.005, t)
+            self.assertAlmostEqual(mesures[t][1], 0, delta=0.5, msg=t)
+        for t in (2.1, 2.9):
+            self.assertGreater(mesures[t][0], 0.1, t)
+            self.assertAlmostEqual(mesures[t][1], -18, delta=1, msg=t)
+
+    def test_voix_plus_longue_que_la_video(self):
+        self.source()
+        atelier, espace = self.atelier()
+        fichier = deposer_voix(atelier.racine, espace, 20.0)
+        sans, avec = self.exporte(atelier, fichier, 1000)
+        self.assert_meme_duree(sans, avec)
+        duree = sonder(avec)["video"][1]
+        self.assertLess(duree, 6.5)
+        self.assertGreater(amplitude(avec, VOIX_HZ, duree - 0.5), 0.1)
+
+    def test_video_sans_son_d_origine(self):
+        # Sans paroles, ``monter`` ne peut rien monter : le moteur est appelé directement.
+        media = self.source(avec_son=False)
+        fichier = son(self.tmp / "voix.wav", 1.0)
+        doc = document(sha=hashlib.sha256(media.read_bytes()).hexdigest())
+        doc["voix_off"] = {"fichier": "0" * 64 + ".wav", "sha256": hashlib.sha256(fichier.read_bytes()).hexdigest(),
+                           "debut_ms": 1000, "duree_ms": 1000, "volume_origine_db": -12.0}
+        sortie = MakeMyClip().rendre(doc, {"src": media, "voix_off": fichier}, "16:9", self.tmp / "s.mp4",
+                                     self.tmp / "t")
+        self.assertAlmostEqual(sonder(sortie)["video"][1], 4.0, delta=0.001)
+        self.assertAlmostEqual(sonder(sortie)["audio"][1], 4.0, delta=0.03)
+        self.assertGreater(amplitude(sortie, VOIX_HZ, 1.3), 0.1)
+        for t in (0.3, 2.3, 3.4):
+            self.assertLess(amplitude(sortie, VOIX_HZ, t), 0.005, t)
+
+    @unittest.skipUnless(REEL, "modèle de voix ou extra « voix » absent")
+    def test_vraie_voix_creee_puis_posee(self):
+        self.source()
+        atelier, _ = self.atelier()
+        creee = atelier.creer_voix_off("Bonjour à toutes et à tous.")
+        fichier = Path(creee["chemin"]).relative_to(atelier.racine).as_posix()
+        sans, avec = self.exporte(atelier, fichier, 2000)
+        self.assert_meme_duree(sans, avec)
+        avant, pendant = aigus_db(avec, 1.0), aigus_db(avec, 2.0, 1.2)
+        print(f"\nvraie voix, niveau au-dessus de 800 Hz : avant {avant} dB, pendant {pendant} dB")
+        self.assertGreater(pendant, avant + 20)
+
+
+if __name__ == "__main__":
+    unittest.main()

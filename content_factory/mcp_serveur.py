@@ -25,7 +25,7 @@ from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 
 from . import correction, voix
-from .atelier import PERMISSIONS_AGENT, Atelier, CommandeRefusee
+from .atelier import PERMISSIONS_AGENT, VOLUME_SOUS_LA_VOIX_DB, Atelier, CommandeRefusee
 from .canonical import digest
 from .errors import ConflictError, ContentFactoryError, DependencyMissing, InvalidRequest, PermissionDenied
 from .hyperframes import RATIOS
@@ -40,6 +40,8 @@ journal = logging.getLogger("content_factory.mcp")
 
 #: Sous le délai de 60 s que beaucoup de clients MCP appliquent à un appel d'outil.
 ATTENTE_S = 45.0
+#: Voix off demandées et pas encore terminées, par accès (un serveur par personne en HTTP).
+VOIX_EN_COURS_MAX = 3
 #: Outils qui transcrivent, rendent ou copient : lancés à part, leur état se relit par le même appel.
 LONGS = frozenset({"importer", "importer_depuis_postmill", "monter", "previsualiser", "exporter", "preparer_publication",
                    "deposer_dans_postmill", "creer_voix_off"})
@@ -147,11 +149,23 @@ def _outils() -> dict[str, tuple[str, dict[str, Any]]]:
             _objet({**production, "ratio": _RATIO}, {"version": _VERSION})),
         "creer_voix_off": (
             "Lit un texte français à voix haute (voix de synthèse) et donne un fichier audio WAV dans "
-            "l'espace. Ne le pose pas sur le montage. Long.",
+            "l'espace. Ne le pose pas sur le montage : appeler ensuite poser_voix_off. Toute diffusion "
+            "de la voix reprend le texte « attribution » du résultat (CC BY 4.0). Long.",
             _objet({"texte": _borne(voix.TEXTE_MAX)},
                    {"voix": {"type": "string", "enum": list(voix.VOIX)},
                     "vitesse": {"type": "number", "minimum": voix.VITESSE_MIN, "maximum": voix.VITESSE_MAX,
                                 "description": "1 = normale"}})),
+        "poser_voix_off": (
+            "Pose sur le montage une voix off faite par creer_voix_off (« fichier » de son résultat) et crée "
+            "une nouvelle version. Une seule voix off par montage : la poser à nouveau la remplace ; pour la "
+            "retirer, revenir_a une version sans voix. « debut_ms » : instant dans le montage, fixe même "
+            "après une correction. La durée de la vidéo ne change pas : une voix plus longue est coupée.",
+            _objet({**production, "fichier": _borne(200), "version_attendue": _VERSION_LUE},
+                   {"debut_ms": {"type": "integer", "minimum": 0},
+                    "volume_origine_db": {"type": "number", "minimum": correction.GAIN_MIN_DB, "maximum": 0,
+                                          "description": "son de la vidéo pendant la voix, en dB (défaut "
+                                                         f"{VOLUME_SOUS_LA_VOIX_DB:g})"},
+                    "message": _borne(2000, "la demande d'origine, telle qu'écrite")})),
         "demander_approbation": (
             "Soumet la version courante à la relecture d'un humain. N'approuve rien.",
             _objet(production)),
@@ -217,6 +231,8 @@ def _executer(atelier: Atelier, nom: str, a: dict[str, Any], postmill: Postmill)
         resultat = atelier.creer_voix_off(a.pop("texte"), **a)
         resultat["fichier"] = Path(resultat.pop("chemin")).relative_to(atelier.racine).as_posix()
         return resultat
+    if nom == "poser_voix_off":
+        return atelier.poser_voix_off(a.pop("production_id"), a.pop("fichier"), a.pop("version_attendue"), **a)
     if nom == "demander_approbation":
         return atelier.demander_approbation(a["production_id"])
     if nom == "preparer_publication":
@@ -269,6 +285,7 @@ class Serveur:
         if self.production is not None:
             outils.pop("creer_production", None)
             outils.pop("creer_voix_off", None)  # écrit dans l'espace, hors de la production
+            outils.pop("poser_voix_off", None)  # lit un fichier de l'espace
         return outils
 
     def _borner(self, atelier: Atelier, arguments: dict[str, Any]) -> None:
@@ -370,6 +387,12 @@ class Serveur:
         if travail is None or (travail.done() and (
                 nom == "preparer_publication" if travail.exception() is None
                 else time.monotonic() - travail.fini > 2 * self.attente_s)):
+            # Chaque synthèse attend le verrou dans son fil : la file d'une personne est bornée.
+            if nom == "creer_voix_off" and sum(
+                    c.startswith('["creer_voix_off"') and not t.done()
+                    for c, t in self.travaux.items()) >= VOIX_EN_COURS_MAX:
+                raise InvalidRequest(f"{VOIX_EN_COURS_MAX} voix off déjà en cours : attendre la fin de l'une "
+                                     "d'elles avant d'en demander une autre")
             travail = self.travaux[cle] = self._lancer(nom, arguments)
         debut = signale = anyio.current_time()
         while not travail.done() and anyio.current_time() - debut < self.attente_s:

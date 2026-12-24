@@ -43,6 +43,10 @@ l'API et au worker de rendu de parler le même langage.
 Champ facultatif `correction` : réglages et textes corrigés de
 [la correction par messages](correction-par-messages.md). Les moteurs l'ignorent.
 
+Champ facultatif `voix_off` : un WAV de l'espace (nom et SHA-256), son début et sa durée sur la
+timeline, et le gain du son du montage pendant la voix ([voix-off.md](voix-off.md)). Seul
+l'adaptateur MakeMyClip le rend.
+
 **Règle de versionnage.** `schema_version` vaut `edit-document/v1`. Toute
 évolution incompatible crée `edit-document/v2` : les deux versions coexistent,
 chaque `EditVersion` retient la version de schéma de son document, et le
