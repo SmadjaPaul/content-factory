@@ -44,7 +44,7 @@ from .errors import (
 )
 from .hyperframes import RATIOS
 from .identity import AgentPrincipal, HumanPrincipal, Principal
-from .media import FfmpegToolchain
+from .media import FfmpegToolchain, mesurer
 from .moteurs.base import ErreurMoteur
 from .persistance import BusPersistant, creer_prive
 from .publication import (MODES, Livreur, approbation_obligatoire, client_depuis_env, empreinte_publication,
@@ -305,9 +305,11 @@ class Atelier:
     @_erreurs_claires
     def __init__(self, racine: Path, moteur: Any, principal: Principal, *,
                  depot: Optional[Path] = None, workspace_id: Optional[str] = None,
-                 correction: Any = None, sonde: Optional[Callable[[Path], Any]] = None) -> None:
+                 correction: Any = None, sonde: Optional[Callable[[Path], Any]] = None,
+                 mesure: Optional[Callable[[Path], Mapping[str, Any]]] = None) -> None:
         """``depot`` : seul dossier d'où importer. ``correction`` : module de montage
-        (``content_factory.correction``). ``sonde`` : métadonnées d'un média (ffprobe)."""
+        (``content_factory.correction``). ``sonde`` : métadonnées d'un média (ffprobe).
+        ``mesure`` : ce que l'aperçu et l'export disent du fichier rendu."""
         self.racine = _racine_privee(racine)
         self.moteur, self.principal = moteur, principal
         self.depot = Path(depot).resolve() if depot is not None else None
@@ -315,6 +317,7 @@ class Atelier:
             raise InvalidRequest("le dossier de dépôt et la racine ne doivent pas être imbriqués")
         self.correction = correction or importlib.import_module(".correction", __package__)
         self.sonde = sonde or FfmpegToolchain().probe
+        self.mesure = mesure or mesurer
         self.bus = BusPersistant(self.racine / BASE)
         self.workspace_id = workspace_id or self._workspace_du_principal()
         self._acces()
@@ -529,7 +532,13 @@ class Atelier:
 
     def _appliquer(self, production_id: str, courante: Mapping[str, Any],
                    operations: Sequence[Mapping[str, Any]]) -> tuple[dict, list[str], dict, dict, list]:
-        """Nouveau document et son résumé, sans rien écrire."""
+        """Nouveau document et son résumé, sans rien écrire.
+
+        Sans paroles, il n'y a rien à relire : les trois derniers éléments sont vides.
+        """
+        if courante["document"].get("sans_parole"):
+            document, resume = self.correction.appliquer(courante["document"], [], operations)
+            return document, resume, {}, {}, []
         mots = self._mots(production_id, courante["document"])
         document, resume = self.correction.appliquer(courante["document"], mots, operations)
         avant, zones = self._relire(production_id, courante["document"], mots)
@@ -854,9 +863,12 @@ class Atelier:
         _entier(version_attendue, "version_attendue")
         if not isinstance(operations, (list, tuple)):
             raise InvalidRequest("operations : liste attendue")
-        if self._version(production_id)["document"].get("sans_parole"):
-            raise InvalidRequest("ce montage est sans paroles : il n'y a aucun mot à corriger "
-                                 "(poser_voix_off, revenir_a et exporter restent possibles). " + SORTIE_SANS_PAROLE)
+        sans_parole = self._version(production_id)["document"].get("sans_parole")
+        if sans_parole and not (operations and all(
+                isinstance(o, Mapping) and o.get("op") in self.correction.SANS_PAROLE for o in operations)):
+            raise InvalidRequest("ce montage est sans paroles : il n'y a aucun mot à corriger (seules les "
+                                 f"opérations {', '.join(self.correction.SANS_PAROLE)} sont possibles, avec "
+                                 "poser_voix_off, revenir_a et exporter). " + SORTIE_SANS_PAROLE)
 
         if simuler:
             courante = self._attendre(production_id, version_attendue)
@@ -868,9 +880,15 @@ class Atelier:
                 self._exiger("production.transition", production_id=production_id, to_stage=_VERS_MONTAGE[etape])
             self._exiger("edit.version.commit", production_id=production_id)
             self._exiger("review.comment.add", production_id=production_id)
-            _, resume, avant, apres, zones = self._appliquer(production_id, courante, operations)
-            return {"production_id": production_id, "version": courante["version"], "simulation": True,
-                    "resume": resume, **parole.touche(avant, apres),
+            document, resume, avant, apres, zones = self._appliquer(production_id, courante, operations)
+            simulation = {"production_id": production_id, "version": courante["version"], "simulation": True,
+                          "resume": resume}
+            if sans_parole:
+                video = next(p for p in document["tracks"] if p["kind"] == "video")["clips"]
+                return {**simulation, "duree_ms": document["duration_ms"],
+                        "plans": [{k: c[k] for k in ("id", "source_id", "start_ms", "in_ms", "out_ms")}
+                                  for c in video]}
+            return {**simulation, **parole.touche(avant, apres),
                     "parole_non_transcrite": parole.entendues(zones, apres["plans"])}
 
         def corriger() -> dict[str, Any]:
@@ -954,12 +972,16 @@ class Atelier:
     def previsualiser(self, production_id: str, version: Optional[int] = None) -> dict[str, Any]:
         """Rendu au format de la production (le moteur n'a pas de qualité réduite)."""
         production = self._production(production_id)
-        return self._rendre(production_id, version, production["target_ratio"])
+        return self._mesure(self._rendre(production_id, version, production["target_ratio"]))
 
     @_erreurs_claires
     def exporter(self, production_id: str, ratio: str, *, version: Optional[int] = None) -> dict[str, Any]:
         self._production(production_id)
-        return self._rendre(production_id, version, ratio)
+        return self._mesure(self._rendre(production_id, version, ratio))
+
+    def _mesure(self, rendu: dict[str, Any]) -> dict[str, Any]:
+        """``rendu`` avec les mesures de son fichier, refaites à chaque fois (rien n'est gardé)."""
+        return {**rendu, "mesures": self.mesure(Path(rendu["chemin"]))}
 
     @_erreurs_claires
     def export_termine(self, production_id: str, ratio: str, *, version: Optional[int] = None) -> dict[str, Any]:

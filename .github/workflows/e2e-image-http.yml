@@ -74,7 +74,7 @@ jobs:
           cp "$RUNNER_TEMP/modeles/ggml-large-v3-turbo-q5_0.bin" "$RUNNER_TEMP/voix/"
           # Le SHA-256 des deux fichiers est contrôlé par content_factory.voix.
           docker run --rm --network none -v "$RUNNER_TEMP/voix:/modeles:ro" -v "$PWD/tests:/app/tests:ro" \
-            --entrypoint python3 content-factory-atelier:ci -m unittest tests.test_voix.VoixReelle tests.test_voix_montage tests.test_sous_titres_voix tests.test_inventions -v
+            --entrypoint python3 content-factory-atelier:ci -m unittest tests.test_voix.VoixReelle tests.test_voix_montage tests.test_sous_titres_voix tests.test_inventions tests.test_mesures -v
       - name: Parcours HTTP
         env:
           CF_PYTHON: ${{ runner.temp }}/venv/bin/python

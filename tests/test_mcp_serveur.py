@@ -175,6 +175,7 @@ class ServeurMcp(Cas):
         async def reprise(appeler, client):
             export = await self.ok(appeler, "exporter", **exporter)
             self.assertEqual((export["version"], export["reutilise"]), (1, False))
+            self.assertEqual(export["mesures"]["duree_ms"], "inconnue")  # « MP4 16:9 » n'est pas une vidéo
             self.assertEqual((self.tmp / "racine" / export["fichier"]).read_bytes(), b"MP4 16:9")
 
         self.session(reprise)

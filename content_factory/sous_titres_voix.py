@@ -29,6 +29,12 @@ _MS_LECTURE = 60
 _ECART_MS = 100
 _BIDI = {0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)}
 _OUVRANTS = "«([“‘"
+_FINS_DE_PHRASE = (".", "!", "?", "…")
+#: Nombres écrits en lettres ; les composés (« vingt-sept ») sont reconnus partie par partie.
+_NOMBRES = frozenset((
+    "zéro un une deux trois quatre cinq six sept huit neuf dix onze douze treize quatorze quinze seize "
+    "vingt vingts trente quarante cinquante soixante septante octante nonante cent cents mille million "
+    "millions milliard milliards").split())
 
 
 def mots_ecrits(texte: str) -> list[str]:
@@ -142,8 +148,85 @@ def dater(ecrits: Sequence[str], entendus: Sequence[Mapping[str, Any]],
     return dates, len(repartis)
 
 
+def _nombre(mot: str) -> bool:
+    """Un nombre qui appelle le mot suivant : « 6 », « six », « 50 % », mais pas « six, » ni « 2027. »."""
+    if mot.endswith((",", ";", ":", ")", "»", '"', "”", *_FINS_DE_PHRASE)):
+        return False
+    if any(c.isdigit() for c in mot):
+        return True
+    parties = [_nu(p) for p in mot.split("-")]
+    return all(p in _NOMBRES or p == "et" for p in parties) and any(p in _NOMBRES for p in parties)
+
+
+def _texte(mots: Sequence[tuple[str, int, int]]) -> str:
+    return " ".join(m[0] for m in mots)
+
+
+def _insecables(morceaux: Sequence[tuple[str, int, int]]) -> list[list[tuple[str, int, int]]]:
+    """Groupes de mots à ne pas séparer : chaque nombre avec le mot qui le suit, s'ils tiennent sur une ligne.
+
+    Formés depuis la fin : une suite trop longue garde le dernier nombre avec son mot.
+    """
+    groupes: list[list[tuple[str, int, int]]] = []
+    for rang in reversed(range(len(morceaux))):
+        mot = morceaux[rang][0]
+        # « vingt et un » : le « et » reste entre ses deux nombres.
+        lie = _nombre(mot) or (_nu(mot) == "et" and 0 < rang < len(morceaux) - 1
+                               and _nombre(morceaux[rang - 1][0]) and _nu(morceaux[rang + 1][0]) in ("un", "une", "onze"))
+        if groupes and lie and len(f"{mot} {_texte(groupes[-1])}") <= LIGNE_MAX:
+            groupes[-1].insert(0, morceaux[rang])
+        else:
+            groupes.append([morceaux[rang]])
+    return groupes[::-1]
+
+
+def _equilibrer(phrase: list[list[list[tuple[str, int, int]]]]) -> None:
+    """Répartit les deux dernières lignes d'une phrase : la plus longue la plus courte possible.
+
+    À égalité : coupure après une ponctuation, puis première ligne la plus longue.
+    """
+    if len(phrase) < 2:
+        return
+    groupes = phrase[-2] + phrase[-1]
+    choix = []
+    for coupe in range(1, len(groupes)):
+        lignes = [sum(groupes[:coupe], []), sum(groupes[coupe:], [])]
+        longueurs = [len(_texte(ligne)) for ligne in lignes]
+        if max(longueurs) <= LIGNE_MAX and all(
+                ligne[-1][2] - ligne[0][1] <= SOUS_TITRE_MAX_MS for ligne in lignes):
+            ponctuee = lignes[0][-1][0].endswith((",", ";", ":"))
+            choix.append(((max(longueurs), not ponctuee, -longueurs[0]), coupe))
+    if choix:
+        coupe = min(choix)[1]
+        phrase[-2:] = [groupes[:coupe], groupes[coupe:]]
+
+
+def _lignes(morceaux: Sequence[tuple[str, int, int]]) -> list[list[tuple[str, int, int]]]:
+    """Mots de chaque ligne. Une phrase finit à sa ponctuation ou à une pause ; ses lignes se
+    remplissent dans l'ordre, puis ses deux dernières sont équilibrées."""
+    phrases: list[list[list[list[tuple[str, int, int]]]]] = []  # phrase > ligne > groupe > mot
+    for groupe in _insecables(morceaux):
+        mot, debut, _ = groupe[0]
+        ligne = phrases[-1][-1] if phrases else None
+        precedent = ligne[-1][-1] if ligne else None
+        # ``debut <= début de la ligne`` : dates inutilisables, seule la longueur compte.
+        if ligne is None or (debut > ligne[0][0][1] and (
+                precedent[0].endswith(_FINS_DE_PHRASE) or debut - max(m[2] for g in ligne for m in g) >= PAUSE_MS)):
+            phrases.append([[groupe]])
+        elif len(_texte(sum(ligne, []) + groupe)) <= LIGNE_MAX and (
+                debut <= ligne[0][0][1] or groupe[-1][2] - ligne[0][0][1] <= SOUS_TITRE_MAX_MS):
+            ligne.append(groupe)
+        else:
+            phrases[-1].append([groupe])
+    for phrase in phrases:
+        _equilibrer(phrase)
+    return [sum(ligne, []) for phrase in phrases for ligne in phrase]
+
+
 def sous_titres(ecrits: Sequence[str], dates: Sequence[tuple[int, int]], duree_ms: int) -> list[dict[str, Any]]:
     """Lignes d'au plus ``LIGNE_MAX`` caractères, coupées aux fins de phrase et aux pauses.
+
+    Les deux dernières lignes d'une phrase sont équilibrées ; un nombre reste avec le mot qui le suit.
 
     Quelles que soient les dates : aucune ligne plus longue, aucun chevauchement, rien après ``duree_ms``.
     """
@@ -152,15 +235,7 @@ def sous_titres(ecrits: Sequence[str], dates: Sequence[tuple[int, int]], duree_m
         n = -(-len(mot) // LIGNE_MAX)
         morceaux += [(mot[k * LIGNE_MAX:(k + 1) * LIGNE_MAX], debut + (fin - debut) * k // n,
                       debut + (fin - debut) * (k + 1) // n) for k in range(n)]
-    blocs: list[list[Any]] = []  # [début, fin, texte]
-    for mot, debut, fin in morceaux:
-        courant = blocs[-1] if blocs else None
-        if courant and len(f"{courant[2]} {mot}") <= LIGNE_MAX and (debut <= courant[0] or (
-                not courant[2].endswith((".", "!", "?", "…"))
-                and debut - courant[1] < PAUSE_MS and fin - courant[0] <= SOUS_TITRE_MAX_MS)):
-            courant[1], courant[2] = max(courant[1], fin), f"{courant[2]} {mot}"
-        else:
-            blocs.append([debut, fin, mot])
+    blocs = [[ligne[0][1], max(m[2] for m in ligne), _texte(ligne)] for ligne in _lignes(morceaux)]
     ecart = max(1, min(_ECART_MS, duree_ms // max(1, len(blocs))))
     debuts: list[int] = []
     for bloc in blocs:

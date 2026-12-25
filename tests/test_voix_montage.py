@@ -58,6 +58,71 @@ def deposer_voix(racine: Path, espace: str, duree_s: float = 1.0) -> str:
     return f"{espace}/voix/{nom}"
 
 
+class PlansSansParole(Cas):
+    """Sans mots, les plans se raccourcissent, s'enlèvent et se déplacent (la source sonde 8 000 ms)."""
+
+    def muette(self, *fichiers):
+        production = self.alice.creer_production("Muette")["production_id"]
+        for nom in fichiers or ("rush.mp4",):
+            (self.tmp / "depot" / nom).write_bytes(f"video {nom}".encode())
+            self.alice.importer(production, nom)
+        self.alice.monter(production, sans_parole=True)
+        return production
+
+    def plans(self, production):
+        return [(p["id"], p["start_ms"], p["in_ms"], p["out_ms"])
+                for p in self.alice.lire_montage(production)["plans"]]
+
+    def corriger(self, production, *operations, version=1, **options):
+        return self.alice.corriger(production, list(operations), "coupe", version, **options)
+
+    @staticmethod
+    def raccourcir(bord, ms, plan="plan-1"):
+        return {"op": "raccourcir", "clip_id": plan, "bord": bord, "ms": ms}
+
+    def test_raccourcir_aux_deux_bords(self):
+        production = self.muette()
+        essai = self.corriger(production, self.raccourcir("fin", 3000), simuler=True)
+        self.assertEqual((essai["simulation"], essai["duree_ms"]), (True, 5000))
+        self.assertEqual(len(self.alice.lister_versions(production)), 1)
+        self.assertEqual(self.corriger(production, self.raccourcir("fin", 3000))["version"], 2)
+        self.corriger(production, self.raccourcir("debut", 1010), version=2)
+        self.assertEqual(self.plans(production), [("plan-1", 0, 1040, 5000)])  # à l'image près
+        self.assertEqual(self.alice.lire_montage(production)["duree_ms"], 3960)
+        self.assertFalse(self.alice.exporter(production, "16:9")["reutilise"])
+
+    def test_supprimer_et_deplacer_un_plan(self):
+        production = self.muette("a.mp4", "b.mp4")
+        self.corriger(production, {"op": "deplacer_plan", "clip_id": "plan-2", "position": 1})
+        self.assertEqual(self.plans(production), [("plan-2", 0, 0, 8000), ("plan-1", 8000, 0, 8000)])
+        self.corriger(production, {"op": "supprimer_plan", "clip_id": "plan-2"}, version=2)
+        self.assertEqual(self.plans(production), [("plan-1", 0, 0, 8000)])
+
+    def test_operation_impossible_ne_change_rien(self):
+        production = self.muette()
+        for attendu, operations in (
+                ("le montage serait vide", [{"op": "supprimer_plan", "clip_id": "plan-1"}]),
+                ("plan 'plan-9' inconnu", [self.raccourcir("fin", 1000, "plan-9")]),
+                ("supprimer_plan", [self.raccourcir("fin", 8000)]),
+                ("déjà à la position", [{"op": "deplacer_plan", "clip_id": "plan-1", "position": 1}]),
+                ("aucun mot à corriger", [self.raccourcir("fin", 1000), supprimer(0, 0)[0]]),
+                ("aucun mot à corriger", [{"op": "rallonger", "clip_id": "plan-1", "bord": "fin", "ms": 100}])):
+            with self.subTest(attendu), self.assertRaisesRegex(InvalidRequest, attendu):
+                self.corriger(production, *operations)
+        self.assertEqual(len(self.alice.lister_versions(production)), 1)
+
+    def test_la_voix_off_n_est_jamais_coupee_en_silence(self):
+        production = self.muette()
+        self.alice.poser_voix_off(production, deposer_voix(self.tmp / "racine", self.ws, 6.0), 1)
+        for simuler in (True, False):
+            with self.assertRaisesRegex(InvalidRequest, "voix off.*6000 ms.*serait coupée.*au plus 2000 ms"):
+                self.corriger(production, self.raccourcir("fin", 2500), version=2, simuler=simuler)
+        self.assertEqual(len(self.alice.lister_versions(production)), 2)
+        self.corriger(production, self.raccourcir("fin", 2000), version=2)  # jusqu'à la fin de la voix
+        lu = self.alice.lire_montage(production)
+        self.assertEqual((lu["duree_ms"], lu["voix_off"]["duree_ms"]), (6000, 6000))
+
+
 class Poser(Cas):
     def setUp(self):
         super().setUp()
