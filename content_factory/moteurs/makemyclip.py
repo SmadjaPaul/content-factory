@@ -29,7 +29,7 @@ from ..edit import assert_valid_edit_document
 from ..errors import ContentFactoryError, DependencyMissing, InvalidRequest
 from ..sous_titres_voix import caractere_refuse
 from ..hyperframes import RATIOS
-from . import audio
+from . import audio, inventions
 from .aligneur import Aligneur, FuseAlign, appliquer
 from .base import ErreurMoteur
 
@@ -44,6 +44,7 @@ _FONDU_COUPE_S = 0.008  # comme MakeMyClip à chaque coupe franche
 _ENCODAGE_IMAGE = ("-c:v", "libx264", "-preset", "fast", "-crf", "23", "-pix_fmt", "yuv420p")  # comme MakeMyClip
 _OCTETS_PAR_PIXEL = 0.15  # mesuré : ~0,11 par intermédiaire sans perte (1,9 Go pour 325 s en 1080p25)
 MODELE_WHISPER = "ggml-large-v3-turbo-q5_0.bin"
+MODELE_VAD = "ggml-silero-v6.2.0.bin"
 _POLICE = {"fontFamily": "Arial", "fontWeight": 700}
 _FIT = ("contain", "cover", "blur")
 _journal = logging.getLogger(__name__)
@@ -98,6 +99,8 @@ class MakeMyClip:
         self.delai_s = delai_s
         #: Origine des dates de la dernière transcription : ``{"dates", "raison"?}``.
         self.datage: dict[str, str] = {"dates": "whisper"}
+        #: Textes retirés de la dernière transcription : ``{"texte", "debut_ms", "fin_ms"}``.
+        self.ecartes: list[dict[str, Any]] = []
 
     # --- Outils ------------------------------------------------------------
 
@@ -187,6 +190,7 @@ class MakeMyClip:
         niveaux = audio.energies(pcm)
         morceaux = audio.troncons(niveaux)
         self.datage = {"dates": "whisper"}
+        self.ecartes = []
         if not morceaux:
             return []
         par_ms = audio.FREQUENCE // 1000 * 2  # octets
@@ -205,12 +209,32 @@ class MakeMyClip:
                     brut = json.loads(Path(f"{fichier}.json").read_bytes().decode("utf-8", "replace"))
                 except (OSError, ValueError) as erreur:
                     raise ErreurMoteur(f"transcription illisible : {erreur}") from None
-                for mot in mots_de_whisper(brut):
+                entendus = mots_de_whisper(brut)
+                if entendus:
+                    entendus, ecarte = inventions.trier(entendus, self._voix(fichier))
+                    if ecarte:
+                        self.ecartes.append({"texte": ecarte, "debut_ms": debut, "fin_ms": fin})
+                for mot in entendus:
                     depart = min(debut + mot["debut_ms"], fin - audio.PAS_MS)
-                    mots.append({"texte": mot["texte"], "debut_ms": depart,
+                    mots.append({**mot, "debut_ms": depart,
                                  "fin_ms": max(depart + audio.PAS_MS, min(debut + mot["fin_ms"], fin))})
         mots = self._aligner(pcm, audio.recaler(mots, niveaux), dossier, niveaux)
         return [{"id": i, "source_id": source_id, **mot} for i, mot in enumerate(mots, premier_id)]
+
+    def _voix(self, son: Path) -> Optional[bool]:
+        """Y a-t-il une voix dans ce WAV ? ``None`` sans détecteur : rien ne sera retiré."""
+        modele = self.env.get("CF_VAD_MODELE") or str(Path(self.env.get("MAKEMYCLIP_WHISPER_MODEL") or
+                                                           f"{self.env.get('CF_OUTILS', '')}/modeles/{MODELE_WHISPER}")
+                                                      .with_name(MODELE_VAD))
+        try:
+            if not Path(modele).is_file():
+                raise DependencyMissing(f"fichier introuvable : {modele} (variable CF_VAD_MODELE)")
+            sortie = self._lancer([self._outil("CF_VAD_PATH", "whisper-vad-speech-segments"), "-vm", modele,
+                                   "-vt", str(inventions.SEUIL_VOIX), "-np", "-f", str(son)], verrou=True)
+        except (DependencyMissing, ErreurMoteur) as echec:
+            _journal.warning("détection de voix impossible, aucun texte écarté : %s", echec)
+            return None
+        return inventions.voix_detectee(sortie.decode("utf-8", "replace"))
 
     def _aligneur(self) -> Optional[Aligneur]:
         """FuseAlign s'il est désigné ; `None` (dates Whisper) sans rien dire s'il ne l'est pas."""
