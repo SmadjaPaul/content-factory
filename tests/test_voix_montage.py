@@ -79,6 +79,23 @@ class Poser(Cas):
         self.alice.revenir_a(self.production, 1)
         self.assertNotIn("voix_off", self.alice.lire_montage(self.production))
 
+    def test_transcription_perdue_ou_illisible_ne_bloque_pas(self):
+        self.alice.corriger(self.production, supprimer(0, 0), "retire bonjour", 1)
+        [fichier] = (self.tmp / "racine").glob("ws_*/prod_*/transcriptions/*.json")
+        attendu, version = "contrôle de la voix inconnu pour cette version", 2
+        for nom, abimer in (("illisible", lambda: fichier.write_text("{pas du json", "utf-8")),
+                            ("absent", fichier.unlink)):
+            with self.subTest(nom):
+                abimer()
+                retour = self.alice.revenir_a(self.production, 1, message=nom)
+                self.assertIn(attendu, retour["resume"][-1])
+                pose = self.alice.poser_voix_off(self.production, self.voix, retour["version"])
+                self.assertIn(attendu, pose["resume"][-1])
+                self.alice.revenir_a(self.production, version)
+                # La lecture exige toujours la transcription : même refus clair qu'avant.
+                with self.assertRaisesRegex(IntegrityError, "transcription absente ou modifiée"):
+                    self.alice.lire_montage(self.production)
+
     def test_montage_sans_parole(self):
         production = self.alice.creer_production("Muette")["production_id"]
         self.alice.importer(production, "rush.mp4")

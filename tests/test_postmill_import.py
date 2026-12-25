@@ -435,7 +435,7 @@ class Import(Cas):
                 self.assertEqual(self.restes(), [])
 
     def test_postmill_derriere_un_rendu_refus_borne_puis_un_seul_import(self):
-        with mediatheque() as (client, _, demandes, *_r), \
+        with mediatheque() as (client, _, demandes, appels, _b), \
                 mock.patch("content_factory.atelier.ATTENTE_IMPORT_S", 0.3):
             issues = []
 
@@ -456,7 +456,7 @@ class Import(Cas):
             self.assertFalse(en_attente, "l'import attend sans borne")
             self.assertEqual(len(issues), 1)
             self.assertRegex(issues[0], "occupé.*réessaie")
-            self.assertEqual((self.restes(), demandes), ([], []))  # rien de commencé
+            self.assertEqual((self.restes(), demandes, appels), ([], [], []))  # aucun appel, rien de commencé
             premier = self.alice.importer_depuis_postmill(self.production, "m-alice", client)
         self.assertEqual(self.restes(), [premier["sha256"] + ".mp4"])
 

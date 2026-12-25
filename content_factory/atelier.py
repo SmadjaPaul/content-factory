@@ -488,13 +488,22 @@ class Atelier:
         if document.get("sans_parole"):
             return []
         dossier = self._dossier(production_id) / "transcriptions"
-        sources = [s["id"] for s in document["sources"]
-                   if json.loads((dossier / f"{s['sha256']}.json").read_text("utf-8")).get("voix_non_controlee")]
-        if not sources:
-            return []
-        return ["Attention : sous-titres non contrôlés, la détection de voix n'a pas fonctionné "
-                f"({', '.join(sources)}). Un texte peut avoir été inventé sur de la musique ou du bruit : "
-                "vérifier à l'écoute."]
+        sources, inconnues = [], []
+        for source in document["sources"]:
+            try:  # un avertissement ne bloque jamais une action
+                if json.loads((dossier / f"{source['sha256']}.json").read_text("utf-8")).get("voix_non_controlee"):
+                    sources.append(source["id"])
+            except (OSError, ValueError, AttributeError):
+                inconnues.append(source["id"])
+        avertissements = []
+        if sources:
+            avertissements.append("Attention : sous-titres non contrôlés, la détection de voix n'a pas fonctionné "
+                                  f"({', '.join(sources)}). Un texte peut avoir été inventé sur de la musique "
+                                  "ou du bruit : vérifier à l'écoute.")
+        if inconnues:
+            avertissements.append(f"Attention : contrôle de la voix inconnu pour cette version "
+                                  f"({', '.join(inconnues)}) : vérifier à l'écoute.")
+        return avertissements
 
     # -- Écriture interne -----------------------------------------------------
 
@@ -725,6 +734,10 @@ class Atelier:
         if self._versions(production_id):  # avant de télécharger jusqu'à 1 Gio pour rien
             raise InvalidRequest("le montage existe déjà : importer avant de monter")
         _verifier_place(self.racine)
+        # Occupé : refus avant tout appel à Postmill. Le verrou est rendu tout de suite, pour que ces
+        # appels ne retardent ni rendu ni transcription.
+        with self._verrou_lourd_borne():
+            pass
         chemin = postmill.localiser(media_id)
         extension = Path(chemin).suffix.lower()
         if extension not in EXTENSIONS:
