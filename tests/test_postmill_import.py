@@ -434,6 +434,60 @@ class Import(Cas):
                 self.assertEqual(issues, ["un autre import est en cours, réessaie dans quelques minutes"])
                 self.assertEqual(self.restes(), [])
 
+    def test_postmill_derriere_un_rendu_refus_borne_puis_un_seul_import(self):
+        with mediatheque() as (client, _, demandes, *_r), \
+                mock.patch("content_factory.atelier.ATTENTE_IMPORT_S", 0.3):
+            issues = []
+
+            def lancer():
+                try:
+                    self.atelier(humain("alice")).importer_depuis_postmill(self.production, "m-alice", client)
+                except ContentFactoryError as erreur:
+                    issues.append(str(erreur))
+
+            with (self.tmp / "racine" / "verrou-lourd").open("a") as verrou:
+                fcntl.flock(verrou, fcntl.LOCK_EX)  # un rendu ou une transcription
+                fil = threading.Thread(target=lancer, daemon=True)
+                fil.start()
+                fil.join(10)
+                en_attente = fil.is_alive()
+                fcntl.flock(verrou, fcntl.LOCK_UN)
+                fil.join(30)
+            self.assertFalse(en_attente, "l'import attend sans borne")
+            self.assertEqual(len(issues), 1)
+            self.assertRegex(issues[0], "occupé.*réessaie")
+            self.assertEqual((self.restes(), demandes), ([], []))  # rien de commencé
+            premier = self.alice.importer_depuis_postmill(self.production, "m-alice", client)
+        self.assertEqual(self.restes(), [premier["sha256"] + ".mp4"])
+
+    def test_second_import_refuse_sans_toucher_au_premier(self):
+        commence, finir = threading.Event(), threading.Event()
+
+        def lent(requete, corps):
+            envoyer(requete, 200, VIDEO[:10], Content_Length=str(len(VIDEO)))
+            commence.set()
+            finir.wait(30)
+            requete.wfile.write(VIDEO[10:])
+
+        with mediatheque(lent) as (client, _, demandes, *_r), \
+                mock.patch("content_factory.atelier.ATTENTE_IMPORT_S", 0.3):
+            issues = []
+
+            def premier():
+                atelier = self.atelier(humain("alice"))
+                issues.append(atelier.importer_depuis_postmill(self.production, "m-alice", client))
+
+            fil = threading.Thread(target=premier, daemon=True)
+            fil.start()
+            self.assertTrue(commence.wait(30))
+            with self.assertRaisesRegex(ContentFactoryError, "occupé.*réessaie"):
+                self.alice.importer_depuis_postmill(self.production, "m-alice", client)
+            finir.set()
+            fil.join(30)
+            self.assertEqual(len(demandes), 1)
+        self.assertEqual(self.restes(), [issues[0]["sha256"] + ".mp4"])
+        self.assertEqual(len(self.alice._assets(self.production)), 1)
+
     def test_marge_par_defaut_et_reglage_illisible(self):
         with mock.patch("shutil.disk_usage", lambda c: shutil._ntuple_diskusage(20 << 30, 0, 2000 << 20)), \
                 mock.patch.dict(os.environ, {"CF_IMPORT_MARGE_MO": ""}):

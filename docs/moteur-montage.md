@@ -32,8 +32,9 @@ dans un serveur à plusieurs fils, l'arrêt est à gérer par l'appelant.
 - Texte inventé : sur de la musique ou du bruit, Whisper écrit des phrases (« Sous-titrage ST' 501 »). Un texte
   est retiré seulement si la détection de voix ne trouve **aucune** voix dans tout le morceau et s'il dure en
   moyenne plus de 3 s par mot ou n'est fait que d'inventions connues ; le résumé de `monter` (ou son erreur) le
-  cite. Sinon le mot reste, et `lire_montage` peut le signaler (`duree_suspecte`). Sans détecteur de voix, rien
-  n'est retiré. Limite : une invention dans un morceau qui contient aussi de la parole reste en place. Une
+  cite. Sinon le mot reste, et `lire_montage` peut le signaler (`duree_suspecte`). Si le détecteur manque,
+  plante, dépasse le délai ou répond mal, rien n'est retiré : `monter`, chaque version (résumé, page locale) et
+  `lire_montage` (`avertissements`) disent que les sous-titres ne sont pas contrôlés. Limite : une invention dans un morceau qui contient aussi de la parole reste en place. Une
   transcription déjà gardée n'est pas refaite.
 - `pauses` : silences d'au moins 200 ms. `parole_non_transcrite` : son audible sans mot
   (hésitation, mot oublié), à ne pas couper comme une pause.

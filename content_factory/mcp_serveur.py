@@ -133,6 +133,7 @@ def _outils() -> dict[str, tuple[str, dict[str, Any]]]:
             "dans la source) ; ne pas lui inventer de texte. Pour la retirer au milieu d'un plan : "
             "scinder_plan avant « mot_apres », puis raccourcir la fin du plan de gauche "
             "(ms = son out_ms moins debut_ms de la zone ; simuler d’abord). "
+            "« avertissements » : à dire à la personne (sous-titres non contrôlés). "
             "À appeler avant toute correction. " + DONNEES,
             _objet(production, {"version": _VERSION})),
         "corriger": (

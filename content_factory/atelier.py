@@ -483,6 +483,19 @@ class Atelier:
                 rendu.append({"source_id": source["id"], **datage})
         return rendu
 
+    def _avertissements(self, production_id: str, document: Mapping[str, Any]) -> list[str]:
+        """Ce que la personne doit savoir de la transcription, pour chaque version du montage."""
+        if document.get("sans_parole"):
+            return []
+        dossier = self._dossier(production_id) / "transcriptions"
+        sources = [s["id"] for s in document["sources"]
+                   if json.loads((dossier / f"{s['sha256']}.json").read_text("utf-8")).get("voix_non_controlee")]
+        if not sources:
+            return []
+        return ["Attention : sous-titres non contrôlés, la détection de voix n'a pas fonctionné "
+                f"({', '.join(sources)}). Un texte peut avoir été inventé sur de la musique ou du bruit : "
+                "vérifier à l'écoute."]
+
     # -- Écriture interne -----------------------------------------------------
 
     def _amener_au_montage(self, production_id: str) -> None:
@@ -521,6 +534,7 @@ class Atelier:
         """Nouvelle version et sa note (message d'origine, résumé des changements)."""
         self._amener_au_montage(production_id)
         versions = self._versions(production_id)
+        resume = [*resume, *(a for a in self._avertissements(production_id, document) if a not in resume)]
         depot = self._commande("edit.version.commit", production_id=production_id, document=document,
                                expected_version=(versions[-1]["version"] if versions else 0) + 1)
         self._commande("review.comment.add", production_id=production_id,
@@ -534,6 +548,20 @@ class Atelier:
         if courante["version"] != version_attendue:
             raise ConflictError(f"version attendue {version_attendue}, version courante {courante['version']}")
         return courante
+
+    @contextmanager
+    def _verrou_lourd_borne(self) -> Iterator[None]:
+        """Le verrou lourd, attendu au plus ``ATTENTE_IMPORT_S`` : au-delà, refus sans avoir rien écrit."""
+        fin = time.monotonic() + ATTENTE_IMPORT_S
+        while True:
+            with self._verrou_lourd(attendre=False) as libre:
+                if libre:
+                    yield
+                    return
+            if time.monotonic() >= fin:
+                raise ConflictError("occupé par un rendu, une transcription ou un autre import : "
+                                    "réessaie dans quelques minutes")
+            time.sleep(0.2)
 
     @contextmanager
     def _verrou_lourd(self, *, attendre: bool = True) -> Iterator[bool]:
@@ -703,7 +731,7 @@ class Atelier:
             raise InvalidRequest(f"extension non prise en charge (attendues : {', '.join(sorted(EXTENSIONS))})")
         dossier = self._dossier(production_id) / "originaux"
         # « .postmill » : ces copies n'existent que sous le verrou lourd, le démarrage peut les effacer.
-        with self._verrou_lourd(), self._verrou_imports(), \
+        with self._verrou_lourd_borne(), self._verrou_imports(), \
                 self._provisoire(dossier, ".postmill" + extension) as copie:
             creer_prive(copie)
             postmill.telecharger(chemin, copie, place=lambda reste: _verifier_place(dossier, reste))
@@ -758,6 +786,8 @@ class Atelier:
                             contenu["datage"] = dict(datage)
                         if retires := getattr(self.moteur, "ecartes", None):
                             contenu["ecartes"] = list(retires)
+                        if getattr(self.moteur, "voix_non_controlee", False):
+                            contenu["voix_non_controlee"] = True
                     with self._provisoire(dossier, ".json") as copie:
                         creer_prive(copie)
                         copie.write_text(json.dumps(contenu, ensure_ascii=False), "utf-8")
@@ -904,6 +934,7 @@ class Atelier:
                      "texte": c["text"]} for c in voix_off["sous_titres"]]
         return {"production_id": production_id, "version": entite["version"], "etape": production["stage"],
                 "datation": datation, **montage,
+                "avertissements": self._avertissements(production_id, entite["document"]),
                 "parole_non_transcrite": parole.entendues(zones, montage["plans"])}
 
     @_erreurs_claires

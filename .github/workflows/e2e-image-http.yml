@@ -52,6 +52,10 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" -m compileall -q content_factory tests
       - name: Image (construction seule)
         run: docker build -t content-factory-atelier:ci .
+      - name: Licences dans l'image
+        run: |
+          docker run --rm --network none --entrypoint sh content-factory-atelier:ci -c \
+            'test -s /usr/local/share/licenses/whisper.cpp/LICENSE && test -s /usr/local/share/licenses/silero-vad/LICENSE'
       - name: Modèle et extrait
         run: |
           mkdir "$RUNNER_TEMP/modeles"

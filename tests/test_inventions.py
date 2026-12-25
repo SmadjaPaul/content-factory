@@ -59,8 +59,9 @@ def musique(t):
 
 
 class Transcription(unittest.TestCase):
-    def transcrire(self, mots, segments=None, son=musique):
-        """``segments`` : nombre rendu par le faux détecteur ; ``None`` : pas de détecteur."""
+    def transcrire(self, mots, segments=None, son=musique, detecteur=None, delai_s=3600):
+        """``segments`` : nombre rendu par le faux détecteur ; ``None`` : pas de détecteur.
+        ``detecteur`` : programme Python à sa place."""
         with tempfile.TemporaryDirectory() as dossier:
             source = Path(dossier, "source.wav")
             ecrire(source, son)
@@ -73,13 +74,16 @@ class Transcription(unittest.TestCase):
             if segments is not None:
                 sortie = segments if isinstance(segments, str) else f"\nDetected {segments} speech segments:"
                 programmes["CF_VAD_PATH"] = FAUX_VAD.format(python=sys.executable, sortie=sortie)
+            if detecteur is not None:
+                programmes["CF_VAD_PATH"] = f"#!{sys.executable}\n{detecteur}\n"
             for variable, texte in programmes.items():
                 programme = Path(dossier, variable)
                 programme.write_text(texte, "utf-8")
                 programme.chmod(0o700)
                 env[variable] = str(programme)
-            moteur = MakeMyClip(env)
+            moteur = MakeMyClip(env, delai_s=delai_s)
             rendu = moteur.transcrire(source, Path(dossier, "travail"))
+            self.non_controlee = moteur.voix_non_controlee
             return [(m["texte"], bool(m.get("douteux"))) for m in rendu], [e["texte"] for e in getattr(moteur, "ecartes", [])]
 
     def test_silence(self):
@@ -113,6 +117,19 @@ class Transcription(unittest.TestCase):
                                  ([("Sous-titrage", True), ("ST'", True), ("501", True)], []))
 
 
+    def test_detecteur_en_defaut_signale_sans_rien_retirer(self):
+        cas = {"absent": {}, "plantage": {"detecteur": "raise SystemExit(3)"},
+               "délai dépassé": {"detecteur": "import time; time.sleep(120)", "delai_s": 10},
+               "sortie illisible": {"segments": "sortie inattendue"}}
+        for nom, options in cas.items():
+            with self.subTest(nom):
+                mots, ecartes = self.transcrire(INVENTE, **options)
+                self.assertEqual(([t for t, _ in mots], ecartes), (["Sous-titrage", "ST'", "501"], []))
+                self.assertTrue(self.non_controlee)
+        self.transcrire([("Oui.", 1500, 1700)], 1)
+        self.assertFalse(self.non_controlee)
+
+
 class Message(Cas):
     def atelier_invente(self, parle):
         class Moteur(FauxMoteur):
@@ -134,6 +151,25 @@ class Message(Cas):
         production = self.importee()
         with self.assertRaisesRegex(InvalidRequest, "aucune parole reconnue.*sans_parole.*Sous-titrage ST' 501"):
             atelier.monter(production)
+
+    def test_sous_titres_non_controles_dits_a_chaque_version(self):
+        class Moteur(FauxMoteur):
+            voix_non_controlee = True
+
+        self.alice.moteur = Moteur(self.tmp / "appels.txt")
+        production = self.importee()
+        attention = "sous-titres non contrôlés"
+        self.assertIn(attention, self.alice.monter(production)["resume"][-1])
+        [avertissement] = self.alice.lire_montage(production)["avertissements"]
+        self.assertIn(attention, avertissement)
+        coupe = [{"op": "supprimer_mots", "premier_mot": 0, "dernier_mot": 0}]
+        self.assertIn(avertissement, self.alice.corriger(production, coupe, "début", 1)["resume"])
+        self.assertIn(avertissement, self.alice.lister_versions(production)[-1]["resume"])
+
+    def test_sous_titres_controles_sans_avertissement(self):
+        production = self.importee()
+        self.alice.monter(production)
+        self.assertEqual(self.alice.lire_montage(production)["avertissements"], [])
 
     def test_resume_quand_d_autres_mots_restent(self):
         atelier = self.atelier_invente(True)

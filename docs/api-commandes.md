@@ -1,6 +1,6 @@
 # API de commandes idempotentes (PRD-208)
 
-Point d'entrée unique pour l'orchestrateur (Hermes) et les workers : tout ce
+Point d'entrée unique pour l'orchestrateur (Rakazo) et les workers : tout ce
 qui change l'état passe par une commande. Aucune écriture directe dans la base
 n'est prévue.
 

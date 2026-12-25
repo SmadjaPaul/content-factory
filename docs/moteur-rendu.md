@@ -40,8 +40,9 @@ default_gate("ws_…").require_oss_only(["cli-render", "self-hosted-render"])
 ### Version et licence
 
 `moteur/package.json` et `moteur/package-lock.json` épinglent
-**hyperframes 0.10.22**, sous **Apache-2.0** (vérifié dans le paquet npm et
-dans le fichier `LICENSE` du tag `v0.10.22` de `heygen-com/hyperframes`). Ses
+**hyperframes 0.10.70**, sous **Apache-2.0** (fichier `LICENSE` du tag
+`v0.10.70` de `heygen-com/hyperframes`). La preuve macOS et le contrôle réseau
+ci-dessous datent de la 0.10.22 : ils n'ont pas été refaits pour la 0.10.70. Ses
 dépendances sont sous licence permissive, sauf les binaires `libvips` de
 `sharp` (LGPL-3.0-or-later). Télémétrie du CLI coupée par le renderer.
 
@@ -84,7 +85,7 @@ MacBook Air M1, 8 Go, macOS, Python 3.12, Node 24, ffmpeg-full 9.1 (Homebrew),
 `chrome-headless-shell` 158 désigné par `HYPERFRAMES_BROWSER_PATH` et
 `PRODUCER_HEADLESS_SHELL_PATH`, télémétrie coupée.
 
-* `tests/test_rendu_reel.py` : 5 tests OK avec la version épinglée 0.10.22
+* `tests/test_rendu_reel.py` : 5 tests OK avec la version alors épinglée, 0.10.22
   (36 s). Un essai antérieur à la déclaration locale des polices passait aussi
   avec 0.10.60.
 * Réseau : avec un `HOME` vide et un crochet Node qui journalise et bloque toute

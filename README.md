@@ -1,12 +1,13 @@
 # content-factory
 
-Production de vidéo sociale assistée par agents : ingestion de rushes, transcription, plan de montage, revue humaine, publication après approbation. Dépôt privé, en phase de cadrage (POC PRD-207).
+Production de vidéo sociale assistée par agents : ingestion de rushes, transcription, plan de montage, revue humaine, publication (approbation humaine réglée par workspace). Dépôt public, en POC (PRD-207).
 
 PRD-208 pose les contrats métier et le format intermédiaire de montage (`edit-document/v1`), indépendant des moteurs de rendu :
 
 - [Modèle de production](docs/modele-production.md) — entités, cycle de vie, permissions, provenance, audit.
 - [Contrat de montage](docs/contrat-montage.md) — document d'édition, décision JSON vs OpenTimelineIO, mapping MakeMyClip et HyperFrames, limites explicites.
-- [API de commandes](docs/api-commandes.md) — commandes idempotentes pour Hermes (orchestrateur) et les workers.
+- [API de commandes](docs/api-commandes.md) — commandes idempotentes pour l'agent (Rakazo) et les workers.
+- [Serveur MCP](docs/serveur-mcp.md), [page locale](docs/page-locale.md) (`lancer.sh`) et [déploiement de l'image](docs/deploiement.md).
 - [Correction par messages](docs/correction-par-messages.md) — premier montage depuis la transcription, puis opérations typées (PRD-209).
 - [Fixtures](docs/fixtures.md) — exemples de référence pour une vidéo de 5 minutes.
 
