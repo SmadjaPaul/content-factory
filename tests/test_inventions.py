@@ -26,6 +26,12 @@ for son in (a for a in sys.argv[1:] if a.endswith(".wav")):
     with open(son + ".json", "w", encoding="utf-8") as f:
         json.dump({{"transcription": [{{"text": t, "offsets": {{"from": a, "to": b}}}} for t, a, b in {mots!r}]}}, f)
 """
+#: Le job CI n'a pas ffmpeg : ce remplaçant rend le PCM du WAV fabriqué.
+FAUX_FFMPEG = """#!{python}
+import sys, wave
+with wave.open(sys.argv[sys.argv.index("-i") + 1]) as son:
+    sys.stdout.buffer.write(son.readframes(son.getnframes()))
+"""
 FAUX_VAD = """#!{python}
 print({sortie!r})
 """
@@ -62,7 +68,8 @@ class Transcription(unittest.TestCase):
             modele.write_bytes(b"x")
             env = {"PATH": os.environ["PATH"], "MAKEMYCLIP_WHISPER_MODEL": str(modele),
                    "CF_VAD_PATH": "/absent", "CF_VAD_MODELE": str(modele)}
-            programmes = {"CF_WHISPER_PATH": FAUX_WHISPER.format(python=sys.executable, mots=mots)}
+            programmes = {"CF_WHISPER_PATH": FAUX_WHISPER.format(python=sys.executable, mots=mots),
+                          "MAKEMYCLIP_FFMPEG_PATH": FAUX_FFMPEG.format(python=sys.executable)}
             if segments is not None:
                 sortie = segments if isinstance(segments, str) else f"\nDetected {segments} speech segments:"
                 programmes["CF_VAD_PATH"] = FAUX_VAD.format(python=sys.executable, sortie=sortie)
