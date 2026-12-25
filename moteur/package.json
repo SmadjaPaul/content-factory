@@ -4,6 +4,6 @@
   "description": "CLI HyperFrames épinglé du worker de rendu (PLT-872)",
   "license": "UNLICENSED",
   "dependencies": {
-    "hyperframes": "0.10.22"
+    "hyperframes": "0.10.70"
   }
 }
