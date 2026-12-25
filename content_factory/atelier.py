@@ -735,7 +735,7 @@ class Atelier:
         if existantes := self._versions(production_id):
             raise ConflictError("le montage existe déjà : " + (SORTIE_SANS_PAROLE
                                 if existantes[-1]["document"].get("sans_parole") else "utiliser corriger"))
-        sources, transcriptions, pauses = [], [], []
+        sources, transcriptions, pauses, ecartes = [], [], [], []
         with self._verrou_lourd():
             for rang, asset in enumerate(assets, 1):
                 original = self._original(production_id, asset)
@@ -756,6 +756,8 @@ class Atelier:
                                    "pauses": self.moteur.pauses(original)}
                         if datage := getattr(self.moteur, "datage", None):
                             contenu["datage"] = dict(datage)
+                        if retires := getattr(self.moteur, "ecartes", None):
+                            contenu["ecartes"] = list(retires)
                     with self._provisoire(dossier, ".json") as copie:
                         creer_prive(copie)
                         copie.write_text(json.dumps(contenu, ensure_ascii=False), "utf-8")
@@ -764,14 +766,17 @@ class Atelier:
                 for mot in contenu["mots"]:
                     transcriptions.append({**mot, "id": len(transcriptions), "source_id": identifiant})
                 pauses.extend({**p, "source_id": identifiant} for p in contenu["pauses"])
+                ecartes.extend(f"Texte écarté, aucune voix détectée (probablement inventé par la transcription) : "
+                               f"« {e['texte']} », {e['debut_ms'] / 1000:.2f} à {e['fin_ms'] / 1000:.2f} s "
+                               f"de {identifiant}." for e in contenu.get("ecartes", []))
 
         reglages = {"production_id": production_id, "ratio": production["target_ratio"],
                     "fps": 50 if assets[0]["media"]["fps"] >= 49 else 25, "titre": production["title"]}
         if sans_parole:
             document = self.correction.document_sans_parole(sources, **reglages)
         elif not transcriptions:
-            raise InvalidRequest("aucune parole reconnue : pour garder la vidéo entière sans sous-titres, "
-                                 "relancer monter avec sans_parole à true")
+            raise InvalidRequest(" ".join(["aucune parole reconnue : pour garder la vidéo entière sans "
+                                           "sous-titres, relancer monter avec sans_parole à true.", *ecartes]))
         else:
             document = self.correction.document_initial(transcriptions, sources, pauses, **reglages)
 
@@ -788,7 +793,7 @@ class Atelier:
                     sha256=_sha256(self._dossier(production_id) / "transcriptions" / f"{sha}.json"))
             resume = ("Montage sans paroles : vidéos entières, sans sous-titres." if sans_parole
                       else "Premier montage à partir des médias importés.")
-            rendu = self._deposer(production_id, document, message, [resume])
+            rendu = self._deposer(production_id, document, message, [resume, *ecartes])
             return {**rendu, "datation": [] if sans_parole else self._datation(production_id, document)}
 
         return self._une_fois(cle, demande, deposer)

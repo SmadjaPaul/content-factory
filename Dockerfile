@@ -21,7 +21,7 @@ RUN git init -q /whisper && cd /whisper \
  && git fetch -q --depth 1 https://github.com/ggml-org/whisper.cpp 96ec4d9823e9d0211944172da35f9f29134af990 \
  && git checkout -q FETCH_HEAD \
  && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF > /dev/null \
- && cmake --build build --target whisper-cli -j "$(nproc)" > /dev/null
+ && cmake --build build --target whisper-cli whisper-vad-speech-segments -j "$(nproc)" > /dev/null
 RUN git init -q /makemyclip && cd /makemyclip \
  && git fetch -q --depth 1 https://github.com/MakeMyClip/editor c1873ff7c2737f5a90311c73d1d63085acde40b4 \
  && git checkout -q FETCH_HEAD && rm -rf .git
@@ -40,6 +40,9 @@ RUN apt-get update \
 COPY --from=makemyclip /usr/local/bin/node /usr/local/bin/node
 COPY --from=makemyclip /opt/makemyclip /opt/makemyclip
 COPY --from=sources /whisper/build/bin/whisper-cli /usr/local/bin/whisper-cli
+# Détection de voix (Silero v6.2.0, MIT) : le modèle de 885 Ko vient du dépôt whisper.cpp épinglé.
+COPY --from=sources /whisper/build/bin/whisper-vad-speech-segments /usr/local/bin/whisper-vad-speech-segments
+COPY --from=sources /whisper/models/for-tests-silero-v6.2.0-ggml.bin /usr/local/share/ggml-silero-v6.2.0.bin
 COPY image/requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir --require-hashes -r /tmp/requirements.txt && rm /tmp/requirements.txt
 COPY content_factory /app/content_factory
@@ -50,6 +53,7 @@ ENV PYTHONPATH=/app PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp \
     CF_RACINE=/donnees/racine CF_HTTP_ACCES=/config/acces.json CF_HTTP_ECOUTE=0.0.0.0 CF_HTTP_PORT=8000 \
     CF_NODE=/usr/local/bin/node CF_MAKEMYCLIP_CLI=/opt/makemyclip/dist/cli.js \
     CF_WHISPER_PATH=/usr/local/bin/whisper-cli CF_VOIX_MODELES=/modeles \
+    CF_VAD_PATH=/usr/local/bin/whisper-vad-speech-segments CF_VAD_MODELE=/usr/local/share/ggml-silero-v6.2.0.bin \
     MAKEMYCLIP_WHISPER_MODEL=/modeles/ggml-large-v3-turbo-q5_0.bin
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=10s --start-period=20s CMD ["python3", "-m", "content_factory.mcp_http", "sonde"]

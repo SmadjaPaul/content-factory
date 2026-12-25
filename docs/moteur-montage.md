@@ -15,6 +15,8 @@
 | `CF_MAKEMYCLIP_CLI` | `dist/cli.js` de MakeMyClip | `$CF_OUTILS/makemyclip/dist/cli.js` |
 | `CF_WHISPER_PATH` | `whisper-cli`, sans VAD | `whisper-cli` |
 | `MAKEMYCLIP_WHISPER_MODEL` | modèle ggml | `$CF_OUTILS/modeles/ggml-large-v3-turbo-q5_0.bin` |
+| `CF_VAD_PATH` | `whisper-vad-speech-segments`, voir « Texte inventé » ci-dessous | `whisper-vad-speech-segments` |
+| `CF_VAD_MODELE` | modèle Silero ggml | `ggml-silero-v6.2.0.bin` à côté du modèle Whisper |
 | `CF_FUSEALIGN` | `fusealign-cli`, en option (voir « Dates des mots ») | aucun |
 | `CF_FUSEALIGN_MODELE` | son modèle GGUF | aucun |
 | `CF_VERROU` | script qui sérialise transcriptions et exports | aucun |
@@ -27,6 +29,12 @@ dans un serveur à plusieurs fils, l'arrêt est à gérer par l'appelant.
 
 - `transcrire` : PCM 16 kHz, morceaux d’au plus 28 s coupés dans les pauses (de préférence après 15 s), un seul processus
   Whisper, puis recalage de chaque mot sur l'énergie du son (fenêtres de 10 ms).
+- Texte inventé : sur de la musique ou du bruit, Whisper écrit des phrases (« Sous-titrage ST' 501 »). Un texte
+  est retiré seulement si la détection de voix ne trouve **aucune** voix dans tout le morceau et s'il dure en
+  moyenne plus de 3 s par mot ou n'est fait que d'inventions connues ; le résumé de `monter` (ou son erreur) le
+  cite. Sinon le mot reste, et `lire_montage` peut le signaler (`duree_suspecte`). Sans détecteur de voix, rien
+  n'est retiré. Limite : une invention dans un morceau qui contient aussi de la parole reste en place. Une
+  transcription déjà gardée n'est pas refaite.
 - `pauses` : silences d'au moins 200 ms. `parole_non_transcrite` : son audible sans mot
   (hésitation, mot oublié), à ne pas couper comme une pause.
 - `rendre` : écrit `composition.json` dans un dossier jetable (MakeMyClip ne fait
