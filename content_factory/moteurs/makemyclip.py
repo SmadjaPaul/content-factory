@@ -101,6 +101,8 @@ class MakeMyClip:
         self.datage: dict[str, str] = {"dates": "whisper"}
         #: Textes retirés de la dernière transcription : ``{"texte", "debut_ms", "fin_ms"}``.
         self.ecartes: list[dict[str, Any]] = []
+        #: La détection de voix a manqué : la dernière transcription n'a pas été contrôlée.
+        self.voix_non_controlee = False
 
     # --- Outils ------------------------------------------------------------
 
@@ -191,6 +193,7 @@ class MakeMyClip:
         morceaux = audio.troncons(niveaux)
         self.datage = {"dates": "whisper"}
         self.ecartes = []
+        self.voix_non_controlee = False
         if not morceaux:
             return []
         par_ms = audio.FREQUENCE // 1000 * 2  # octets
@@ -211,7 +214,9 @@ class MakeMyClip:
                     raise ErreurMoteur(f"transcription illisible : {erreur}") from None
                 entendus = mots_de_whisper(brut)
                 if entendus:
-                    entendus, ecarte = inventions.trier(entendus, self._voix(fichier))
+                    voix = self._voix(fichier)
+                    self.voix_non_controlee |= voix is None
+                    entendus, ecarte = inventions.trier(entendus, voix)
                     if ecarte:
                         self.ecartes.append({"texte": ecarte, "debut_ms": debut, "fin_ms": fin})
                 for mot in entendus:
@@ -234,7 +239,10 @@ class MakeMyClip:
         except (DependencyMissing, ErreurMoteur) as echec:
             _journal.warning("détection de voix impossible, aucun texte écarté : %s", echec)
             return None
-        return inventions.voix_detectee(sortie.decode("utf-8", "replace"))
+        voix = inventions.voix_detectee(sortie.decode("utf-8", "replace"))
+        if voix is None:
+            _journal.warning("détection de voix : sortie illisible, aucun texte écarté")
+        return voix
 
     def _aligneur(self) -> Optional[Aligneur]:
         """FuseAlign s'il est désigné ; `None` (dates Whisper) sans rien dire s'il ne l'est pas."""

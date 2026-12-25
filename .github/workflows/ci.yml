@@ -17,7 +17,7 @@ concurrency:
 jobs:
   ci:
     name: ci
-    # Dépôt privé : runner ARC du dépôt si disponible (minutes GitHub limitées).
+    # Dépôt public : runner GitHub.
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

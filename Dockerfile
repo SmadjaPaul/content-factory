@@ -43,6 +43,9 @@ COPY --from=sources /whisper/build/bin/whisper-cli /usr/local/bin/whisper-cli
 # Détection de voix (Silero v6.2.0, MIT) : le modèle de 885 Ko vient du dépôt whisper.cpp épinglé.
 COPY --from=sources /whisper/build/bin/whisper-vad-speech-segments /usr/local/bin/whisper-vad-speech-segments
 COPY --from=sources /whisper/models/for-tests-silero-v6.2.0-ggml.bin /usr/local/share/ggml-silero-v6.2.0.bin
+# Licences MIT de whisper.cpp et du modèle Silero.
+COPY --from=sources /whisper/LICENSE /usr/local/share/licenses/whisper.cpp/LICENSE
+COPY image/licences/silero-vad-LICENSE /usr/local/share/licenses/silero-vad/LICENSE
 COPY image/requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir --require-hashes -r /tmp/requirements.txt && rm /tmp/requirements.txt
 COPY content_factory /app/content_factory

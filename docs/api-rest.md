@@ -21,7 +21,7 @@ diverger du routage.
 | Sujet | Jeton | Peut |
 |---|---|---|
 | Humain | OIDC (Authentik), HS256 | tout, selon son rôle |
-| Agent (Hermes, workers) | jeton technique | produire, transitionner, traiter |
+| Agent (Rakazo, workers) | jeton technique | produire, transitionner, traiter |
 
 Le jeton se porte dans l'en-tête `Authorization: Bearer <jeton>`. Le jeton
 OIDC doit porter `exp` et `iat` numériques (`nbf` vérifié s'il est présent) ;

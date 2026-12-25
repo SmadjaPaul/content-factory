@@ -98,7 +98,8 @@ instantané du volume, ou arrêter le conteneur avant de copier (base SQLite en 
 - Au plus 3 imports en cours par accès, `importer` et `importer_depuis_postmill` ensemble.
 - Une seule copie d'import à la fois par racine : la suivante attend au plus 10 s, puis est refusée (« un autre import est en cours »).
   Un import du dossier de dépôt lancé pendant un téléchargement Postmill n'attend donc pas sa fin : il est refusé
-  après ces 10 s. Exception : un second import depuis Postmill attend le premier sans borne (verrou des travaux lourds).
+  après ces 10 s. Un import depuis Postmill attend aussi au plus 10 s un rendu, une transcription, une voix ou un
+  autre import Postmill, puis est refusé (« occupé… réessaie ») avant tout téléchargement : le relancer plus tard.
 - Une vidéo du dossier de dépôt déjà importée est rendue même sous la marge (rien n'est copié).
 - Un import est refusé si la vidéo laisse moins de `CF_IMPORT_MARGE_MO` libres ; la place est revérifiée
   pendant la copie. Le refus ne laisse aucun fichier partiel. Aucune vidéo existante n'est supprimée.
