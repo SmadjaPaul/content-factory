@@ -440,7 +440,7 @@ class Application:
                 self._finir(identifiant, "fait", resultat=version)
                 self.ajouter_apercu(utilisateur, production, version)
             else:
-                rendu = atelier.exporter(production, t["ratio"], version=t["version"])
+                rendu = atelier.exporter(production, t["ratio"], version=t["version"], mesures=False)
                 self._finir(identifiant, "fait", chemin=rendu["chemin"])
         finally:
             atelier.fermer()

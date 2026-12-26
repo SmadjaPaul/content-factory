@@ -71,6 +71,23 @@ Le schéma de `operations` est lu dans `correction.schema`
 ([correction-par-messages.md](correction-par-messages.md)). Les rendus sont désignés par
 `fichier`, relatif à la racine.
 
+## Vérifier un rendu
+
+`previsualiser` et `exporter` ajoutent `mesures`, lues sur le fichier produit avec `ffprobe` et `ffmpeg`,
+à chaque appel (un rendu repris du cache est mesuré aussi) :
+
+| Champ | Sens |
+|---|---|
+| `duree_ms` | durée réelle du fichier |
+| `largeur`, `hauteur` | dimensions de la vidéo |
+| `piste_audio` | une piste audio est présente |
+| `niveau_moyen_db` | niveau moyen de la première piste audio ; `null` sans piste |
+| `muet` | sans piste audio, ou niveau moyen de -60 dB ou moins |
+
+Une mesure impossible vaut `"inconnue"` : le fichier est rendu, mais ce point n'est pas vérifié. Un
+niveau moyen ne dit pas où est le son : un fichier audible peut contenir de longs silences. Aucune image
+extraite n'est renvoyée.
+
 ## Montage sans paroles
 
 `monter` avec `sans_parole: true` crée la version 1 sans rien transcrire : chaque vidéo importée
@@ -78,8 +95,12 @@ est gardée entière (à l'image près), sans coupe ni sous-titre. C'est le choi
 sans lui, une transcription en échec ou sans aucun mot est une erreur, jamais un montage muet.
 
 `poser_voix_off`, `previsualiser`, `exporter`, `revenir_a` et `lire_montage` fonctionnent.
-`lire_montage` dit « parole non transcrite, choix de l'appelant » ; `corriger` répond qu'il n'y a
-aucun mot à corriger.
+`lire_montage` dit « parole non transcrite, choix de l'appelant ».
+
+`corriger` n'agit que sur les plans : `raccourcir` (à l'image près), `supprimer_plan` et
+`deplacer_plan`. Les opérations sur les mots, et les autres, répondent qu'il n'y a aucun mot à
+corriger. Une correction qui couperait la voix off posée (ou la couperait davantage) est refusée,
+avec la durée qu'on peut encore retirer. Rien n'est changé.
 
 Erreur de choix : un montage ne se transforme pas. Créer une nouvelle production
 (`creer_production`), y `importer` les mêmes fichiers originaux, puis `monter` sans `sans_parole`.

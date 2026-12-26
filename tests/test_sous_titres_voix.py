@@ -92,6 +92,58 @@ class Datation(unittest.TestCase):
         self.assertEqual(cues[-1]["out_ms"], 3600)  # lisible, sans dépasser la voix
 
 
+class Coupures(unittest.TestCase):
+    """Où une phrase trop longue passe à la ligne."""
+
+    def lignes(self, texte, pas_ms=300):
+        ecrits = mots_ecrits(texte)
+        dates = [(n * pas_ms, n * pas_ms + pas_ms - 50) for n in range(len(ecrits))]
+        cues = sous_titres(ecrits, dates, len(ecrits) * pas_ms)
+        textes = [c["text"] for c in cues]
+        self.assertEqual(" ".join(textes), " ".join(ecrits))
+        self.assertTrue(all(len(t) <= 42 for t in textes), textes)
+        rang = 0
+        for cue in cues:  # chaque ligne apparaît avec son premier mot
+            self.assertEqual(cue["in_ms"], dates[rang][0], textes)
+            rang += len(cue["text"].split())
+        return textes
+
+    def test_nombre_en_lettres_reste_avec_le_mot_qui_suit(self):
+        self.assertEqual(
+            self.lignes("Deux salariés recopient des commandes, six heures chacun par semaine"),
+            ["Deux salariés recopient des commandes,", "six heures chacun par semaine"])
+
+    def test_nombre_en_chiffres_reste_avec_le_mot_qui_suit(self):
+        for nombre in ("6", "1 200", "vingt-sept", "vingt et un", "trois cent"):
+            with self.subTest(nombre):
+                texte = f"Les deux personnes recopient ces bons, {nombre} heures chacune"
+                lignes = self.lignes(texte)
+                self.assertTrue(any(f"{nombre} heures" in ligne for ligne in lignes), lignes)
+
+    def test_dernier_mot_de_la_phrase_jamais_seul(self):
+        self.assertEqual(self.lignes("Ce travail répétitif occupe plusieurs personnes. Merci."),
+                         ["Ce travail répétitif occupe", "plusieurs personnes.", "Merci."])
+
+    def test_seules_les_deux_dernieres_lignes_sont_equilibrees(self):
+        lignes = self.lignes(" ".join(["mot"] * 31) + " fin.")
+        self.assertEqual([len(t.split()) for t in lignes], [10, 10, 6, 6])
+
+    def test_pas_d_equilibrage_par_dessus_une_pause(self):
+        ecrits = ["a" * 20, "b" * 20, "seul"]
+        cues = sous_titres(ecrits, [(0, 400), (500, 900), (2000, 2400)], 2500)
+        self.assertEqual([c["text"] for c in cues], [f"{'a' * 20} {'b' * 20}", "seul"])
+
+    def test_un_silence_separe_un_nombre_du_mot_suivant(self):
+        ecrits = mots_ecrits("Il en reste un Contactez nous")
+        dates = [(0, 200), (250, 400), (450, 700), (750, 900), (2900, 3400), (3450, 3700)]
+        cues = sous_titres(ecrits, dates, 3800)
+        self.assertEqual([(c["text"], c["in_ms"]) for c in cues], [("Il en reste un", 0), ("Contactez nous", 2900)])
+
+    def test_suite_de_nombres_plus_longue_qu_une_ligne(self):
+        lignes = self.lignes(" ".join(["quatre-vingt-dix-neuf"] * 4) + " euros")
+        self.assertIn("euros", lignes[-1].split()[1:], lignes)
+
+
 class TranscriptionImposee(FauxMoteur):
     voix_entendue: list = []
 

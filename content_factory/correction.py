@@ -52,6 +52,9 @@ _PLAN = {"type": "string", "minLength": 1, "description": "identifiant d'un plan
 _BORD = {"type": "string", "enum": ["debut", "fin"]}
 _MS = {"type": "integer", "minimum": 1, "description": "durée en millisecondes"}
 
+#: Opérations possibles sur un montage sans paroles : elles ne visent que des plans.
+SANS_PAROLE = ("raccourcir", "supprimer_plan", "deplacer_plan")
+
 _OPERATIONS = {
     "supprimer_mots": _operation("supprimer_mots", premier_mot=_MOT, dernier_mot=_MOT),
     "retablir_mots": _operation("retablir_mots", premier_mot=_MOT, dernier_mot=_MOT),
@@ -1066,6 +1069,96 @@ def document_initial(
     return montage.ecrire(document)
 
 
+def _clips_bout_a_bout(plans: Sequence[Mapping[str, Any]], fps: int) -> tuple[list, list, int]:
+    """Plans sans paroles collés dans l'ordre : clips vidéo, clips audio et durée totale."""
+
+    def timecode(ms: int) -> str:
+        secondes, images = divmod(ms * fps // 1000, fps)
+        return f"{secondes // 3600:02d}:{secondes // 60 % 60:02d}:{secondes % 60:02d}:{images:02d}"
+
+    video, depart = [], 0
+    for plan in plans:
+        video.append({**plan, "in_timecode": timecode(plan["in_ms"]), "out_timecode": timecode(plan["out_ms"]),
+                      "start_ms": depart})
+        depart += plan["out_ms"] - plan["in_ms"]
+    return video, [{**c, "id": "son-" + c["id"].removeprefix("plan-")} for c in video], depart
+
+
+def _appliquer_sans_parole(document: Mapping[str, Any],
+                           operations: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any], list[str]]:
+    """Comme :func:`appliquer`, pour les plans d'un montage sans paroles : aucun mot à protéger.
+
+    Refuse un résultat qui couperait la voix off davantage qu'avant.
+    """
+    assert_valid_edit_document(document)
+    nouveau = copy.deepcopy(dict(document))
+    fps = nouveau["timebase"]["fps"]
+    pas = 1000 // fps
+    pistes = {p["kind"]: p for p in nouveau["tracks"]}
+    plans = [{k: c[k] for k in ("id", "source_id", "in_ms", "out_ms")} for c in pistes["video"]["clips"]]
+    resume = []
+    for numero, operation in enumerate(operations, 1):
+        nom = _verifier_operation(numero, operation)
+        try:
+            if nom not in SANS_PAROLE:
+                raise InvalidRequest("montage sans paroles : aucun mot à corriger")
+            clip_id = operation["clip_id"]
+            ids = [p["id"] for p in plans]
+            if clip_id not in ids:
+                raise InvalidRequest(f"plan {clip_id!r} inconnu (plans : {', '.join(ids)})")
+            rang = ids.index(clip_id)
+            if nom == "raccourcir":
+                plan, bord = plans[rang], operation["bord"]
+                avant = plan["out_ms"] - plan["in_ms"]
+                if bord == "debut":  # à l'image près, en retirant au moins la durée demandée
+                    plan["in_ms"] = -(-(plan["in_ms"] + operation["ms"]) // pas) * pas
+                else:
+                    plan["out_ms"] = (plan["out_ms"] - operation["ms"]) // pas * pas
+                if plan["out_ms"] <= plan["in_ms"]:
+                    raise InvalidRequest(f"il ne resterait rien de {clip_id} : utiliser supprimer_plan")
+                cote = "au début" if bord == "debut" else "à la fin"
+                resume.append(f"{clip_id} raccourci {cote} de {avant - plan['out_ms'] + plan['in_ms']} ms.")
+            elif nom == "supprimer_plan":
+                if len(plans) == 1:
+                    raise InvalidRequest("le montage serait vide")
+                del plans[rang]
+                resume.append(f"{clip_id} supprimé.")
+            else:
+                position = operation["position"]
+                if position > len(plans):
+                    raise InvalidRequest(f"position {position} hors du montage ({len(plans)} plans)")
+                if position == rang + 1:
+                    raise InvalidRequest(f"{clip_id} est déjà à la position {position}")
+                plans.insert(position - 1, plans.pop(rang))
+                resume.append(f"{clip_id} placé en position {position}.")
+        except InvalidRequest as erreur:
+            raise InvalidRequest(f"opération {numero} ({nom}) : {erreur}") from None
+    pistes["video"]["clips"], pistes["audio"]["clips"], duree = _clips_bout_a_bout(plans, fps)
+    if voix_off := nouveau.get("voix_off"):
+        fin_voix, ancienne = voix_off["debut_ms"] + voix_off["duree_ms"], nouveau["duration_ms"]
+        if max(0, fin_voix - duree) > max(0, fin_voix - ancienne):
+            raise InvalidRequest(
+                f"la voix off finit à {fin_voix} ms et le montage durerait {duree} ms : elle serait coupée. "
+                f"Rien n'est changé. Retirer au plus {max(0, ancienne - fin_voix) // pas * pas} ms, ou revenir "
+                "à la version sans voix (revenir_a), corriger, puis reposer la voix")
+    nouveau["duration_ms"] = nouveau["output"]["duration_ms"] = duree
+    assert_valid_edit_document(nouveau)
+    return nouveau, resume
+
+
+def _verifier_operation(numero: int, operation: Any) -> str:
+    """Nom de l'opération, une fois sa forme contrôlée."""
+    nom = operation.get("op") if isinstance(operation, Mapping) else None
+    if not isinstance(nom, str) or nom not in _OPERATIONS:
+        raise InvalidRequest(f"opération {numero} inconnue")
+    if not all(isinstance(k, str) and (not isinstance(v, int) or -ENTIER_MAX <= v <= ENTIER_MAX)
+               for k, v in operation.items()):
+        raise InvalidRequest(f"opération {numero} ({nom}) : champ mal formé ou nombre hors limites")
+    if erreurs := validate_instance(operation, _OPERATIONS[nom]):
+        raise InvalidRequest(f"opération {numero} ({nom}) : {'; '.join(erreurs)}")
+    return nom
+
+
 @_sans_surprise
 def document_sans_parole(
     sources: Sequence[Mapping[str, Any]],
@@ -1077,23 +1170,17 @@ def document_sans_parole(
 ) -> dict[str, Any]:
     """Montage sans paroles, demandé par l'appelant : chaque source entière (à l'image près), sans sous-titre.
 
-    Il n'a ni mots ni réglages de correction : il ne se corrige pas.
+    Il n'a ni mots ni réglages de correction : seuls ses plans se corrigent (:data:`SANS_PAROLE`).
     """
     if ratio not in RATIOS:
         raise InvalidRequest(f"ratio {ratio!r} inconnu (attendus : {', '.join(RATIOS)})")
-    pas, depart, video = 1000 // fps, 0, []
-
-    def timecode(ms: int) -> str:
-        secondes, images = divmod(ms * fps // 1000, fps)
-        return f"{secondes // 3600:02d}:{secondes // 60 % 60:02d}:{secondes % 60:02d}:{images:02d}"
-
+    pas, plans = 1000 // fps, []
     for rang, source in enumerate(sources, 1):
         fin = source["duration_ms"] // pas * pas
         if not fin:
             raise InvalidRequest(f"source {source['id']} plus courte qu'une image")
-        video.append({"id": f"plan-{rang}", "source_id": source["id"], "in_ms": 0, "out_ms": fin,
-                      "in_timecode": timecode(0), "out_timecode": timecode(fin), "start_ms": depart})
-        depart += fin
+        plans.append({"id": f"plan-{rang}", "source_id": source["id"], "in_ms": 0, "out_ms": fin})
+    video, audio, depart = _clips_bout_a_bout(plans, fps)
     largeur, hauteur = RATIOS[ratio]
     document: dict[str, Any] = {
         "schema_version": "edit-document/v1", "production_id": production_id, "sans_parole": True,
@@ -1101,8 +1188,7 @@ def document_sans_parole(
         "ratio": {"name": ratio, "width": largeur, "height": hauteur},
         "sources": copy.deepcopy(list(sources)),
         "tracks": [{"id": "v", "kind": "video", "clips": video},
-                   {"id": "a", "kind": "audio",
-                    "clips": [{**c, "id": "son-" + c["id"].removeprefix("plan-")} for c in video]},
+                   {"id": "a", "kind": "audio", "clips": audio},
                    {"id": "s", "kind": "subtitle", "language": "fr-FR", "cues": []}],
         "audio": {"mix": []}, "subtitles": {"primary": "fr-FR", "burn_in": False, "sidecar": False},
         "provenance": {"sources_sha256": {s["id"]: s["sha256"] for s in sources},
@@ -1138,19 +1224,13 @@ def appliquer(
     """
     if not isinstance(operations, (list, tuple)) or not operations:
         raise InvalidRequest("liste d'opérations non vide attendue")
+    if document.get("sans_parole"):
+        return _appliquer_sans_parole(document, operations)
     montage = _lire(document, mots)
     resume = []
     ecrites = _zones_ecrites(document)
     for numero, operation in enumerate(operations, 1):
-        nom = operation.get("op") if isinstance(operation, Mapping) else None
-        if not isinstance(nom, str) or nom not in _OPERATIONS:
-            raise InvalidRequest(f"opération {numero} inconnue")
-        if not all(isinstance(k, str) and (not isinstance(v, int) or -ENTIER_MAX <= v <= ENTIER_MAX)
-                   for k, v in operation.items()):
-            raise InvalidRequest(f"opération {numero} ({nom}) : champ mal formé ou nombre hors limites")
-        erreurs = validate_instance(operation, _OPERATIONS[nom])
-        if erreurs:
-            raise InvalidRequest(f"opération {numero} ({nom}) : {'; '.join(erreurs)}")
+        nom = _verifier_operation(numero, operation)
         montage.cues()
         montrees = montage.montrees | (ecrites if numero == 1 else set())
         bords, plans = montage.bords(), {p["id"]: (p["in_ms"], p["out_ms"]) for p in montage.plans}
