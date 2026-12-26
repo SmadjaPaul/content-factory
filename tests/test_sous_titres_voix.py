@@ -133,6 +133,12 @@ class Coupures(unittest.TestCase):
         cues = sous_titres(ecrits, [(0, 400), (500, 900), (2000, 2400)], 2500)
         self.assertEqual([c["text"] for c in cues], [f"{'a' * 20} {'b' * 20}", "seul"])
 
+    def test_un_silence_separe_un_nombre_du_mot_suivant(self):
+        ecrits = mots_ecrits("Il en reste un Contactez nous")
+        dates = [(0, 200), (250, 400), (450, 700), (750, 900), (2900, 3400), (3450, 3700)]
+        cues = sous_titres(ecrits, dates, 3800)
+        self.assertEqual([(c["text"], c["in_ms"]) for c in cues], [("Il en reste un", 0), ("Contactez nous", 2900)])
+
     def test_suite_de_nombres_plus_longue_qu_une_ligne(self):
         lignes = self.lignes(" ".join(["quatre-vingt-dix-neuf"] * 4) + " euros")
         self.assertIn("euros", lignes[-1].split()[1:], lignes)

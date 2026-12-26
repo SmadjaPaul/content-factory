@@ -132,8 +132,8 @@ montage, en 16:9 et en 9:16.
 - Lignes de 42 caractères au plus, coupées aux fins de phrase et aux silences de 0,6 s, sans
   chevauchement ni dépassement de la voix.
 - Les deux dernières lignes d'une phrase sont équilibrées. Un nombre (en chiffres ou en lettres) reste
-  avec le mot qui le suit, sauf si les deux ne tiennent pas sur une ligne ou si une ponctuation les
-  sépare.
+  avec le mot qui le suit, sauf si les deux ne tiennent pas sur une ligne, ou si une ponctuation ou un
+  silence de 0,6 s les sépare.
 - Précision mesurée seulement sur le début des lignes qui suivent un silence net. Ailleurs (coupure à
   l'intérieur d'une phrase, fins de ligne, mots répartis), elle n'est pas mesurée.
 - La transcription est gardée avec la voix : relancer la même pose rend le même résultat.

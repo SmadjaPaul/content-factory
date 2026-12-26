@@ -163,7 +163,8 @@ def _texte(mots: Sequence[tuple[str, int, int]]) -> str:
 
 
 def _insecables(morceaux: Sequence[tuple[str, int, int]]) -> list[list[tuple[str, int, int]]]:
-    """Groupes de mots à ne pas séparer : chaque nombre avec le mot qui le suit, s'ils tiennent sur une ligne.
+    """Groupes de mots à ne pas séparer : chaque nombre avec le mot qui le suit, s'ils tiennent sur une ligne
+    et qu'aucun silence d'au moins ``PAUSE_MS`` ne les sépare.
 
     Formés depuis la fin : une suite trop longue garde le dernier nombre avec son mot.
     """
@@ -173,7 +174,8 @@ def _insecables(morceaux: Sequence[tuple[str, int, int]]) -> list[list[tuple[str
         # « vingt et un » : le « et » reste entre ses deux nombres.
         lie = _nombre(mot) or (_nu(mot) == "et" and 0 < rang < len(morceaux) - 1
                                and _nombre(morceaux[rang - 1][0]) and _nu(morceaux[rang + 1][0]) in ("un", "une", "onze"))
-        if groupes and lie and len(f"{mot} {_texte(groupes[-1])}") <= LIGNE_MAX:
+        if (groupes and lie and groupes[-1][0][1] - morceaux[rang][2] < PAUSE_MS
+                and len(f"{mot} {_texte(groupes[-1])}") <= LIGNE_MAX):
             groupes[-1].insert(0, morceaux[rang])
         else:
             groupes.append([morceaux[rang]])

@@ -975,9 +975,12 @@ class Atelier:
         return self._mesure(self._rendre(production_id, version, production["target_ratio"]))
 
     @_erreurs_claires
-    def exporter(self, production_id: str, ratio: str, *, version: Optional[int] = None) -> dict[str, Any]:
+    def exporter(self, production_id: str, ratio: str, *, version: Optional[int] = None,
+                 mesures: bool = True) -> dict[str, Any]:
+        """``mesures`` : faux si l'appelant ne lit pas les mesures du fichier."""
         self._production(production_id)
-        return self._mesure(self._rendre(production_id, version, ratio))
+        rendu = self._rendre(production_id, version, ratio)
+        return self._mesure(rendu) if mesures else rendu
 
     def _mesure(self, rendu: dict[str, Any]) -> dict[str, Any]:
         """``rendu`` avec les mesures de son fichier, refaites à chaque fois (rien n'est gardé)."""

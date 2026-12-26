@@ -666,6 +666,18 @@ class Securite(Cas):
             self.assertNotRegex((web.PAGE / nom).read_text(), r"(https?:)?//[a-z0-9-]+\.[a-z]{2,}")
 
 
+class ExportSansMesure(Cas):
+    def test_la_page_ne_mesure_pas_un_export_dont_elle_ignore_les_mesures(self):
+        a = self.client()
+        with mock.patch("content_factory.atelier.mesurer", return_value={}) as mesure:
+            pid = self.production(a)
+            statut, objet = a.json("POST", f"/api/productions/{pid}/versions/1/exports", {"ratio": "9:16"})
+            self.assertEqual(statut, 202, objet)
+            self.travailler()
+        self.assertEqual(a.json("GET", f"/api/exports/{objet['id']}")[1]["etat"], "fait")
+        mesure.assert_not_called()
+
+
 #: Vrai serveur dans son propre processus, moteur et sonde factices.
 SERVEUR = '''
 import os, signal, sys, time

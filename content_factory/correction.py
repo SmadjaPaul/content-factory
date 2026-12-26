@@ -1069,7 +1069,6 @@ def document_initial(
     return montage.ecrire(document)
 
 
-@_sans_surprise
 def _clips_bout_a_bout(plans: Sequence[Mapping[str, Any]], fps: int) -> tuple[list, list, int]:
     """Plans sans paroles collés dans l'ordre : clips vidéo, clips audio et durée totale."""
 
@@ -1160,6 +1159,7 @@ def _verifier_operation(numero: int, operation: Any) -> str:
     return nom
 
 
+@_sans_surprise
 def document_sans_parole(
     sources: Sequence[Mapping[str, Any]],
     *,

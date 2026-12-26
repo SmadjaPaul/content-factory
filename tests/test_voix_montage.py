@@ -80,6 +80,10 @@ class PlansSansParole(Cas):
     def raccourcir(bord, ms, plan="plan-1"):
         return {"op": "raccourcir", "clip_id": plan, "bord": bord, "ms": ms}
 
+    def test_source_mal_formee_refusee_proprement(self):
+        with self.assertRaisesRegex(InvalidRequest, "entrée mal formée"):
+            correction.document_sans_parole([{"id": "src-1", "sha256": "0" * 64}], production_id="prod")
+
     def test_raccourcir_aux_deux_bords(self):
         production = self.muette()
         essai = self.corriger(production, self.raccourcir("fin", 3000), simuler=True)
