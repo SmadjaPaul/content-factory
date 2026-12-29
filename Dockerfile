@@ -1,6 +1,6 @@
 # Atelier vidéo en HTTP (PLT-1083). Voir docs/deploiement.md. amd64 et arm64.
 # Construit par .github/workflows/e2e-image-http.yml ; publié dans GHCR par publish-image.yml.
-ARG PYTHON=python:3.12-slim-trixie@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
+ARG PYTHON=python:3.15-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
 ARG NODE=node:24.24.0-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
 # Instantané Debian : mêmes paquets à chaque construction. L'avancer pour les correctifs de sécurité.
 ARG DEBIAN_SNAPSHOT=20261220T000000Z
